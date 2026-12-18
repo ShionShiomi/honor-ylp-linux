@@ -123,8 +123,13 @@ private. Nothing installs or starts this helper automatically.
 | Input | Revision |
 | --- | --- |
 | Linux v7.4-rc6 | `292ac9b693fa0ccb541abb54c60a8507507ce364` |
-| Linux port main | `aea2689b6ed1aff806b6178ae1a1d8149f7d063e` |
+| Linux port main | `503a7fb94c65278a2085db4289694667ab113ea8` |
 | Integration main | `01b9cff5b459a0ed671fad34d0686692c93a1f23` |
+
+The Iris driver includes Radxa patches 0004 and 0005 by Xilin Wu.
+They preserve timestamps on error buffers and recycle successful hidden
+decoder pictures inside the driver. The decoding results above predate
+these patches. On-device regression testing is pending.
 
 The two port revisions identify source snapshots. Their histories are
 outside this repository. The patch series captures the final tree difference,

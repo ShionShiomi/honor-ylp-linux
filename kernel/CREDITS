@@ -131,3 +131,8 @@ Xilin Wu <sophon@radxa.com>
 media: iris: Preserve timestamps on error buffers
 Source: radxa-pkg/qcom-va-driver patches/0004-media-iris-Preserve-timestamps-on-error-buffers.patch (02a49632a858612e321a9136e3e9ef87c1af2257)
 Signed-off-by: Xilin Wu <sophon@radxa.com>
+
+Xilin Wu <sophon@radxa.com>
+media: iris: Recycle decoder buffers for non-display pictures
+Source: radxa-pkg/qcom-va-driver patches/0005-media-iris-Recycle-decoder-buffers-for-non-display-p.patch (841f40bbd2c8aedb2d7fb003ba67ce78b5d04209)
+Signed-off-by: Xilin Wu <sophon@radxa.com>
