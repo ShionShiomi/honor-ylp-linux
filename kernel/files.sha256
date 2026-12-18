@@ -23,7 +23,7 @@ db3311e7d7ed4ac99f58200920370429728f9c9805263234d5ccd8990d8ea3f7  arch/arm64/boo
 4ed01ed7ea38a4c89fd041c87fea4c89e3084e9f002289cc197bae437b22feed  arch/arm64/boot/dts/qcom/honor-ylp-w00-peach.dtsi
 ad7fb65c27cb2fa3269fa9deef312b753dbdb735397a66a8b95685d0c26cf31b  arch/arm64/boot/dts/qcom/honor-ylp-w00-reserved.dtsi
 9993d31ac86cece3fd9041d13d6006b22ea5af9aebe382a63a9bbc724d85e272  arch/arm64/boot/dts/qcom/honor-ylp-w00-wireless.dtsi
-9c9202154a67b09fc19dabfba2aa8ac1cb5f3372fce354f50343ab51646e8b65  arch/arm64/boot/dts/qcom/honor-ylp-w00.dtsi
+b0f6d9ef4698d4930df11b0eb2f7399a5c96bf3ec86b3cfdf6a2a5e2903237bd  arch/arm64/boot/dts/qcom/honor-ylp-w00.dtsi
 7d26f5df4147bde8e83086eb52ad88318e6a0f95b8a526c6cdcf412045695caf  arch/arm64/boot/dts/qcom/kaanapali-honor-ylp-w00.dts
 ef2b94c6fb053dc1a49f707f25963fc3b769c44e1df7312bbd20d0d617bea9ce  arch/arm64/boot/dts/qcom/kaanapali.dtsi
 f67c9e6122e149d2f1a3cc899327ecca6a5469f0b06bdca972fc053412be69c3  arch/arm64/kernel/smp.c

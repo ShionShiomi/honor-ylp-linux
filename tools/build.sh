@@ -20,6 +20,7 @@ case "${YLP_TRACE:-0}" in
 esac
 make "${args[@]}" olddefconfig
 test "$("$src/scripts/config" --file "$out/.config" -s YLP_SLEEP_TRACE)" = "$trace"
+grep -qx 'CONFIG_ENERGY_MODEL=y' "$out/.config"
 grep -qx 'CONFIG_DRM_MSM_YLP_DAILYUSE=y' "$out/.config"
 grep -qx 'CONFIG_EXTRA_FIRMWARE=""' "$out/.config"
 if grep -Eq '^CONFIG_(DEBUG_FS|DYNAMIC_DEBUG|YLP_STAGE_DISPLAY|DRM_MSM_GPU_STATE)=y' "$out/.config"; then exit 1; fi

@@ -180,3 +180,35 @@
 };
 
 &usb_dp_qmpphy_usb_ss_in { /delete-property/ remote-endpoint; };
+
+&cpu0 {
+	capacity-dmips-mhz = <1792>;
+};
+
+&cpu1 {
+	capacity-dmips-mhz = <1792>;
+};
+
+&cpu2 {
+	capacity-dmips-mhz = <1792>;
+};
+
+&cpu3 {
+	capacity-dmips-mhz = <1792>;
+};
+
+&cpu4 {
+	capacity-dmips-mhz = <1792>;
+};
+
+&cpu5 {
+	capacity-dmips-mhz = <1792>;
+};
+
+&cpu6 {
+	capacity-dmips-mhz = <1894>;
+};
+
+&cpu7 {
+	capacity-dmips-mhz = <1894>;
+};

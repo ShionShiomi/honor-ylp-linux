@@ -149,3 +149,14 @@ Full kernel and module linking, root filesystem construction, schema checks,
 QEMU and hardware testing of this export remain outstanding.
 
 See [licensing by directory](LICENSE.md) and [third-party credits](kernel/CREDITS).
+
+## CPU scheduling on YLP-W00 VB
+
+The board supplies per-MHz CPU capacities of 1792 for CPUs 0–5 and 1894
+for CPUs 6–7. The preview configuration enables the Linux Energy Model.
+On the integrated tablet build, SCMI Performance v4 reported power in
+microwatts for 28 and 29 states respectively. Both domains registered,
+and the scheduler enabled EAS with capacities of 799 and 1024. The two
+highest states on CPUs 6–7 are boost states. Boost remained disabled.
+This verifies scheduler activation on that firmware. Battery-life effects
+and sustained thermal behavior have not been measured.
