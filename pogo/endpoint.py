@@ -64,7 +64,7 @@ class Endpoint:
     def _step(self, s, timeout):
         if timeout < 0:
             raise ValueError('negative timeout')
-        s.monitor.advance(self.clock(), defer_beat=True)
+        s.monitor.advance(self.clock())
         due = s.monitor.deadline()
         if due is not None:
             timeout = min(timeout, max(0, due-self.clock()))
@@ -80,7 +80,7 @@ class Endpoint:
         if s.queue and not s.pending:
             timeout = 0
         events = self.poll.poll(timeout)
-        s.monitor.advance(self.clock(), defer_beat=True)
+        s.monitor.advance(self.clock())
         for fd, mask in events:
             if mask & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
                 raise EOFError
@@ -90,7 +90,4 @@ class Endpoint:
             if not data:
                 raise EOFError
             (s.feed if fd == self.relay else s.output)(data)
-        # Poll still includes the beat deadline (zero timeout if overdue).
-        # Let already readable complete frames reach the RX flag first.
-        s.monitor.heartbeat(self.clock())
         return s.transmit(lambda data: send(self.relay, data), self.clock)

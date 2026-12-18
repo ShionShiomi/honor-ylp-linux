@@ -61,8 +61,8 @@ access or automatic hardware services. Plan access and storage separately.
 
 ## Hardware evidence and limits
 
-The observations below come from one VB tablet. “Paired” means the kernel
-revision listed below with the last recorded system integration. “Earlier”
+The observations below come from one VB tablet. “Paired” refers to the kernel
+revision listed below with the previous on-device service revision. “Earlier”
 means a different integration on this board. No tablet ran this public export.
 
 | Area | Observed on hardware | Remaining limits |
@@ -73,7 +73,7 @@ means a different integration on this board. No tablet ran this public export.
 | Audio and video | Earlier desktop duplex audio worked. Direct Iris decode matched reference NV12 output for 24 frames each of H.264, HEVC, VP9 and AV1. | Protected audio routing is outside the base configuration. FFmpeg M2M reported first-frame corruption for the first three codecs and lacked an AV1 path. |
 | Power | Earlier short system suspend cycles resumed. | Long standby reliability, power consumption and reset causes remain open. |
 | Pogo idle | Paired services were active with the keyboard detached, detect high, zero probes, UART suspended and IRQ unmasked. | No attached-input or sustained heartbeat test on that build. |
-| Pogo hot-plug | Earlier same-kernel H12 tests registered late attachment and awake reattachment with key and touchpad input. | After detaching during keyboard sleep, one reattachment lost the link briefly. One service recheck restored input. The revised heartbeat logic needs a stability test. |
+| Pogo hot-plug | Earlier same-kernel H12 tests registered late attachment and awake reattachment with key and touchpad input. | After detaching during keyboard sleep, one reattachment lost the link briefly. One service recheck restored input. Stability after the heartbeat rollback remains unverified. |
 | System suspend/resume with keyboard attached | **Unverified.** | Keyboard protocol sleep and independent system suspend tests do not establish this case. |
 | Cover close | Earlier same-kernel runs confirmed GNOME session locking and display off. A keyboard sleep acknowledgement timed out in one version and matched after two retries in a later version. | No claim of system suspend on lid close. |
 
@@ -83,6 +83,23 @@ with bias, input and output disabled. That integrated pin group and the
 relay endpoint are absent from the base board target. The cover helper
 requires an explicit numeric `YLP_SEAT_UID` for the local Wayland session.
 No accessory daemon or fallback profile is bundled.
+
+### Pogo heartbeat rollback
+
+A user reported that keyboard input stopped after waking the tablet with
+the previous service revision. The cause remains unknown. This revision
+restores fixed 500 ms deadlines and checks them before reading pending
+serial data. A delayed event loop can count multiple elapsed intervals
+at once. Three consecutive misses end a normal session.
+
+Run the timing tests with Python 3 from the repository root. They use
+local sockets and a simulated clock. They cover the polling boundary,
+invalid frames, sleep and wake. Recovery after a real system suspend
+still needs testing.
+
+```sh
+python3 -IB pogo/tests/heartbeat.py
+```
 
 ## Optional diagnostics
 
@@ -107,7 +124,7 @@ private. Nothing installs or starts this helper automatically.
 | --- | --- |
 | Linux v7.4-rc6 | `292ac9b693fa0ccb541abb54c60a8507507ce364` |
 | Linux port main | `550df84cf766f6d3222534b2a55df5ad0e08edd1` |
-| Integration main | `5b96b6dd012ff7abf37e1db35edc5eb4a755332b` |
+| Integration main | `01b9cff5b459a0ed671fad34d0686692c93a1f23` |
 
 The two port revisions identify source snapshots. Their histories are
 outside this repository. The patch series captures the final tree difference,

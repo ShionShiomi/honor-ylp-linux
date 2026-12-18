@@ -135,38 +135,26 @@ class Monitor:
         self.update_finished = False
         self._stop_beat()
 
-    def deadline(self, *, include_beat=True):
+    def deadline(self):
         pending = self.s.queries.waiting
         query = pending[0][0] if pending else None
-        return min((t for t in (self.check, self.beat if include_beat else None, self.idle, query)
+        return min((t for t in (self.check, self.beat, self.idle, query)
                     if t is not None), default=None)
 
-    def heartbeat(self, now):
-        # D 90d8..919c waits afresh after each sample. One RX flag
-        # cannot tell us how many past windows were empty.
-        if self.beat is None or now < self.beat:
-            return
-        late = int(now - self.beat)
-        self.beat = now + 500
-        self.missed = 0 if self.received else self.missed + 1
-        self.received = False
-        if self.missed or late >= 500:
-            print('YLP_BEAT', 'missed', self.missed, 'late_ms', late,
-                  'invalid', self.s.rx.invalid, 'discarded', self.s.rx.discarded,
-                  flush=True)
-        if self.missed >= (30 if self.update_finished else 3):
-            self.fail('heartbeat timeout', LinkSilent)
-
-    def advance(self, now, *, defer_beat=False):
+    def advance(self, now):
         if self.last is not None and now < self.last:
             raise ValueError('clock moved backwards')
         self.last = now
-        while (due := self.deadline(include_beat=not defer_beat)) is not None and due <= now:
+        while (due := self.deadline()) is not None and due <= now:
             self.s.queries.expire(due, self.notify)
             if self.check == due:
                 self._check()
-            if not defer_beat and self.beat == due:
-                self.heartbeat(now)
+            if self.beat == due:
+                self.missed = 0 if self.received else self.missed + 1
+                self.received = False
+                self.beat += 500
+                if self.missed >= (30 if self.update_finished else 3):
+                    self.fail('heartbeat timeout', LinkSilent)
             if self.idle == due:
                 self.idle += 60000
                 if self.activity:
