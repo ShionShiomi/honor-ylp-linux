@@ -257,7 +257,7 @@ class Session:
             if now_ms() >= deadline:
                 body = self.monitor.inflight
                 opcode = packet[12:14].hex()
-                # Only a post-link close notification is advisory. Local input
+                # A post-link close gets a separate grace period. Input
                 # suppression is already in effect. Never replay or forge an ACK.
                 if (not replay and self.verified and self.connected and
                         body == status(10, True) and packet[12:17] == body):
@@ -270,22 +270,26 @@ class Session:
                           self.rx.discarded, flush=True)
                     self.pending = self.monitor.inflight = self.cover_grace = None
                     return False
-                # D b0ec..b168, b1d4..b208, b370..b414. Only the exact
-                # sleep request can finish without a matching ACK.
+                # D b0ec..b208, b370..b480. Reuse the complete frame.
+                # Only 3a/15 completion can enable sleep monitoring.
                 sleep = body == SLEEP and packet[12:17] == SLEEP
-                if sleep and retries >= 2:
+                display = (self.verified and self.connected and
+                           body in (status(11, False), status(11, True)) and
+                           packet[12:17] == body)
+                retryable = sleep or display
+                if retryable and retries >= 2:
                     print('YLP_ACK EXHAUSTED', opcode, seq, retries,
                           self.rx.invalid, self.rx.discarded, flush=True)
                     self.pending = self.cover_grace = None
                     self.monitor.complete()
                     return False
-                if not sleep and (not replay or retries >= 2):
+                if not retryable and (not replay or retries >= 2):
                     print('YLP_ACK TIMEOUT', opcode, seq, self.rx.invalid,
                           self.rx.discarded, flush=True)
                     raise TimeoutError('missing peer ACK')
                 write(packet)
                 self.pending = seq, packet, now_ms()+23, retries+1
-                if sleep:
+                if retryable:
                     print('YLP_ACK RETRY', opcode, seq, retries+1,
                           self.rx.invalid, self.rx.discarded, flush=True)
                 return True

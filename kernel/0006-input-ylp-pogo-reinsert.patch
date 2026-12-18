@@ -1,0 +1,47 @@
+diff --git a/drivers/input/keyboard/ylp-pogo-relay/relay.c b/drivers/input/keyboard/ylp-pogo-relay/relay.c
+index 992484925517a9aff346544c7aa0026fa08cae1f..4a467c6d268f19975b3fc3d9825c8b0ffbdb97f9 100644
+--- a/drivers/input/keyboard/ylp-pogo-relay/relay.c
++++ b/drivers/input/keyboard/ylp-pogo-relay/relay.c
+@@ -236,6 +236,15 @@ static int session_close(struct inode *inode, struct file *file)
+ 			r->blocked = !renew && !r->failed &&
+ 				!(r->silent && r->received == r->rx_start &&
+ 				  r->sent == r->tx_start);
++			if (r->stock && r->blocked) {
++				/* Never grant a software probe on abnormal close.
++				 * Start a new idle baseline after UART and rail off.
++				 */
++				r->level = r->port->level(r->port);
++				if (r->level < 0)
++					stop(r, r->level);
++				r->since = ktime_get();
++			}
+ 			if (renew)
+ 				r->generation++;
+ 			if (!r->blocked && !detect_low(r, true))
+@@ -421,7 +430,26 @@ void pogo_edge(struct pogo_port *p)
+ 	if (r->cycle && r->powered)
+ 		r->last_edge = ktime_get();
+ 	if (r->oem) {
++		int previous = r->level;
++
+ 		r->level = level;
++		if (r->stock && r->blocked) {
++			/* A failed session may be replaced only on a fresh
++			 * falling IRQ after at least 100 ms of idle high.
++			 */
++			if (r->powered || !r->parked || r->opened || r->attempted)
++				return;
++			if (level) {
++				r->since = ktime_get();
++				return;
++			}
++			if (previous != 1 || ktime_ms_delta(ktime_get(), r->since) < 100)
++				return;
++			r->blocked = false;
++			r->timeout = false;
++			r->inhibited = false;
++			r->generation++;
++		}
+ 		if (r->stock && r->powered && r->sleeping && r->linked) {
+ 			if (r->inhibited &&
+ 			    ktime_ms_delta(ktime_get_boottime(), r->release_at) < 50)

@@ -4,6 +4,8 @@ from contextlib import ExitStack
 from pathlib import Path
 import errno
 import os
+import subprocess
+import sys
 import time
 
 from endpoint import Endpoint, now
@@ -184,9 +186,11 @@ def attachment(inputs, relay, uhid):
         controller.close()
 
 
-def run():
+def run(resume=False):
     hall, accel = sensor('hall'), sensor('accel')
-    if (PORT/'confirm').write_text('ready-stock\n') != 12:
+    if resume:
+        print('YLP_POGO RESUME_LISTENER', flush=True)
+    elif (PORT/'confirm').write_text('ready-stock\n') != 12:
         raise OSError('short ready')
     print('YLP_POGO READY', flush=True)
     while True:
@@ -244,8 +248,27 @@ def run():
             print('YLP_POGO REARM', flush=True)
 
 
+def load_modules(insmod):
+    # systemd rechecks the manifest on every start. Never unload a live relay.
+    for name in ('crc-itu-t', 'uhid', 'hid-multitouch', 'ylp-oem'):
+        if not (SYS/'module'/name.replace('-', '_')).is_dir():
+            args = ['active=1'] if name == 'ylp-oem' else []
+            subprocess.run([insmod, name+'.ko', *args], check=True)
+
+
+def resume_listener(c):
+    if not c['stock']:
+        return False
+    if (not c['oem'] or not c['parked'] or c['irq_masked'] or
+            c['powered'] or c['opened'] or c['attempted'] or c['fault']):
+        raise OSError('relay not idle')
+    # blocked stays set until a new insertion. Never resend ready-stock.
+    return True
+
+
 if __name__ == '__main__':
-    # Wait only for asynchronous supplier registration. No retry after acquisition.
+    if len(sys.argv) == 2:
+        load_modules(sys.argv[1])
     for _ in range(600):
         try:
             if (PORT/'counts').exists() and Path('/dev/uhid').exists():
@@ -262,4 +285,9 @@ if __name__ == '__main__':
         time.sleep(.1)
     else:
         raise TimeoutError('Pogo suppliers unavailable')
-    run()
+    try:
+        resume = resume_listener(read_counts())
+    except OSError as exc:
+        print('YLP_POGO STOP', exc, flush=True)
+        sys.exit(78)
+    run(resume)

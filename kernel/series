@@ -2,3 +2,4 @@
 0002-bindings-and-dts.patch
 0004-media-iris-Preserve-timestamps-on-error-buffers.patch
 0005-media-iris-Recycle-decoder-buffers-for-non-display-p.patch
+0006-input-ylp-pogo-reinsert.patch

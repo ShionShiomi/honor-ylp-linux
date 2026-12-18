@@ -73,7 +73,7 @@ means a different integration on this board. No tablet ran this public export.
 | Audio and video | Earlier desktop duplex audio worked. Direct Iris decode matched reference NV12 output for 24 frames each of H.264, HEVC, VP9 and AV1. | Protected audio routing is outside the base configuration. FFmpeg M2M reported first-frame corruption for the first three codecs and lacked an AV1 path. |
 | Power | Earlier short system suspend cycles resumed. | Long standby reliability, power consumption and reset causes remain open. |
 | Pogo idle | Paired services were active with the keyboard detached, detect high, zero probes, UART suspended and IRQ unmasked. | No attached-input or sustained heartbeat test on that build. |
-| Pogo hot-plug | Earlier same-kernel H12 tests registered late attachment and awake reattachment with key and touchpad input. | After detaching during keyboard sleep, one reattachment lost the link briefly. One service recheck restored input. Stability after the heartbeat rollback remains unverified. |
+| Pogo hot-plug | Earlier same-kernel H12 tests registered late attachment and awake reattachment with key and touchpad input. | After detaching during keyboard sleep, one reattachment lost the link briefly. One service recheck restored input. The current policy still needs a tablet test. |
 | System suspend/resume with keyboard attached | **Unverified.** | Keyboard protocol sleep and independent system suspend tests do not establish this case. |
 | Cover close | Earlier same-kernel runs confirmed GNOME session locking and display off. A keyboard sleep acknowledgement timed out in one version and matched after two retries in a later version. | No claim of system suspend on lid close. |
 
@@ -84,18 +84,28 @@ relay endpoint are absent from the base board target. The cover helper
 requires an explicit numeric `YLP_SEAT_UID` for the local Wayland session.
 No accessory daemon or fallback profile is bundled.
 
-### Pogo heartbeat rollback
+### Pogo display transitions and recovery
 
-A user reported that keyboard input stopped after waking the tablet with
-the previous service revision. The cause remains unknown. This revision
-restores fixed 500 ms deadlines and checks them before reading pending
-serial data. A delayed event loop can count multiple elapsed intervals
-at once. Three consecutive misses end a normal session.
+A locked tablet stopped accepting keyboard input when the display went
+off and the service did not match an ACK within 23 ms. The system had
+not suspended. A verified session now retries display notifications
+twice with the original sequence and continues after the last timeout.
+Only the sleep transaction requests removal monitoring.
 
-Run the timing tests with Python 3 from the repository root. They use
-local sockets and a simulated clock. They cover the polling boundary,
-invalid frames, sleep and wake. Recovery after a real system suspend
-still needs testing.
+The event loop processes readable frames before sampling the heartbeat.
+A delayed dispatch counts one interval. Three consecutive missed samples
+still end a normal session.
+
+After an abnormal close the stock relay waits for at least 100 ms of
+observed idle high and a new falling interrupt. It grants no software
+probe on failure. A supervisor can restart auto.py with an absolute
+insmod path as its sole argument. It reuses resident modules and skips
+initial detection on an already configured idle port. Exit status 78
+indicates that startup could not verify a safe relay state.
+
+The new policy has offline coverage only. Real lock, wake and insertion
+after a failed session still need testing. Run the socket and timer tests
+with Python 3 from the repository root.
 
 ```sh
 python3 -IB pogo/tests/heartbeat.py
@@ -123,8 +133,8 @@ private. Nothing installs or starts this helper automatically.
 | Input | Revision |
 | --- | --- |
 | Linux v7.4-rc6 | `292ac9b693fa0ccb541abb54c60a8507507ce364` |
-| Linux port main | `503a7fb94c65278a2085db4289694667ab113ea8` |
-| Integration main | `01b9cff5b459a0ed671fad34d0686692c93a1f23` |
+| Linux port main | `14d521e9c5391e4d70748e57ec33997cfd7331bc` |
+| Integration main | `36d81b70846c656b5b7850261aef6a7c7624e2f4` |
 
 The Iris driver includes Radxa patches 0004 and 0005 by Xilin Wu.
 They preserve timestamps on error buffers and recycle successful hidden
