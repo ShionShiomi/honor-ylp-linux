@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/dts-v1/;
+
+#include "kaanapali.dtsi"
+#include "pmih0108-kaanapali.dtsi"
+
+/delete-node/ &{/reserved-memory};
+#include "honor-ylp-w00-reserved.dtsi"
+
+#include "honor-ylp-w00.dtsi"
+#include "honor-ylp-w00-interconnects.dtsi"
+
+/ {
+	/* Only the early-booted SoCCP participates in this configuration. */
+	smp2p-adsp {
+		status = "disabled";
+	};
+
+	smp2p-cdsp {
+		status = "disabled";
+	};
+
+	pmic-glink {
+		compatible = "qcom,kaanapali-pmic-glink", "qcom,pmic-glink";
+	};
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		framebuffer@fc800000 {
+			compatible = "simple-framebuffer";
+			reg = <0 0xfc800000 0 0x01a13000>;
+			width = <3200>;
+			height = <2136>;
+			stride = <12800>;
+			format = "x8r8g8b8";
+			clocks = <&gcc GCC_DISP_HF_AXI_CLK>;
+			display = <&mdss_mdp>;
+		};
+	};
+};
+
+&{/reserved-memory/splash_region} {
+	no-map;
+};
+
+&iris {
+	firmware-name = "qcom/kaanapali/ylp-w00/vpu40_2v.mbn";
+	status = "okay";
+
+	pixel {
+		/* Keep the low MiB outside the OEM non-secure pixel window. */
+		iommu-ranges = <0x00100000 0xffb00000>;
+	};
+};

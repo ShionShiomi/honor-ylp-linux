@@ -1,0 +1,330 @@
+/* YLP_W00_VB firmware reservation geometry and allocation order. See README.md. */
+/ {
+	reserved_memory: reserved-memory {
+		#address-cells = <0x02>;
+		#size-cells = <0x02>;
+		ranges;
+		gunyah_hyp_mem: gunyah_hyp_region@80000000 {
+			no-map;
+			reg = <0x00 0x80000000 0x00 0xe00000>;
+		};
+		reserved: reserved_region@80e00000 {
+			no-map;
+			reg = <0x00 0x80e00000 0x00 0x400000>;
+		};
+		cpucp_pdp_mem: cpucp_pdp_region@81200000 {
+			no-map;
+			reg = <0x00 0x81200000 0x00 0x200000>;
+		};
+		qseecom_mem: qseecom_region {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x00 0x00 0x00 0xffffffff>;
+			reusable;
+			alignment = <0x00 0x400000>;
+			size = <0x00 0x1400000>;
+		};
+		qseecom_ta_mem: qseecom_ta_region {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x00 0x00 0x00 0xffffffff>;
+			reusable;
+			alignment = <0x00 0x400000>;
+			size = <0x00 0x1400000>;
+		};
+		xbl_dtlog_mem: xbl_dtlog_region@81a00000 {
+			no-map;
+			reg = <0x00 0x81a00000 0x00 0x60000>;
+		};
+		aop_image_mem: aop_image_region@81c00000 {
+			no-map;
+			reg = <0x00 0x81c00000 0x00 0x60000>;
+		};
+		aop_cmd_db_mem: aop_cmd_db_region@81c60000 {
+			compatible = "qcom,cmd-db";
+			no-map;
+			reg = <0x00 0x81c60000 0x00 0x20000>;
+		};
+		aop_tme_uefi_merged_mem: aop_tme_uefi_merged_region@81c80000 {
+			no-map;
+			reg = <0x00 0x81c80000 0x00 0x74000>;
+		};
+		smem_mem: smem_region@81d00000 {
+			compatible = "qcom,smem";
+			reg = <0x00 0x81d00000 0x00 0x200000>;
+			hwlocks = <&tcsr_mutex 3>;
+			no-map;
+		};
+		pdp_ns_shared_mem: pdp_ns_shared_region@81f00000 {
+			no-map;
+			reg = <0x00 0x81f00000 0x00 0x100000>;
+		};
+		cpucp_scandump_mem: cpucp_scandump_region@82000000 {
+			no-map;
+			reg = <0x00 0x82000000 0x00 0x380000>;
+		};
+		adsp_mhi_mem: adsp_mhi_region@82380000 {
+			no-map;
+			reg = <0x00 0x82380000 0x00 0x20000>;
+		};
+		soccp_sdi_mem: soccp_sdi_region@823a0000 {
+			no-map;
+			reg = <0x00 0x823a0000 0x00 0x40000>;
+		};
+		pmic_minii_dump_mem: pmic_minii_dump_region@823e0000 {
+			no-map;
+			reg = <0x00 0x823e0000 0x00 0x80000>;
+		};
+		qup_fw_mem: qup_fw_region@82460000 {
+			no-map;
+			reg = <0x00 0x82460000 0x00 0x18000>;
+		};
+		pvm_fw_mem: pvm_fw_region@824a0000 {
+			no-map;
+			reg = <0x00 0x824a0000 0x00 0x100000>;
+		};
+		tz_stat_mem: tz_stat_region@82700000 {
+			no-map;
+			reg = <0x00 0x82700000 0x00 0x100000>;
+		};
+		qdss_apps_mem: qdss_apps_region@82800000 {
+			compatible = "shared-dma-pool";
+			reg = <0x00 0x82800000 0x00 0x2000000>;
+			reusable;
+		};
+		dsm_partition_1_mem: dsm_partition_1_region@84a00000 {
+			no-map;
+			reg = <0x00 0x84a00000 0x00 0x5500000>;
+			status = "disabled";
+		};
+		dsm_partition_2_mem: dsm_partition_2_region@89f00000 {
+			no-map;
+			reg = <0x00 0x89f00000 0x00 0x100000>;
+			status = "disabled";
+		};
+		mpss_mem: mpss_region@8aa00000 {
+			no-map;
+			reg = <0x00 0x8aa00000 0x00 0xe100000>;
+			status = "disabled";
+		};
+		q6_mpss_dtb_mem: q6_mpss_dtb_region@99500000 {
+			no-map;
+			reg = <0x00 0x99500000 0x00 0x80000>;
+			status = "disabled";
+		};
+		ipa_fw_mem: ipa_fw_region@99580000 {
+			no-map;
+			reg = <0x00 0x99580000 0x00 0x10000>;
+		};
+		ipa_gsi_mem: ipa_gsi_region@99590000 {
+			no-map;
+			reg = <0x00 0x99590000 0x00 0xa000>;
+		};
+		gpu_microcode_mem: gpu_microcode_region@9959a000 {
+			no-map;
+			reg = <0x00 0x9959a000 0x00 0x2000>;
+		};
+		sp_mem: sp_region {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x00 0x00 0x00 0xffffffff>;
+			reusable;
+			alignment = <0x00 0x400000>;
+			size = <0x00 0x1000000>;
+		};
+		camera_mem: camera_region@99600000 {
+			no-map;
+			reg = <0x00 0x99600000 0x00 0x800000>;
+		};
+		camera_2_mem: camera_2_region@99e00000 {
+			no-map;
+			reg = <0x00 0x99e00000 0x00 0x800000>;
+		};
+		video_mem: video_region@9a600000 {
+			no-map;
+			reg = <0x00 0x9a600000 0x00 0x800000>;
+		};
+		cvp_mem: cvp_region@9ae00000 {
+			no-map;
+			reg = <0x00 0x9ae00000 0x00 0x700000>;
+		};
+		cdsp_mem: cdsp_region@9b500000 {
+			no-map;
+			reg = <0x00 0x9b500000 0x00 0x1900000>;
+		};
+		q6_cdsp_dtb_mem: q6_cdsp_dtb_region@9ce00000 {
+			no-map;
+			reg = <0x00 0x9ce00000 0x00 0x80000>;
+		};
+		spu_tz_shared_mem: spu_secure_shared_memory_region@9fc80000 {
+			no-map;
+			reg = <0x00 0x9fc80000 0x00 0x40000>;
+		};
+		spu_modem_shared_mem: spu_secure_shared_memory_region@9fcc0000 {
+			no-map;
+			reg = <0x00 0x9fcc0000 0x00 0x40000>;
+		};
+		spss_region_mem: spss_region_region@9fd00000 {
+			no-map;
+			reg = <0x00 0x9fd00000 0x00 0x2e0000>;
+		};
+		dcp_dtb_mem: dcp_dtb_region@a0050000 {
+			no-map;
+			reg = <0x00 0xa0050000 0x00 0x80000>;
+		};
+		dcp_mem: dcp_region@a00d0000 {
+			no-map;
+			reg = <0x00 0xa00d0000 0x00 0x300000>;
+		};
+		soccp_mem: soccp_region@a03d0000 {
+			no-map;
+			reg = <0x00 0xa03d0000 0x00 0x800000>;
+		};
+		soccp_dtb_mem: soccp_dtb_region@a08d0000 {
+			no-map;
+			reg = <0x00 0xa0bd0000 0x00 0x80000>;
+		};
+		q6_adsp_dtb_mem: q6_adsp_dtb_region@a1380000 {
+			no-map;
+			reg = <0x00 0xa1380000 0x00 0x80000>;
+		};
+		adspslpi_mem: adspslpi_region@a1400000 {
+			no-map;
+			reg = <0x00 0xa1400000 0x00 0x8980000>;
+		};
+		hypervisor_extended_heap_mem: hypervisor_extended_heap_region@c3dd0000 {
+			no-map;
+			reg = <0x00 0xc3dd0000 0x00 0xa30000>;
+		};
+		xbl_ramdump_mem: xbl_ramdump_region@d7800000 {
+			no-map;
+			reg = <0x00 0xd7800000 0x00 0x1c0000>;
+		};
+		global_sync_mem: global_sync_region@d7a00000 {
+			no-map;
+			reg = <0x00 0xd7a00000 0x00 0x200000>;
+		};
+		tz_merged_mem: tz_merged_region@d8000000 {
+			no-map;
+			reg = <0x00 0xd8000000 0x00 0x800000>;
+		};
+		trust_ui_vm_mem: trust_ui_vm_region@f3800000 {
+			compatible = "shared-dma-pool";
+			reg = <0x00 0xf3800000 0x00 0x4400000>;
+			reusable;
+			alignment = <0x00 0x400000>;
+		};
+		oem_vm_mem: oem_vm_region@f7c00000 {
+			compatible = "shared-dma-pool";
+			reg = <0x00 0xf7c00000 0x00 0x4c00000>;
+			reusable;
+			alignment = <0x00 0x400000>;
+		};
+		oemvm_heap_cma: oemvm_ta_region {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x00 0x00 0x00 0xffffffff>;
+			reusable;
+			alignment = <0x00 0x400000>;
+			size = <0x00 0x14000000>;
+		};
+		rainbow_mem: rainbow_mem@ff300000 {
+			no-map;
+			reg = <0x00 0xff300000 0x00 0x400000>;
+		};
+		bootfail_mem: bootfail_mem@ff700000 {
+			no-map;
+			reg = <0x00 0xff700000 0x00 0x800>;
+		};
+		vm_comm_mem: vm_comm_mem_region {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x00 0x00 0x00 0xffffffff>;
+			reusable;
+			alignment = <0x00 0x400000>;
+			size = <0x00 0x800000>;
+		};
+		llcc_lpi_mem: llcc_lpi_region@ff800000 {
+			no-map;
+			reg = <0x00 0xff800000 0x00 0x800000>;
+		};
+		cdsp_eva_mem: cdsp_eva_region {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x00 0x00 0x00 0xffffffff>;
+			reusable;
+			alignment = <0x00 0x400000>;
+			size = <0x00 0x400000>;
+		};
+		non_secure_display_memory: non_secure_display_region {
+			compatible = "shared-dma-pool";
+			reusable;
+			alloc-ranges = <0x00 0x00 0x00 0xffffffff>;
+			size = <0x00 0xc800000>;
+			alignment = <0x00 0x400000>;
+		};
+		adsp_mem_heap: adsp_heap_region {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x00 0x00 0x00 0xffffffff>;
+			reusable;
+			alignment = <0x00 0x400000>;
+			size = <0x00 0xc00000>;
+		};
+		qmc_dma_mem: qmc_dma_region {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x00 0x00 0x00 0xffffffff>;
+			reusable;
+			alignment = <0x00 0x400000>;
+			size = <0x00 0x1000000>;
+		};
+		system_cma: linux,cma {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x00 0x00 0x00 0xffffffff>;
+			reusable;
+			alignment = <0x00 0x400000>;
+			size = <0x00 0x2400000>;
+			linux,cma-default;
+		};
+		lcp_dare_pool: lcp_dare_region {
+			compatible = "shared-dma-pool";
+			reg = <0x08 0x80000000 0x00 0x6000000>;
+			reusable;
+			alignment = <0x00 0x400000>;
+		};
+		kinfo_mem: debug_kinfo_region {
+			alloc-ranges = <0x00 0x00 0xffffffff 0xffffffff>;
+			size = <0x00 0x1000>;
+			no-map;
+		};
+		va_md_mem: va_md_mem_region {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x00 0x00 0x00 0xffffffff>;
+			reusable;
+			size = <0x00 0x1000000>;
+		};
+		ramoops_mem: ramoops-region {
+			alloc-ranges = <0x01 0x00 0xfffffffe 0xffffffff>;
+			size = <0x00 0x200000>;
+			no-map;
+		};
+		dump_mem: dump_mem_region {
+			alloc-ranges = <0x01 0x00 0xfffffffe 0xffffffff>;
+			size = <0x00 0x5e00000>;
+		};
+		fastrpc_far_region: fastrpc_far_region {
+		};
+		cnss_wlan_region {
+			size = <0x00 0x2000000>;
+			alignment = <0x00 0x400000>;
+			reusable;
+			alloc-ranges = <0x00 0x00 0x00 0xffffffff>;
+			compatible = "shared-dma-pool";
+		};
+		splash_region {
+			label = "cont_splash_region";
+			reg = <0x00 0xfc800000 0x00 0x2b00000>;
+		};
+		demura_region_0 {
+			label = "demura hfc region 0";
+			reg = <0x00 0x00 0x00 0x00>;
+		};
+		demura_region_1 {
+			label = "demura hfc region 1";
+			reg = <0x00 0x00 0x00 0x00>;
+		};
+	};
+};

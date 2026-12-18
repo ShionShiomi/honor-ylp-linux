@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* YLP-W00 VB only. Keep PCIe, WLAN_EN, FMD and the second radio dormant. */
+#include "honor-ylp-w00-wireless.dtsi"
+#include "pmh0104-kaanapali.dtsi"
+
+/ {
+	aliases {
+		serial0 = &uart18;
+	};
+};
+
+&apps_rsc {
+	regulators-2 {
+		ylp_s7f: smps7 {
+			regulator-name = "pmh0110_f_s7";
+			regulator-min-microvolt = <1224000>;
+			regulator-max-microvolt = <1430000>;
+		};
+
+		ylp_s8f: smps8 {
+			regulator-name = "pmh0110_f_s8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <2000000>;
+		};
+	};
+
+	regulators-4 {
+		ylp_l2g: ldo2 {
+			regulator-name = "pmh0110_g_l2";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_AUTO>;
+		};
+
+		ylp_l3g: ldo3 {
+			regulator-name = "pmh0110_g_l3";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_AUTO>;
+		};
+	};
+
+	regulators-5 {
+		compatible = "qcom,pmh0104-rpmh-regulators";
+		qcom,pmic-id = "J_E1";
+
+		ylp_s1j: smps1 {
+			regulator-name = "pmh0104_s1";
+			regulator-min-microvolt = <400000>;
+			regulator-max-microvolt = <1000000>;
+		};
+
+		ylp_s2j: smps2 {
+			regulator-name = "pmh0104_s2";
+			regulator-min-microvolt = <500000>;
+			regulator-max-microvolt = <1100000>;
+		};
+	};
+};
+
+&i2c_hub_1 {
+	status = "okay";
+
+	ylp_radio: power-sequencer@75 {
+		compatible = "honor,ylp-w00-sd360tr";
+		reg = <0x75>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&ylp_bt_en &ylp_sw_ctrl>;
+
+		bt-enable-gpios = <&pmh0104_j_e1_gpios 5 GPIO_ACTIVE_HIGH>;
+		vdd18-aon-supply = <&ylp_l2g>;
+		vdd12-io-supply = <&ylp_l3g>;
+		vdd-cx-supply = <&ylp_s1j>;
+		vdd-dig-supply = <&ylp_s2j>;
+		vdd-rfa1p25-supply = <&ylp_s7f>;
+		vdd-rfa1p8-supply = <&ylp_s8f>;
+	};
+};
+
+&pmh0104_j_e1_gpios {
+	ylp_bt_en: bt-en-state {
+		pins = "gpio5";
+		function = "normal";
+		power-source = <1>;
+		bias-disable;
+	};
+};
+
+&qupv3_3 {
+	status = "okay";
+};
+
+&tlmm {
+	ylp_sw_ctrl: bt-sw-ctrl-state {
+		pins = "gpio18";
+		function = "wcn_sw_ctrl";
+	};
+};
+
+&uart18 {
+	status = "okay";
+
+	bluetooth {
+		compatible = "qcom,wcn7861-bt";
+		max-speed = <8000000>;
+		honor,radio-sequencer = <&ylp_radio>;
+	};
+};

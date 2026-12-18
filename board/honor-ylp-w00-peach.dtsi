@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* YLP-W00 VB, standalone Peach. Share the regulator descriptions only. */
+#include "honor-ylp-w00-brahma.dtsi"
+
+&uart18 {
+	status = "disabled";
+};
+
+&qupv3_3 {
+	status = "disabled";
+};
+
+&apps_rsc {
+	regulators-6 {
+		compatible = "qcom,pmh0110-rpmh-regulators";
+		qcom,pmic-id = "I_E0";
+
+		ylp_l3i: ldo3 {
+			regulator-name = "pmh0110_i_l3";
+			regulator-min-microvolt = <880000>;
+			regulator-max-microvolt = <920000>;
+		};
+	};
+};
+
+&pcie0 {
+	status = "okay";
+};
+
+&pcie0_phy {
+	/* Kaanapali RC0 PHY routing, YLP voltage ranges. */
+	vdda-phy-supply = <&ylp_l3i>;
+	vdda-pll-supply = <&l1d>;
+	status = "okay";
+};
+
+&pcie_port0 {
+	wifi@0 {
+		/* The sequencer owns the vote on this shared AON supply. */
+		vddaon-supply = <&ylp_l2g>;
+		honor,radio-sequencer = <&ylp_radio>;
+		status = "okay";
+	};
+};
+
+&ylp_radio {
+	pinctrl-names = "default", "wlan-on", "wlan-off";
+	pinctrl-0 = <&ylp_wlan_off &ylp_sw_ctrl &ylp_wl_cx &ylp_host_sol>;
+	pinctrl-1 = <&ylp_wlan_on &ylp_sw_ctrl &ylp_wl_cx &ylp_host_sol>;
+	pinctrl-2 = <&ylp_wlan_off &ylp_sw_ctrl &ylp_wl_cx &ylp_host_sol>;
+};
+
+&tlmm {
+	ylp_wlan_on: wlan-on-state {
+		pins = "gpio16";
+		function = "gpio";
+		bias-pull-up;
+		drive-strength = <16>;
+		output-high;
+	};
+
+	ylp_wlan_off: wlan-off-state {
+		pins = "gpio16";
+		function = "gpio";
+		bias-pull-down;
+		drive-strength = <2>;
+		output-low;
+	};
+
+	ylp_wl_cx: wl-cx-state {
+		pins = "gpio19";
+		function = "wcn_sw";
+	};
+
+	ylp_host_sol: host-sol-state {
+		pins = "gpio204";
+		function = "gpio";
+		bias-pull-down;
+		drive-strength = <4>;
+	};
+};

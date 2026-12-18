@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* YLP-W00 VB. Transport wiring only. The two radios share a Peach PMU. */
+#include <dt-bindings/gpio/gpio.h>
+
+&pcie0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&ylp_pcie0_default>;
+	status = "disabled";
+};
+
+&pcie0_phy {
+	/* No confirmed board supplies for this PHY yet. */
+	status = "disabled";
+};
+
+&pcie_port0 {
+	reset-gpios = <&tlmm 102 GPIO_ACTIVE_LOW>;
+	wake-gpios = <&tlmm 104 GPIO_ACTIVE_LOW>;
+
+	wifi@0 {
+		compatible = "pci17cb,110e";
+		reg = <0x10000 0 0 0 0>;
+		status = "disabled";
+	};
+};
+
+&tlmm {
+	ylp_pcie0_default: pcie0-default-state {
+		perst-n-pins {
+			pins = "gpio102";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+
+		clkreq-n-pins {
+			pins = "gpio103";
+			function = "pcie0_clk_req_n";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+
+		wake-n-pins {
+			pins = "gpio104";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+	};
+
+	ylp_uart18_default: uart18-default-state {
+		cts-rx-pins {
+			pins = "gpio24", "gpio27";
+			function = "qup3_se5";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		rts-pins {
+			pins = "gpio25";
+			function = "qup3_se5";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+
+		tx-pins {
+			pins = "gpio26";
+			function = "qup3_se5";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+	};
+};
+
+&uart18 {
+	/* Brahma HCI initialisation and shared power are not described yet. */
+	pinctrl-0 = <&ylp_uart18_default>;
+	status = "disabled";
+};

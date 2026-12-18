@@ -1,0 +1,128 @@
+Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+iommu/dma: Keep reserved regions below the IOVA rbtree anchor
+Reported-by: Sashiko <sashiko-bot@kernel.org>
+Reviewed-by: Krzysztof Kozlowski <krzk@kernel.org>
+Reviewed-by: Dmitry Baryshkov <dmitry.baryshkov@oss.qualcomm.com>
+Co-developed-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+
+Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+iommu: Use resource_size_t for reserved region length
+Reported-by: Sashiko <sashiko-bot@kernel.org>
+Reviewed-by: Krzysztof Kozlowski <krzk@kernel.org>
+Reviewed-by: Dmitry Baryshkov <dmitry.baryshkov@oss.qualcomm.com>
+Acked-by: Rob Herring (Arm) <robh@kernel.org>
+Co-developed-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+
+Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+iommu/of: Make OF_IOMMU depend on OF_ADDRESS
+Suggested-by: Rob Herring <robh@kernel.org>
+Reviewed-by: Krzysztof Kozlowski <krzk@kernel.org>
+Co-developed-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+
+Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+iommu/of: Add support for "iommu-ranges" on a device node
+Suggested-by: Rob Herring <robh@kernel.org>
+Reviewed-by: Dmitry Baryshkov <dmitry.baryshkov@oss.qualcomm.com>
+Reviewed-by: Krzysztof Kozlowski <krzk@kernel.org>
+Co-developed-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+
+Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+media: iris: Fix runtime PM reference imbalance on failed resume
+Reviewed-by: Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+Signed-off-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+
+Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+media: iris: Disable the system error work on removal
+Reviewed-by: Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+Signed-off-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+
+Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+media: iris: Fix use-after-free on unbind with open sessions
+Reported-by: sashiko-bot <sashiko-bot@kernel.org>
+Signed-off-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+
+Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+media: iris: Wake up blocked clients when the driver is removed
+Signed-off-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+
+Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+dt-bindings: media: qcom,venus: Add context bank subnodes to common schema
+Reviewed-by: Krzysztof Kozlowski <krzysztof.kozlowski@oss.qualcomm.com>
+Reviewed-by: Bryan O'Donoghue <bryan.odonoghue@linaro.org>
+Signed-off-by: Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+
+Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+dt-bindings: media: qcom,sm8550-iris: Add context bank subnodes
+Reviewed-by: Krzysztof Kozlowski <krzysztof.kozlowski@oss.qualcomm.com>
+Reviewed-by: Bryan O'Donoghue <bryan.odonoghue@linaro.org>
+Co-developed-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+
+Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+dt-bindings: media: qcom,sm8750-iris: Add context bank subnodes
+Reviewed-by: Krzysztof Kozlowski <krzysztof.kozlowski@oss.qualcomm.com>
+Co-developed-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+
+Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+media: iris: Add non-pixel and pixel context bank devices
+Reviewed-by: Dmitry Baryshkov <dmitry.baryshkov@oss.qualcomm.com>
+Co-developed-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+
+Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+media: iris: Route buffers to the matching context bank device
+Reviewed-by: Dmitry Baryshkov <dmitry.baryshkov@oss.qualcomm.com>
+Co-developed-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+
+Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+media: iris: Skip DMA mask setup when the core device has no IOMMU
+Reviewed-by: Dmitry Baryshkov <dmitry.baryshkov@oss.qualcomm.com>
+Co-developed-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+
+Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+media: iris: wait for vpu NoC to enter low power during power off
+Co-developed-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+
+Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+media: dt-bindings: qcom-kaanapali-iris: Add kaanapali video codec binding
+Signed-off-by: Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+
+Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+media: iris: add iris4 specific H265 line buffer calculation
+Co-developed-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+
+Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+media: iris: add platform data for kaanapali
+Co-developed-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+
+Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+arm64: dts: qcom: kaanapali: add iris video node
+Co-developed-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+
+Wangao Wang <wangao.wang@oss.qualcomm.com>
+media: iris: add AV1 decode buffer size support for vpu4x
+Signed-off-by: Wangao Wang <wangao.wang@oss.qualcomm.com>

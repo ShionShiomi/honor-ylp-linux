@@ -1,0 +1,119 @@
+# Mainline Linux on HONOR MagicPad 3 Pro (YLP-W00)
+
+**Unofficial Developer Preview · source only** for the YLP-W00 VB (SM8850P).
+This independent port builds on mainline Linux v7.4-rc6. It carries local
+drivers, board changes and third-party patches that have not all landed
+upstream. HONOR does not maintain this project.
+
+Start with the offline build below. The result is a development tree and a
+base device tree. The tablet tests used additional device-tree integration,
+firmware, an early userspace and a configured system. This repository omits
+those deployment inputs and provides no ready-to-boot image. Do not deploy
+the base DTB as a replacement for a working tablet configuration.
+
+## Reproduce the build
+
+Use an x86-64 Linux host with Nix and Git. From this repository, enter the
+pinned shell (LLVM 21) and keep the following commands in the same shell.
+Choose a workspace outside any Git checkout, with room for Linux and its
+object files.
+
+```sh
+nix-shell --pure
+work=$(mktemp -d)
+git clone --depth 1 --branch v7.4-rc6 --no-checkout \
+  https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git "$work/upstream"
+tools/prepare.sh "$work/upstream" "$work/linux"
+tools/build.sh "$work/linux" "$work/obj" check
+```
+
+An existing Linux repository containing the pinned commit also works.
+Preparation exports [the upstream commit](kernel/upstream), applies
+[the series](kernel/series) in order (Linux changes, then bindings and
+SoC DTS integration), and copies [the board files](board/) into
+`arch/arm64/boot/dts/qcom/`. It checks all 246 resulting paths against
+[SHA-256 digests](kernel/files.sha256) of the merged sources. Always use
+a new destination. No checkout of the input repository is required.
+
+`check` resolves [the ARM64 configuration](kernel/preview.config), builds
+`arch/arm64/boot/dts/qcom/kaanapali-honor-ylp-w00.dtb` under the object
+directory, and compiles sleep, battery, display and keyboard relay objects.
+To continue through kernel linking and module builds, run
+
+```sh
+tools/build.sh "$work/linux" "$work/obj" full
+```
+
+Look for `arch/arm64/boot/Image`, in-tree modules and the external Pogo
+modules in `relay/` under the object directory. The preview suffix and empty
+embedded firmware list differ from the tested tablet build. Supply any
+required GPU, video, radio or DSP firmware separately under its own terms.
+
+### NixOS
+
+Outside the shell, evaluate the minimal ARM64 stage 2 system and ext4
+root filesystem with `nix-instantiate nixos -A rootfs`. To build locally
+with a configured AArch64 builder or emulation, use
+`nix-build nixos -A rootfs --no-out-link`. The [configuration](nixos/)
+expects an external kernel and stage 1, a root label of `YLP-ROOTFS` and a
+locked root account. It provides no login credentials, desktop, remote
+access or automatic hardware services. Plan access and storage separately.
+
+## Hardware evidence and limits
+
+The observations below come from one VB tablet. “Paired” means the kernel
+revision listed below with the last recorded system integration. “Earlier”
+means a different integration on this board. No tablet ran this public export.
+
+| Area | Observed on hardware | Remaining limits |
+| --- | --- | --- |
+| Boot, UFS and USB | Paired system booted NixOS, matched the full boot volume and running config, reached SSH over USB NCM and reported two UFS lanes at G5 with zero faults in the sample. | A coredump registration unit failed. Cable re-enumeration and host network recovery have varied. |
+| Display, GPU and touch | Earlier Wayland sessions showed Mesa MSM activity, 120 Hz display and touch interaction. | A previous cable change stalled touch. The base DTS describes an inherited framebuffer. |
+| Wi-Fi, Bluetooth and sensors | Earlier tests obtained a Wi-Fi route, transferred data, paired Bluetooth and observed motion and light events. | Separate firmware and board integration required. |
+| Audio and video | Earlier desktop duplex audio worked. Direct Iris decode matched reference NV12 output for 24 frames each of H.264, HEVC, VP9 and AV1. | Protected audio routing is outside the base configuration. FFmpeg M2M reported first-frame corruption for the first three codecs and lacked an AV1 path. |
+| Power | Earlier short system suspend cycles resumed. | Long standby reliability, power consumption and reset causes remain open. |
+| Pogo idle | Paired services were active with the keyboard detached, detect high, zero probes, UART suspended and IRQ unmasked. | No attached-input or sustained heartbeat test on that build. |
+| Pogo hot-plug | Earlier same-kernel H12 tests registered late attachment and awake reattachment with key and touchpad input. | After detaching during keyboard sleep, one reattachment lost the link briefly. One service recheck restored input. The revised heartbeat logic needs a stability test. |
+| System suspend/resume with keyboard attached | **Unverified.** | Keyboard protocol sleep and independent system suspend tests do not establish this case. |
+| Cover close | Earlier same-kernel runs confirmed GNOME session locking and display off. A keyboard sleep acknowledgement timed out in one version and matched after two retries in a later version. | No claim of system suspend on lid close. |
+
+The [Pogo sources](pogo/) implement serial framing, UHID input, posture
+and session locking. The tested UART default pin group used PMIH GPIO12
+with bias, input and output disabled. That integrated pin group and the
+relay endpoint are absent from the base board target. The cover helper
+requires an explicit numeric `YLP_SEAT_UID` for the local Wayland session.
+No accessory daemon or fallback profile is bundled.
+
+## Optional diagnostics
+
+Sleep tracing, stage display, debugfs and dynamic debug are off by default.
+The normal display configuration suppresses the test pattern. For a separate
+instrumented check, run inside the shell
+
+```sh
+YLP_TRACE=1 tools/build.sh "$work/linux" "$work/trace" check
+```
+
+Use the same variable with `full` to build the instrumented kernel. Sleep
+tracing allocates per-CPU buffers and can affect timing. On an already
+running system, [diagnostics.sh](tools/diagnostics.sh) requires an explicit
+mode. `status` reads system state, `log` prints the kernel log, `follow`
+streams messages and `fdt` emits binary device-tree data. Keep raw output
+private. Nothing installs or starts this helper automatically.
+
+## Source provenance and verification
+
+| Input | Revision |
+| --- | --- |
+| Linux v7.4-rc6 | `292ac9b693fa0ccb541abb54c60a8507507ce364` |
+| Linux port main | `550df84cf766f6d3222534b2a55df5ad0e08edd1` |
+| Integration main | `5b96b6dd012ff7abf37e1db35edc5eb4a755332b` |
+
+The two port revisions identify source snapshots. Their histories are
+outside this repository. The patch series captures the final tree difference,
+including merge resolutions. Offline checks covered clean replay, source
+digests, default and traced `check` builds, and NixOS derivation evaluation.
+Full kernel and module linking, root filesystem construction, schema checks,
+QEMU and hardware testing of this export remain outstanding.
+
+See [licensing by directory](LICENSE.md) and [third-party credits](kernel/CREDITS).

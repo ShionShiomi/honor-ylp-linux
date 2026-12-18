@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* Playback through the WCD RX codec DMA only. No PA GPIO, WSA or VA TDM. */
+#include <dt-bindings/sound/qcom,q6afe.h>
+
+/ {
+	sound {
+		compatible = "qcom,kaanapali-sndcard", "qcom,sm8450-sndcard";
+		model = "YLP-W00-Audio2";
+		audio-routing = "IN1_HPHL", "HPHL_OUT",
+				"IN2_HPHR", "HPHR_OUT";
+
+		wcd-playback-dai-link {
+			link-name = "WCD Playback";
+
+			codec {
+				sound-dai = <&ylp_wcd 0>, <&swr1 0>, <&lpass_rxmacro 0>;
+			};
+
+			cpu {
+				sound-dai = <&q6apmbedai RX_CODEC_DMA_RX_0>;
+			};
+
+			platform {
+				sound-dai = <&q6apm>;
+			};
+		};
+	};
+
+	ylp_wcd: audio-codec {
+		/* The common driver also checks CHIPID_WCD9395 at runtime. */
+		compatible = "qcom,wcd9390-codec";
+		#sound-dai-cells = <1>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&ylp_wcd_reset>;
+		reset-gpios = <&tlmm 161 GPIO_ACTIVE_LOW>;
+		qcom,rx-device = <&ylp_wcd_rx>;
+		qcom,tx-device = <&ylp_wcd_tx>;
+
+		qcom,micbias1-microvolt = <2700000>;
+		qcom,micbias2-microvolt = <2700000>;
+		qcom,micbias3-microvolt = <2700000>;
+		qcom,micbias4-microvolt = <2700000>;
+
+		vdd-rxtx-supply = <&l15b>;
+		vdd-io-supply = <&l15b>;
+		vdd-buck-supply = <&l15b>;
+		vdd-px-supply = <&l15b>;
+		vdd-mic-bias-supply = <&ylp_bob1>;
+	};
+};
+
+&apps_rsc {
+	regulators-0 {
+		ylp_bob1: bob1 {
+			regulator-name = "pmh0101_bob1";
+			regulator-min-microvolt = <3296000>;
+			regulator-max-microvolt = <3296000>;
+		};
+	};
+};
+
+&remoteproc_adsp {
+	firmware-name = "qcom/kaanapali/ylp/adsp.mdt",
+			"qcom/kaanapali/ylp/adsp_dtb.mdt";
+	status = "okay";
+};
+
+&tlmm {
+	ylp_wcd_reset: wcd-reset-active-state {
+		pins = "gpio161";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-pull-up;
+	};
+};
+
+&swr1 {
+	status = "okay";
+
+	ylp_wcd_rx: codec@0,4 {
+		compatible = "sdw20217010e00";
+		reg = <0 4>;
+		qcom,rx-port-mapping = <1 2 3 4 5 9>;
+	};
+};
+
+/* Both WCD SoundWire functions must bind even with no capture DAI link. */
+&swr2 {
+	status = "okay";
+
+	ylp_wcd_tx: codec@0,3 {
+		compatible = "sdw20217010e00";
+		reg = <0 3>;
+		qcom,tx-port-mapping = <2 2 3 4>;
+	};
+};
+
+&lpass_wsamacro {
+	status = "disabled";
+};
+
+&lpass_wsa2macro {
+	status = "disabled";
+};
+
+&swr0 {
+	status = "disabled";
+};
+
+&swr3 {
+	status = "disabled";
+};

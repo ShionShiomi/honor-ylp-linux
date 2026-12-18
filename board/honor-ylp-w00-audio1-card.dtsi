@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * ASoC registration only.  The two VA TDM directions require the Honor
+ * protection/feedback graph.  Do not publish a PCM or bind a substitute
+ * amplifier.  The same node is exercised as-is on an ARM64 virt machine.
+ */
+/ {
+	sound {
+		compatible = "qcom,kaanapali-sndcard", "qcom,sm8450-sndcard";
+		model = "YLP-W00-Audio1";
+	};
+};

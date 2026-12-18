@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* Keep PMIC GPIO5 out of WLAN transitions. Its pinconf rewrites the output latch. */
+#include "honor-ylp-w00-peach.dtsi"
+
+&ylp_radio {
+	honor,dual-radio;
+};
+
+&qupv3_3 {
+	status = "okay";
+};
+
+&uart18 {
+	status = "okay";
+
+	bluetooth {
+		pinctrl-names = "default";
+		pinctrl-0 = <&ylp_bt_en>;
+	};
+};
