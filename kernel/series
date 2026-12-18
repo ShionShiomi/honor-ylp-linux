@@ -1,2 +1,3 @@
 0001-linux.patch
 0002-bindings-and-dts.patch
+0004-media-iris-Preserve-timestamps-on-error-buffers.patch

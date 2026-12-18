@@ -126,3 +126,8 @@ Signed-off-by: Vikash Garodia <vikash.garodia@oss.qualcomm.com>
 Wangao Wang <wangao.wang@oss.qualcomm.com>
 media: iris: add AV1 decode buffer size support for vpu4x
 Signed-off-by: Wangao Wang <wangao.wang@oss.qualcomm.com>
+
+Xilin Wu <sophon@radxa.com>
+media: iris: Preserve timestamps on error buffers
+Source: radxa-pkg/qcom-va-driver patches/0004-media-iris-Preserve-timestamps-on-error-buffers.patch (02a49632a858612e321a9136e3e9ef87c1af2257)
+Signed-off-by: Xilin Wu <sophon@radxa.com>

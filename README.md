@@ -123,7 +123,7 @@ private. Nothing installs or starts this helper automatically.
 | Input | Revision |
 | --- | --- |
 | Linux v7.4-rc6 | `292ac9b693fa0ccb541abb54c60a8507507ce364` |
-| Linux port main | `550df84cf766f6d3222534b2a55df5ad0e08edd1` |
+| Linux port main | `aea2689b6ed1aff806b6178ae1a1d8149f7d063e` |
 | Integration main | `01b9cff5b459a0ed671fad34d0686692c93a1f23` |
 
 The two port revisions identify source snapshots. Their histories are
