@@ -24,7 +24,7 @@ grep -qx 'CONFIG_ENERGY_MODEL=y' "$out/.config"
 grep -qx 'CONFIG_DRM_MSM_YLP_DAILYUSE=y' "$out/.config"
 grep -qx 'CONFIG_EXTRA_FIRMWARE=""' "$out/.config"
 if grep -Eq '^CONFIG_(DEBUG_FS|DYNAMIC_DEBUG|YLP_STAGE_DISPLAY|DRM_MSM_GPU_STATE)=y' "$out/.config"; then exit 1; fi
-make "${args[@]}" qcom/kaanapali-honor-ylp-w00.dtb drivers/cpuidle/ylp-sleep.o drivers/power/supply/qcom_battmgr_ro.o drivers/gpu/drm/msm/ylp_first.o drivers/input/keyboard/ylp-pogo-relay/serial.o drivers/input/keyboard/ylp-pogo-relay/relay.o
+make "${args[@]}" qcom/kaanapali-honor-ylp-w00.dtb drivers/cpufreq/scmi-cpufreq.o drivers/cpuidle/ylp-sleep.o drivers/power/supply/qcom_battmgr_ro.o drivers/gpu/drm/msm/ylp_first.o drivers/input/keyboard/ylp-pogo-relay/serial.o drivers/input/keyboard/ylp-pogo-relay/relay.o
 if [[ $3 == full ]]; then
     make "${args[@]}" Image modules
     relay="$out/relay"
