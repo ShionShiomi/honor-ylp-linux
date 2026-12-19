@@ -171,6 +171,13 @@ resume. Two CPU frequency requests returned -EAGAIN during resume. The
 screen keyboard and lock screen still need follow-up after a transient
 focus issue. This run does not establish overnight stability or CX/DDR depth.
 
+A follow-up build restored CPU policy limits at 384 and 768 MHz before
+restarting the governors. Both policies were re-evaluated after thaw began.
+A second short test after decode recorded 36.604 seconds of Linux sleep
+and 36.601 seconds of APSS residency. Both domains reported frequencies
+above their floors after wake. No target errors appeared in that cycle.
+The old log did not identify which limit caused either rejection.
+
 Separate awake tests on the integrated build observed increasing runtime
 suspend times before and after read traffic on UFS, and on the associated
 Wi-Fi endpoint, root port and controller around a successful packet.
