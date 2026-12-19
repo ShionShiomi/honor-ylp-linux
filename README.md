@@ -207,3 +207,8 @@ Set `qcom_battmgr_ro.soccp_link_up=0` at boot to observe without announcing
 the link, or `qcom_battmgr_ro.observe_soccp=0` to disable both additions.
 The existing telemetry GETs and conversion rules remain in place. These
 observations alone cannot establish an adapter contract or charging power.
+
+On YLP-W00, one boot with the revised transport reported one successful
+local submission and 138 successful telemetry transactions with no
+failures. The snapshot contained no received event IDs. This test did
+not measure charging power, PM latency or firmware handling of the frame.
