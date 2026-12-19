@@ -6,3 +6,5 @@
 0007-ylp-runtime-system-pm.patch
 0008-ylp-scmi-cpufreq-resume.patch
 0009-ylp-soccp-up.patch
+0010-ylp-power-p0.patch
+0011-ylp-soccp-charge-sync.patch

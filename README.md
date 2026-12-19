@@ -31,7 +31,7 @@ An existing Linux repository containing the pinned commit also works.
 Preparation exports [the upstream commit](kernel/upstream), applies
 [the series](kernel/series) in order (Linux changes, then bindings and
 SoC DTS integration), and copies [the board files](board/) into
-`arch/arm64/boot/dts/qcom/`. It checks all 282 resulting paths against
+`arch/arm64/boot/dts/qcom/`. It checks all 283 resulting paths against
 [SHA-256 digests](kernel/files.sha256) of the merged sources. Always use
 a new destination. No checkout of the input repository is required.
 
@@ -134,8 +134,8 @@ private. Nothing installs or starts this helper automatically.
 | Input | Revision |
 | --- | --- |
 | Linux v7.4-rc6 | `292ac9b693fa0ccb541abb54c60a8507507ce364` |
-| Linux port main | `14d521e9c5391e4d70748e57ec33997cfd7331bc` |
-| Integration main | `36d81b70846c656b5b7850261aef6a7c7624e2f4` |
+| Linux port main | `e5edc1865590c4c9729f711de4d295a53b3a81db` |
+| Integration main | `5ded8d88b614051105955ecfc63e9f01a0477e10` |
 
 The Iris driver includes Radxa patches 0004 and 0005 by Xilin Wu.
 They preserve timestamps on error buffers and recycle successful hidden
@@ -186,29 +186,46 @@ WCN7861 retains PCI D0. MHI reported M2 across that packet window, so
 there is no demonstrated M0 transition or measured radio residency.
 The preview omits the boot volume, firmware, audio payload and test tooling.
 
-## SoCCP link reporting on YLP-W00
+## SoCCP link reporting and stock OEM charge sync on YLP-W00
 
-The board driver announces AP OEM GLINK availability once per service
-interval. It uses a deferred, session-checked transport attempt. If no
-suitable remote buffer is available, the driver can request one GLINK RX
-intent before submitting data. Its existing ten-second handshake timeout can
-delay concurrent requests. The firmware retains charging policy. The patch
-sends no current votes, thermal tables, module readiness claims, screen
-state or sleep commands.
+The board driver announces AP OEM GLINK availability (`0x4e`) once per service
+interval using a deferred, session-checked transport attempt (`qcom_glink_send_once`,
+negotiating at most one RX intent when needed). When `soccp_charge_sync=1`
+(default), it then sends the stock `adsp_charge.ko` Buck and SC/HSC
+direct-charge defaults over the standard `OEM_SET` (`0x10001`, 532 B) GLINK
+interface (`0x200=1`, `0x601=0`, `0x100=0`, `0x101=1`, `0x103=2300`, `0x009=0`;
+SC `0x301/0x302=1`, `0x30c=100`, `0x300=1`; HSC `0x381/0x382=1`, `0x385=100`,
+`0x380=1`), waiting for each 16 B `status==0` acknowledgement and stopping on
+the first error, followed by the AP module-readiness notification (`0x4f`, 528 B)
+so unmodified SoCCP firmware flushes outbound OEM notifications after 3 s
+instead of 20 s.
 
 The auxiliary power-supply device exposes a root-readable `soccp_events`
-snapshot. The first two lines report service transitions, event count and
-the link announcement result. A zero transport result with `current=1`
-indicates local submission. The remaining lines contain up to 32 received
-event IDs with sequence numbers and arrival times in boot-time nanoseconds.
+snapshot reporting service transitions, event count, the `0x4e` result, the
+per-step `OEM_SET` sync counter/error (`charge_sync_done`, `failed_prop`, `rc`)
+and `module_up_rc`, plus up to 32 received event IDs with boot-time timestamps.
 No event payload is stored. The history clears on link changes.
 
-Set `qcom_battmgr_ro.soccp_link_up=0` at boot to observe without announcing
-the link, or `qcom_battmgr_ro.observe_soccp=0` to disable both additions.
-The existing telemetry GETs and conversion rules remain in place. These
-observations alone cannot establish an adapter contract or charging power.
+Set `qcom_battmgr_ro.soccp_charge_sync=0` to revert to the `0x4e`-only link
+announcement, `qcom_battmgr_ro.soccp_link_up=0` to observe without announcing
+the link, or `qcom_battmgr_ro.observe_soccp=0` to disable all OEM hooks.
+The existing telemetry GETs and conversion rules remain in place.
 
-On YLP-W00, one boot with the revised transport reported one successful
-local submission and 138 successful telemetry transactions with no
-failures. The snapshot contained no received event IDs. This test did
-not measure charging power, PM latency or firmware handling of the frame.
+Earlier on-device testing with the `0x4e`-only transport reported one
+successful local submission and 138 successful telemetry transactions with no
+failures. The extended `0x4e` → `OEM_SET` → `0x4f` sync sequence has full
+offline and ARM64 QEMU replay coverage; on-device charging power and SC/HSC
+negotiation results remain to be measured on hardware.
+
+## Idle and power-policy tuning (`0010-ylp-power-p0.patch`)
+
+The preview configuration and board tree enable `CONFIG_NO_HZ_IDLE`,
+`CONFIG_CPU_IDLE_GOV_TEO`, `CONFIG_QCOM_ICC_BWMON`, and
+`CONFIG_PCIEASPM_POWER_SUPERSAVE`, disable unused camera clock controllers
+(`cambistmclkcc`, `camcc`) and TZ-owned `crypto@1dfa000` so `rpmhpd_sync_state`
+and `icc_sync_state` complete at boot, set an initial minimum OPP with shared
+IRQ suspend/resume handling in `icc-bwmon`, defer steady-state `scmi-cpufreq`
+cap rechecks so they do not wake idle CPUs, and shorten YLP UFS runtime
+autosuspend delay to 250 ms via the existing Hibern8 park path. On-device boot
+and short `s2idle` acceptance passed; long-term battery life and overnight
+residency remain under evaluation.

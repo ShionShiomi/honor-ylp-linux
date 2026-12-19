@@ -55,3 +55,19 @@
 		iommu-ranges = <0x00100000 0xffb00000>;
 	};
 };
+
+/*
+ * Disable unused camera clock controllers and TZ-owned crypto so rpmhpd and
+ * Qualcomm interconnect providers can complete sync_state() on boot.
+ */
+&cambistmclkcc {
+	status = "disabled";
+};
+
+&camcc {
+	status = "disabled";
+};
+
+&crypto {
+	status = "disabled";
+};

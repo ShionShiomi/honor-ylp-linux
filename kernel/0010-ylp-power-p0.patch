@@ -1,0 +1,249 @@
+diff --git a/drivers/cpufreq/scmi-cpufreq.c b/drivers/cpufreq/scmi-cpufreq.c
+index 22fe5d508..ba09150ee 100644
+--- a/drivers/cpufreq/scmi-cpufreq.c
++++ b/drivers/cpufreq/scmi-cpufreq.c
+@@ -15,6 +15,7 @@
+ #include <linux/energy_model.h>
+ #include <linux/export.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/pm_opp.h>
+ #include <linux/pm_qos.h>
+@@ -32,6 +33,8 @@ static inline bool ylp_tsens_ready(unsigned int domain) { return false; }
+ 
+ struct scmi_data {
+ 	struct delayed_work ylp_work;
++	struct delayed_work ylp_idle_work;
++	struct mutex ylp_lock;
+ 	struct cpufreq_policy *ylp_policy;
+ 	atomic_t ylp_retry;
+ 	struct freq_qos_request ylp_req;
+@@ -80,6 +83,7 @@ static int scmi_cpufreq_resume(struct cpufreq_policy *policy)
+ 		ret = policy->max == priv->floor_khz ? 0 : -EIO;
+ 	}
+ 	atomic_set(&priv->ylp_retry, 1);
++	mod_delayed_work(system_freezable_wq, &priv->ylp_work, 0);
+ 	pr_info("YLP domain %d resume floor=%u max=%u guard_rc=%d\n",
+ 		priv->domain_id, priv->floor_khz, policy->max, ret);
+ 	/*
+@@ -92,15 +96,14 @@ static int scmi_cpufreq_resume(struct cpufreq_policy *policy)
+ 	return 0;
+ }
+ 
+-static void ylp_refresh(struct work_struct *work)
++static void ylp_refresh_domain(struct scmi_data *priv)
+ {
+-	struct scmi_data *priv = container_of(to_delayed_work(work),
+-					     struct scmi_data, ylp_work);
+ 	unsigned long hz = 0;
+ 	unsigned int cap = priv->floor_khz;
+-	bool ready;
++	bool ready, urgent;
+ 	int ret;
+ 
++	guard(mutex)(&priv->ylp_lock);
+ 	ret = perf_ops->max_freq_get(ph, priv->domain_id, &hz);
+ 	ready = !ret && hz >= priv->floor_khz * 1000UL && ylp_tsens_ready(priv->domain_id);
+ 	if (ready)
+@@ -120,7 +123,36 @@ static void ylp_refresh(struct work_struct *work)
+ 		pr_info_ratelimited("YLP domain %d recheck cap=%u notified=%u\n",
+ 				    priv->domain_id, cap, READ_ONCE(priv->notified_khz));
+ 	}
+-	queue_delayed_work(system_freezable_wq, &priv->ylp_work, msecs_to_jiffies(500));
++	/*
++	 * Stay on the non-deferrable 500 ms timer while guarded, throttled, or
++	 * retrying; once healthy at normal_max_khz, use deferrable work so
++	 * NO_HZ_IDLE CPUs are not woken purely to re-read an unchanged cap.
++	 */
++	urgent = !ready || ret < 0 || cap < priv->normal_max_khz ||
++		 READ_ONCE(priv->notified_khz) < priv->normal_max_khz ||
++		 atomic_read(&priv->ylp_retry);
++	if (urgent)
++		mod_delayed_work(system_freezable_wq, &priv->ylp_work,
++				 msecs_to_jiffies(500));
++	else
++		queue_delayed_work(system_freezable_wq, &priv->ylp_idle_work,
++				   msecs_to_jiffies(500));
++}
++
++static void ylp_refresh(struct work_struct *work)
++{
++	struct scmi_data *priv = container_of(to_delayed_work(work),
++					     struct scmi_data, ylp_work);
++
++	ylp_refresh_domain(priv);
++}
++
++static void ylp_idle_refresh(struct work_struct *work)
++{
++	struct scmi_data *priv = container_of(to_delayed_work(work),
++					     struct scmi_data, ylp_idle_work);
++
++	ylp_refresh_domain(priv);
+ }
+ 
+ static unsigned int scmi_cpufreq_get_rate(unsigned int cpu)
+@@ -161,6 +193,8 @@ scmi_cpufreq_set_target(struct cpufreq_policy *policy, unsigned int index)
+ 	ceiling = ylp_ceiling(priv);
+ 	if (freq > ceiling) {
+ 		atomic_set(&priv->ylp_retry, 1);
++		mod_delayed_work(system_freezable_wq, &priv->ylp_work,
++				 msecs_to_jiffies(500));
+ 		pr_warn_ratelimited("YLP domain %d deferred target=%llu cap=%u (local)\n",
+ 				    priv->domain_id, freq, ceiling);
+ 		ylp_resume_error(-EAGAIN);
+@@ -169,6 +203,8 @@ scmi_cpufreq_set_target(struct cpufreq_policy *policy, unsigned int index)
+ 	ret = perf_ops->freq_set(ph, priv->domain_id, freq * 1000, false);
+ 	if (ret) {
+ 		atomic_set(&priv->ylp_retry, 1);
++		mod_delayed_work(system_freezable_wq, &priv->ylp_work,
++				 msecs_to_jiffies(500));
+ 		ylp_resume_error(ret);
+ 		pr_err_ratelimited("YLP domain %d SCMI target=%llu rc=%d\n",
+ 				   priv->domain_id, freq, ret);
+@@ -299,6 +335,7 @@ static int scmi_limit_notify_cb(struct notifier_block *nb, unsigned long event,
+ 		if (!limit_freq_khz)
+ 			limit_freq_khz = priv->floor_khz;
+ 		WRITE_ONCE(priv->notified_khz, limit_freq_khz);
++		mod_delayed_work(system_freezable_wq, &priv->ylp_work, 0);
+ 	}
+ 	ret = freq_qos_update_request(&priv->limits_freq_req, limit_freq_khz);
+ 	if (ret < 0)
+@@ -440,7 +477,9 @@ static int scmi_cpufreq_init(struct cpufreq_policy *policy)
+ 		priv->normal_max_khz = ceiling;
+ 		priv->notified_khz = ceiling;
+ 		policy->fast_switch_possible = false;
++		mutex_init(&priv->ylp_lock);
+ 		INIT_DELAYED_WORK(&priv->ylp_work, ylp_refresh);
++		INIT_DEFERRABLE_WORK(&priv->ylp_idle_work, ylp_idle_refresh);
+ 		ret = freq_qos_add_request(&policy->constraints, &priv->ylp_req,
+ 					   FREQ_QOS_MAX, floor);
+ 		if (ret < 0)
+@@ -500,14 +539,15 @@ static void scmi_cpufreq_exit(struct cpufreq_policy *policy)
+ 	struct scmi_data *priv = policy->driver_data;
+ 	struct scmi_device *sdev = cpufreq_get_driver_data();
+ 
+-	if (priv->guarded) {
+-		cancel_delayed_work_sync(&priv->ylp_work);
+-		freq_qos_remove_request(&priv->ylp_req);
+-	}
+ 	sdev->handle->notify_ops->event_notifier_unregister(sdev->handle, SCMI_PROTOCOL_PERF,
+ 							    SCMI_EVENT_PERFORMANCE_LIMITS_CHANGED,
+ 							    &priv->domain_id,
+ 							    &priv->limit_notify_nb);
++	if (priv->guarded) {
++		disable_delayed_work_sync(&priv->ylp_work);
++		disable_delayed_work_sync(&priv->ylp_idle_work);
++		freq_qos_remove_request(&priv->ylp_req);
++	}
+ 	freq_qos_remove_request(&priv->limits_freq_req);
+ 	dev_pm_opp_free_cpufreq_table(priv->cpu_dev, &policy->freq_table);
+ 	dev_pm_opp_remove_all_dynamic(priv->cpu_dev);
+diff --git a/drivers/soc/qcom/icc-bwmon.c b/drivers/soc/qcom/icc-bwmon.c
+index 1ee9f5ce3..2177e146d 100644
+--- a/drivers/soc/qcom/icc-bwmon.c
++++ b/drivers/soc/qcom/icc-bwmon.c
+@@ -14,6 +14,7 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm.h>
+ #include <linux/pm_opp.h>
+ #include <linux/regmap.h>
+ #include <linux/sizes.h>
+@@ -785,7 +786,11 @@ static int bwmon_probe(struct platform_device *pdev)
+ 	opp = dev_pm_opp_find_bw_ceil(dev, &bwmon->min_bw_kbps, 0);
+ 	if (IS_ERR(opp))
+ 		return dev_err_probe(dev, PTR_ERR(opp), "failed to find min peak bandwidth\n");
++	ret = dev_pm_opp_set_opp(dev, opp);
+ 	dev_pm_opp_put(opp);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to set initial min bandwidth\n");
++	bwmon->current_kbps = bwmon->min_bw_kbps;
+ 
+ 	bwmon->dev = dev;
+ 
+@@ -798,8 +803,10 @@ static int bwmon_probe(struct platform_device *pdev)
+ 	 */
+ 	ret = request_threaded_irq(bwmon->irq, bwmon_intr, bwmon_intr_thread,
+ 				   IRQF_ONESHOT | IRQF_SHARED, dev_name(dev), bwmon);
+-	if (ret)
++	if (ret) {
++		dev_pm_opp_set_opp(dev, NULL);
+ 		return dev_err_probe(dev, ret, "failed to request IRQ\n");
++	}
+ 
+ 	platform_set_drvdata(pdev, bwmon);
+ 	bwmon_start(bwmon);
+@@ -813,8 +820,49 @@ static void bwmon_remove(struct platform_device *pdev)
+ 
+ 	bwmon_disable(bwmon);
+ 	free_irq(bwmon->irq, bwmon);
++	dev_pm_opp_set_opp(&pdev->dev, NULL);
++}
++
++static int bwmon_suspend(struct device *dev)
++{
++	struct icc_bwmon *bwmon = dev_get_drvdata(dev);
++	int ret;
++
++	disable_irq(bwmon->irq);
++	bwmon_disable(bwmon);
++	bwmon_clear_irq(bwmon);
++	ret = dev_pm_opp_set_opp(dev, NULL);
++	if (ret) {
++		bwmon_start(bwmon);
++		enable_irq(bwmon->irq);
++		return ret;
++	}
++	bwmon->current_kbps = 0;
++	return 0;
+ }
+ 
++static int bwmon_resume(struct device *dev)
++{
++	struct icc_bwmon *bwmon = dev_get_drvdata(dev);
++	struct dev_pm_opp *opp;
++	unsigned int bw = bwmon->min_bw_kbps;
++	int ret;
++
++	opp = dev_pm_opp_find_bw_ceil(dev, &bw, 0);
++	if (IS_ERR(opp))
++		return PTR_ERR(opp);
++	ret = dev_pm_opp_set_opp(dev, opp);
++	dev_pm_opp_put(opp);
++	if (ret)
++		return ret;
++	bwmon->current_kbps = bw;
++	bwmon_start(bwmon);
++	enable_irq(bwmon->irq);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(bwmon_pm_ops, bwmon_suspend, bwmon_resume);
++
+ static const struct icc_bwmon_data msm8998_bwmon_data = {
+ 	.sample_ms = 4,
+ 	.count_unit_kb = 1024,
+@@ -879,6 +927,7 @@ static struct platform_driver bwmon_driver = {
+ 	.driver = {
+ 		.name = "qcom-bwmon",
+ 		.of_match_table = bwmon_of_match,
++		.pm = pm_sleep_ptr(&bwmon_pm_ops),
+ 	},
+ };
+ module_platform_driver(bwmon_driver);
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index 5336cd54c..5a3d6e5d6 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -12571,6 +12571,8 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
+ 		hba->caps |= UFSHCD_CAP_RPM_AUTOSUSPEND;
+ 		hba->rpm_lvl = ufs_get_desired_pm_lvl_for_dev_link_state(
+ 					UFS_ACTIVE_PWR_MODE, UIC_LINK_HIBERN8_STATE);
++		/* Park sooner through the verified YLP H8 path instead of generic AHIT. */
++		host->rpm_autosuspend_delay = 250;
+ 	}
+ 
+ 	if (bp_owner(hba))

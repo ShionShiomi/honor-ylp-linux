@@ -1,0 +1,402 @@
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index 499443a3d..a825d55d5 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -218,14 +218,16 @@ config BATTERY_QCOM_BATTMGR
+ 	  power supply information.
+ 
+ config BATTERY_QCOM_YLP_RO
+-	bool "Honor YLP-W00 SoCCP battery telemetry and link presence"
++	bool "Honor YLP-W00 SoCCP battery telemetry and stock OEM handshake"
+ 	depends on ARM64 && ARCH_QCOM && QCOM_PMIC_GLINK=y
+ 	depends on BATTERY_QCOM_BATTMGR=n
+ 	help
+ 	  Dedicated YLP-W00 bring-up configuration. Bind only the SoCCP
+-	  battery service, announce the AP OEM link, expose selected GETs and
+-	  leave port management and charging policy to firmware. The SoCCP
+-	  must already be running. Do not enable on a multi-board kernel.
++	  battery service, run the stock AP OEM GLINK handshake (0x4e,
++	  adsp_charge Buck/SC/HSC OEM_SET defaults, and 0x4f), expose
++	  selected GETs and leave port management and charging policy to
++	  firmware. The SoCCP must already be running. Do not enable on a
++	  multi-board kernel.
+ 
+ config BATTERY_OLPC
+ 	tristate "One Laptop Per Child battery"
+diff --git a/drivers/power/supply/qcom_battmgr_ro.c b/drivers/power/supply/qcom_battmgr_ro.c
+index 639ab86ca..fe162fa36 100644
+--- a/drivers/power/supply/qcom_battmgr_ro.c
++++ b/drivers/power/supply/qcom_battmgr_ro.c
+@@ -25,6 +25,10 @@ static bool soccp_link_up = true;
+ module_param(soccp_link_up, bool, 0444);
+ MODULE_PARM_DESC(soccp_link_up, "Announce AP OEM GLINK availability on YLP-W00");
+ 
++static bool soccp_charge_sync = true;
++module_param(soccp_charge_sync, bool, 0444);
++MODULE_PARM_DESC(soccp_charge_sync, "Run stock YLP-W00 OEM charger/DC sync and module-up handshake");
++
+ #define BATT_GET	0x30
+ #define USB_GET		0x32
+ #define USB_ADAPTER_ID	7
+@@ -35,11 +39,15 @@ MODULE_PARM_DESC(soccp_link_up, "Announce AP OEM GLINK availability on YLP-W00")
+ #define BAT_CAPACITY_ID	4
+ #define BAT_COUNTER_ID	14
+ 
+-/* Honor adsp_battery requests exactly one property on this owner. */
+-#define OEM_OWNER	0x800e
+-#define OEM_GET		0x10000
+-#define OEM_BATTERY	7
+-#define OEM_BATTERY_LEN	48
++/* Honor adsp_battery and adsp_charge talk to SoCCP on this OEM owner. */
++#define OEM_OWNER		0x800e
++#define OEM_GET			0x10000
++#define OEM_SET			0x10001
++#define OEM_NOTIFY_OPCODE	0x10002
++#define OEM_BATTERY		7
++#define OEM_BATTERY_LEN		48
++#define OEM_EVENT_AP_UP		0x4e
++#define OEM_EVENT_MODULE_UP	0x4f
+ 
+ struct ro_oem_request {
+ 	struct pmic_glink_hdr hdr;
+@@ -54,8 +62,29 @@ struct ro_oem_reply {
+ 	__le32 size;
+ };
+ 
++struct ro_oem_set_request {
++	struct pmic_glink_hdr hdr;
++	__le32 property;
++	__le32 data[128];
++	__le32 size;
++};
++
++struct ro_oem_set_reply {
++	struct pmic_glink_hdr hdr;
++	__le32 status;
++};
++
++struct ro_oem_notify {
++	struct pmic_glink_hdr hdr;
++	__le32 event;
++	__le32 data[128];
++};
++
+ static_assert(sizeof(struct ro_oem_request) == 20);
+ static_assert(sizeof(struct ro_oem_reply) == 532);
++static_assert(sizeof(struct ro_oem_set_request) == 532);
++static_assert(sizeof(struct ro_oem_set_reply) == 16);
++static_assert(sizeof(struct ro_oem_notify) == 528);
+ 
+ #define YLP_DIRECT_MIN_UV	15000000
+ #define YLP_RISE_MAX_SEC	60
+@@ -101,13 +130,46 @@ struct ro_charge {
+ 	u64 rise;
+ };
+ 
+-#define OEM_NOTIFY_OPCODE	0x10002
+ #define OEM_HISTORY		32
+ 
++struct ro_oem_sync_item {
++	u32 property;
++	u32 value;
++};
++
++/*
++ * Stock adsp_charge.ko sync sequence over the standard OEM_SET (0x10001)
++ * GLINK interface: Buck defaults from charger_glink_sync_work (with stock
++ * DTS honor,otg-type=1) followed by SC/HSC direct-charge sysfs defaults.
++ * Sending SC/HSC enable_charger (0x300 / 0x380) last in each group lets
++ * SoCCP's icm_core re-evaluate direct charge with sub-enables and
++ * ichg_ratio=100 already set.
++ */
++static const struct ro_oem_sync_item ro_charge_sync_items[] = {
++	{ 0x200, 1 },
++	{ 0x601, 0 },
++	{ 0x100, 0 },
++	{ 0x101, 1 },
++	{ 0x103, 2300 },
++	{ 0x009, 0 },
++	{ 0x301, 1 },
++	{ 0x302, 1 },
++	{ 0x30c, 100 },
++	{ 0x300, 1 },
++	{ 0x381, 1 },
++	{ 0x382, 1 },
++	{ 0x385, 100 },
++	{ 0x380, 1 },
++};
++
+ struct ro_history {
+ 	u32 attempts;
+ 	int result;
+ 	bool attempted;
++	u32 sync_done;
++	u32 sync_failed_prop;
++	int sync_result;
++	int module_up_result;
+ 	u64 count;
+ 	struct {
+ 		u64 ns;
+@@ -126,6 +188,7 @@ struct ro_battmgr {
+ 	struct delayed_work poll;
+ 	struct delayed_work announce;
+ 	bool announce_enabled;
++	bool charge_sync_enabled;
+ 	int last_online;
+ 	int last_capacity;
+ 	spinlock_t lock; /* pending request and service state, including callbacks */
+@@ -186,27 +249,87 @@ static void ro_finish(struct ro_battmgr *bm, int error)
+ 	complete(&bm->done);
+ }
+ 
+-/* AP OEM link only. No Android module-ready, policy, subscription or ACK. */
+-static void ro_announce(struct work_struct *work)
++static noinline int ro_send_oem_notify(struct ro_battmgr *bm, u32 session, u32 event)
+ {
+-	struct ro_battmgr *bm = container_of(to_delayed_work(work),
+-					     struct ro_battmgr, announce);
+-	const struct {
+-		struct pmic_glink_hdr hdr;
+-		__le32 event;
+-		__le32 data[128];
+-	} frame = {
++	const struct ro_oem_notify frame = {
+ 		.hdr.owner = cpu_to_le32(OEM_OWNER),
+ 		.hdr.type = cpu_to_le32(PMIC_GLINK_REQ_RESP),
+ 		.hdr.opcode = cpu_to_le32(OEM_NOTIFY_OPCODE),
+-		.event = cpu_to_le32(0x4e),
++		.event = cpu_to_le32(event),
++	};
++
++	return pmic_glink_send_session(bm->oem, session, &frame, sizeof(frame));
++}
++
++static noinline int ro_oem_set_u32(struct ro_battmgr *bm, u32 session,
++				   u32 property, u32 value)
++{
++	struct ro_oem_set_request req = {
++		.hdr.owner = cpu_to_le32(OEM_OWNER),
++		.hdr.type = cpu_to_le32(PMIC_GLINK_REQ_RESP),
++		.hdr.opcode = cpu_to_le32(OEM_SET),
++		.property = cpu_to_le32(property),
++		.data = { [0] = cpu_to_le32(value) },
++		.size = cpu_to_le32(sizeof(__le32)),
+ 	};
++	unsigned long flags;
++	int ret;
++
++	guard(mutex)(&bm->transaction);
++	spin_lock_irqsave(&bm->lock, flags);
++	if (!bm->up || bm->retired) {
++		spin_unlock_irqrestore(&bm->lock, flags);
++		return -ENOTCONN;
++	}
++	reinit_completion(&bm->done);
++	bm->opcode = OEM_SET;
++	bm->property = property;
++	bm->pending = true;
++	spin_unlock_irqrestore(&bm->lock, flags);
++
++	ret = pmic_glink_send_session(bm->oem, session, &req, sizeof(req));
++	if (ret) {
++		spin_lock_irqsave(&bm->lock, flags);
++		bm->pending = false;
++		spin_unlock_irqrestore(&bm->lock, flags);
++		return ret;
++	}
++
++	if (!wait_for_completion_timeout(&bm->done, HZ))
++		ret = -ETIMEDOUT;
++
++	spin_lock_irqsave(&bm->lock, flags);
++	if (ret) {
++		/* No transaction ID. Never let a late reply satisfy a new request. */
++		bm->pending = false;
++		bm->retired = true;
++	} else {
++		ret = bm->error;
++		if (!ret && bm->retired)
++			ret = -ENOTCONN;
++	}
++	spin_unlock_irqrestore(&bm->lock, flags);
++
++	return ret;
++}
++
++/*
++ * Stock Honor GLINK handshake: announce AP OEM GLINK up (0x4e), push
++ * Buck + SC/HSC sysfs defaults over OEM_SET (0x10001) stopping on first
++ * error, then announce module readiness (0x4f) so SoCCP flushes OEM
++ * notifications after 3 s instead of 20 s.
++ */
++static void ro_announce(struct work_struct *work)
++{
++	struct ro_battmgr *bm = container_of(to_delayed_work(work),
++					     struct ro_battmgr, announce);
+ 	struct ro_history *h = bm->history;
+ 	unsigned long flags;
++	bool do_sync;
+ 	u32 session, edge;
++	size_t i;
+ 	int ret;
+ 
+-	static_assert(sizeof(frame) == 528);
+ 	spin_lock_irqsave(&bm->lock, flags);
+ 	if (!bm->announce_enabled || !bm->up || h->attempted) {
+ 		spin_unlock_irqrestore(&bm->lock, flags);
+@@ -214,16 +337,83 @@ static void ro_announce(struct work_struct *work)
+ 	}
+ 	session = pmic_glink_session(bm->oem);
+ 	edge = bm->obs.transitions;
++	do_sync = bm->charge_sync_enabled;
+ 	h->attempted = true;
+ 	h->attempts++;
+ 	h->result = -EINPROGRESS;
++	h->sync_done = 0;
++	h->sync_failed_prop = 0;
++	h->sync_result = do_sync ? -EINPROGRESS : 0;
++	h->module_up_result = do_sync ? -EINPROGRESS : 0;
++	spin_unlock_irqrestore(&bm->lock, flags);
++
++	ret = ro_send_oem_notify(bm, session, OEM_EVENT_AP_UP);
++
++	spin_lock_irqsave(&bm->lock, flags);
++	if (bm->obs.transitions != edge) {
++		spin_unlock_irqrestore(&bm->lock, flags);
++		return;
++	}
++	h->result = ret;
++	if (ret || !do_sync) {
++		if (do_sync) {
++			h->sync_result = -ECANCELED;
++			h->module_up_result = -ECANCELED;
++		}
++		spin_unlock_irqrestore(&bm->lock, flags);
++		return;
++	}
+ 	spin_unlock_irqrestore(&bm->lock, flags);
+ 
+-	ret = pmic_glink_send_session(bm->oem, session, &frame, sizeof(frame));
++	for (i = 0; i < ARRAY_SIZE(ro_charge_sync_items); i++) {
++		spin_lock_irqsave(&bm->lock, flags);
++		if (!bm->announce_enabled || bm->obs.transitions != edge) {
++			if (bm->obs.transitions == edge) {
++				h->sync_result = -ECANCELED;
++				h->module_up_result = -ECANCELED;
++			}
++			spin_unlock_irqrestore(&bm->lock, flags);
++			return;
++		}
++		spin_unlock_irqrestore(&bm->lock, flags);
++
++		ret = ro_oem_set_u32(bm, session,
++				     ro_charge_sync_items[i].property,
++				     ro_charge_sync_items[i].value);
++
++		spin_lock_irqsave(&bm->lock, flags);
++		if (bm->obs.transitions != edge) {
++			spin_unlock_irqrestore(&bm->lock, flags);
++			return;
++		}
++		if (ret) {
++			h->sync_failed_prop = ro_charge_sync_items[i].property;
++			h->sync_result = ret;
++			h->module_up_result = -ECANCELED;
++			spin_unlock_irqrestore(&bm->lock, flags);
++			return;
++		}
++		h->sync_done = i + 1;
++		spin_unlock_irqrestore(&bm->lock, flags);
++	}
++
++	spin_lock_irqsave(&bm->lock, flags);
++	if (!bm->announce_enabled || bm->obs.transitions != edge) {
++		if (bm->obs.transitions == edge) {
++			h->sync_result = 0;
++			h->module_up_result = -ECANCELED;
++		}
++		spin_unlock_irqrestore(&bm->lock, flags);
++		return;
++	}
++	h->sync_result = 0;
++	spin_unlock_irqrestore(&bm->lock, flags);
++
++	ret = ro_send_oem_notify(bm, session, OEM_EVENT_MODULE_UP);
+ 
+ 	spin_lock_irqsave(&bm->lock, flags);
+ 	if (bm->obs.transitions == edge)
+-		h->result = ret;
++		h->module_up_result = ret;
+ 	spin_unlock_irqrestore(&bm->lock, flags);
+ }
+ 
+@@ -258,6 +448,10 @@ static void ro_service(void *priv, int state)
+ 			bm->history->count = 0;
+ 			bm->history->attempted = false;
+ 			bm->history->result = 0;
++			bm->history->sync_done = 0;
++			bm->history->sync_failed_prop = 0;
++			bm->history->sync_result = 0;
++			bm->history->module_up_result = 0;
+ 		}
+ 	}
+ 	if (state == SERVREG_SERVICE_STATE_UP) {
+@@ -324,6 +518,17 @@ static void ro_observe(struct ro_battmgr *bm, const void *data, size_t len)
+ 	spin_unlock_irqrestore(&bm->lock, flags);
+ }
+ 
++static int ro_decode_oem_set(const void *data, size_t len)
++{
++	const struct ro_oem_set_reply *r = data;
++
++	if (len != sizeof(*r))
++		return -EPROTO;
++	if (le32_to_cpu(r->status))
++		return -EREMOTEIO;
++	return 0;
++}
++
+ static void ro_receive(const void *data, size_t len, void *priv)
+ {
+ 	const struct pmic_glink_hdr *hdr = data;
+@@ -342,7 +547,7 @@ static void ro_receive(const void *data, size_t len, void *priv)
+ 	}
+ 
+ 	spin_lock_irqsave(&bm->lock, flags);
+-	oem = bm->opcode == OEM_GET;
++	oem = bm->opcode == OEM_GET || bm->opcode == OEM_SET;
+ 	if (!bm->pending ||
+ 	    le32_to_cpu(hdr->owner) != (oem ? OEM_OWNER : PMIC_GLINK_OWNER_BATTMGR))
+ 		goto out;
+@@ -350,8 +555,10 @@ static void ro_receive(const void *data, size_t len, void *priv)
+ 	if (le32_to_cpu(hdr->type) != PMIC_GLINK_REQ_RESP ||
+ 	    le32_to_cpu(hdr->opcode) != bm->opcode)
+ 		error = -EPROTO;
+-	else if (oem)
++	else if (bm->opcode == OEM_GET)
+ 		error = ro_decode_gauge(bm, data, len);
++	else if (bm->opcode == OEM_SET)
++		error = ro_decode_oem_set(data, len);
+ 	else if (len != sizeof(*reply) || le32_to_cpu(reply->property) != bm->property)
+ 		error = -EPROTO;
+ 	else if (le32_to_cpu(reply->result))
+@@ -655,6 +862,11 @@ static ssize_t soccp_events_show(struct device *dev, struct device_attribute *at
+ 	n = sysfs_emit(buf, "transitions=%u up=%u count=%llu\n", transitions, up, snapshot.count);
+ 	n += sysfs_emit_at(buf, n, "ap_up_attempts=%u current=%u rc=%d\n",
+ 			   snapshot.attempts, snapshot.attempted, snapshot.result);
++	n += sysfs_emit_at(buf, n,
++			   "charge_sync_done=%u/%zu failed_prop=0x%x rc=%d module_up_rc=%d\n",
++			   snapshot.sync_done, ARRAY_SIZE(ro_charge_sync_items),
++			   snapshot.sync_failed_prop, snapshot.sync_result,
++			   snapshot.module_up_result);
+ 	i = snapshot.count > OEM_HISTORY ? snapshot.count - OEM_HISTORY : 0;
+ 	for (; i < snapshot.count; i++) {
+ 		slot = i % OEM_HISTORY;
+@@ -787,6 +999,7 @@ static int ro_probe(struct auxiliary_device *aux, const struct auxiliary_device_
+ 		} else if (soccp_link_up && !devm_add_action(dev, ro_announce_stop, bm)) {
+ 			guard(spinlock_irq)(&bm->lock);
+ 			bm->announce_enabled = true;
++			bm->charge_sync_enabled = soccp_charge_sync;
+ 			ro_announce_schedule(bm);
+ 		}
+ 	}
