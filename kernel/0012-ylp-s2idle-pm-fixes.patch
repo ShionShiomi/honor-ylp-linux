@@ -1,0 +1,438 @@
+diff --git a/drivers/input/misc/pm8941-pwrkey.c b/drivers/input/misc/pm8941-pwrkey.c
+index 6ec8a4c5e..fa8516e8d 100644
+--- a/drivers/input/misc/pm8941-pwrkey.c
++++ b/drivers/input/misc/pm8941-pwrkey.c
+@@ -165,7 +165,8 @@ static irqreturn_t pm8941_pwrkey_irq(int irq, void *_data)
+ 	int err;
+ 
+ 	if (pwrkey->sw_debounce_time_us) {
+-		if (ktime_before(ktime_get(), pwrkey->sw_debounce_end_time)) {
++		if (ktime_before(ktime_get_boottime(),
++				 pwrkey->sw_debounce_end_time)) {
+ 			dev_dbg(pwrkey->dev,
+ 				"ignoring key event received before debounce end %lld us\n",
+ 				ktime_to_us(pwrkey->sw_debounce_end_time));
+@@ -183,7 +184,7 @@ static irqreturn_t pm8941_pwrkey_irq(int irq, void *_data)
+ 	sts &= pwrkey->data->status_bit;
+ 
+ 	if (pwrkey->sw_debounce_time_us && !sts)
+-		pwrkey->sw_debounce_end_time = ktime_add_us(ktime_get(),
++		pwrkey->sw_debounce_end_time = ktime_add_us(ktime_get_boottime(),
+ 						pwrkey->sw_debounce_time_us);
+ 
+ 	/*
+diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
+index 679a7d35d..4e4f44f1f 100644
+--- a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
++++ b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
+@@ -6,12 +6,14 @@
+ 
+ #include <linux/bitfield.h>
+ #include <linux/clk.h>
++#include <linux/clk-provider.h>
+ #include <linux/gpio/driver.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/seq_file.h>
+ #include <linux/cleanup.h>
++#include <linux/ylp_sleep.h>
+ 
+ #include <linux/pinctrl/pinconf-generic.h>
+ #include <linux/pinctrl/pinconf.h>
+@@ -37,6 +39,10 @@ struct lpi_pinctrl {
+ 	struct mutex lock;
+ 	DECLARE_BITMAP(ever_gpio, MAX_NR_GPIO);
+ 	const struct lpi_pinctrl_variant_data *data;
++	struct clk_bulk_data *clks;
++	int num_clks;
++	bool use_bulk_clks;
++	bool retained;
+ };
+ 
+ static void __iomem *lpi_gpio_reg(struct lpi_pinctrl *state,
+@@ -535,13 +541,35 @@ int lpi_pinctrl_probe(struct platform_device *pdev)
+ 					     "Slew resource not provided\n");
+ 	}
+ 
+-	ret = devm_pm_clk_create(dev);
+-	if (ret)
+-		return ret;
++	if (IS_ENABLED(CONFIG_PM) && dev->driver->pm == &lpi_pinctrl_pm_ops) {
++		bool ylp = of_machine_is_compatible("honor,ylp-w00");
++		int i;
+ 
+-	ret = of_pm_clk_add_clks(dev);
+-	if (ret < 0 && ret != -ENODEV)
+-		return ret;
++		ret = devm_clk_bulk_get_all(dev, &pctrl->clks);
++		if (ret < 0)
++			return ret;
++		pctrl->num_clks = ret;
++		if (ylp && !pctrl->num_clks)
++			return -EINVAL;
++		pctrl->use_bulk_clks = true;
++		for (i = 0; i < pctrl->num_clks; i++) {
++			struct device *supplier = clk_hw_get_dev(__clk_get_hw(pctrl->clks[i].clk));
++
++			if (ylp && !supplier)
++				return -EINVAL;
++			if (supplier &&
++			    !device_link_add(dev, supplier, DL_FLAG_AUTOREMOVE_CONSUMER))
++				return -EINVAL;
++		}
++	} else {
++		ret = devm_pm_clk_create(dev);
++		if (ret)
++			return ret;
++
++		ret = of_pm_clk_add_clks(dev);
++		if (ret < 0 && ret != -ENODEV)
++			return ret;
++	}
+ 
+ 	pm_runtime_set_autosuspend_delay(dev, 100);
+ 	pm_runtime_use_autosuspend(dev);
+@@ -591,6 +619,84 @@ int lpi_pinctrl_probe(struct platform_device *pdev)
+ }
+ EXPORT_SYMBOL_GPL(lpi_pinctrl_probe);
+ 
++static int lpi_pinctrl_runtime_suspend(struct device *dev)
++{
++	struct lpi_pinctrl *pctrl = dev_get_drvdata(dev);
++
++	if (pctrl->use_bulk_clks) {
++		clk_bulk_disable_unprepare(pctrl->num_clks, pctrl->clks);
++		return 0;
++	}
++
++	return pm_clk_suspend(dev);
++}
++
++static int lpi_pinctrl_runtime_resume(struct device *dev)
++{
++	struct lpi_pinctrl *pctrl = dev_get_drvdata(dev);
++	int ret;
++
++	if (pctrl->use_bulk_clks) {
++		if (of_machine_is_compatible("honor,ylp-w00")) {
++			ret = ylp_supplier_check(dev);
++			if (ret)
++				return ret;
++		}
++		ret = clk_bulk_prepare_enable(pctrl->num_clks, pctrl->clks);
++		if (ret)
++			dev_err(dev, "LPI runtime get failed %d\n", ret);
++		return ret;
++	}
++
++	return pm_clk_resume(dev);
++}
++
++static int lpi_pinctrl_suspend(struct device *dev)
++{
++	struct lpi_pinctrl *pctrl = dev_get_drvdata(dev);
++	int ret = 0;
++
++	if (!pctrl->use_bulk_clks)
++		return pm_runtime_force_suspend(dev);
++
++	pm_runtime_disable(dev);
++	if (dev->power.runtime_error) {
++		pm_runtime_enable(dev);
++		return -EIO;
++	}
++	pctrl->retained = atomic_read(&dev->power.usage_count) > 1;
++	if (!pctrl->retained) {
++		ret = pm_runtime_force_suspend(dev);
++		pm_runtime_enable(dev);
++	}
++	dev_info(dev, "LPI system suspend retained=%d suspended=%d rc=%d\n",
++		 pctrl->retained, pm_runtime_status_suspended(dev), ret);
++	return ret;
++}
++
++static int lpi_pinctrl_resume(struct device *dev)
++{
++	struct lpi_pinctrl *pctrl = dev_get_drvdata(dev);
++	int ret = 0;
++
++	if (!pctrl->use_bulk_clks)
++		return pm_runtime_force_resume(dev);
++
++	if (pctrl->retained)
++		pm_runtime_enable(dev);
++	else
++		ret = pm_runtime_force_resume(dev);
++	dev_info(dev, "LPI system resume retained=%d suspended=%d rc=%d\n",
++		 pctrl->retained, pm_runtime_status_suspended(dev), ret);
++	return ret;
++}
++
++const struct dev_pm_ops lpi_pinctrl_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(lpi_pinctrl_suspend, lpi_pinctrl_resume)
++	RUNTIME_PM_OPS(lpi_pinctrl_runtime_suspend, lpi_pinctrl_runtime_resume, NULL)
++};
++EXPORT_SYMBOL_GPL(lpi_pinctrl_pm_ops);
++
+ void lpi_pinctrl_remove(struct platform_device *pdev)
+ {
+ 	struct lpi_pinctrl *pctrl = platform_get_drvdata(pdev);
+diff --git a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.h b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.h
+index 056c4a774..65b44685e 100644
+--- a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.h
++++ b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.h
+@@ -11,6 +11,7 @@
+ 
+ #include "../core.h"
+ 
++struct dev_pm_ops;
+ struct platform_device;
+ 
+ struct pinctrl_pin_desc;
+@@ -142,6 +143,8 @@ struct lpi_pinctrl_variant_data {
+ 	unsigned int flags;
+ };
+ 
++extern const struct dev_pm_ops lpi_pinctrl_pm_ops;
++
+ int lpi_pinctrl_probe(struct platform_device *pdev);
+ void lpi_pinctrl_remove(struct platform_device *pdev);
+ 
+diff --git a/drivers/pinctrl/qcom/pinctrl-sm8650-lpass-lpi.c b/drivers/pinctrl/qcom/pinctrl-sm8650-lpass-lpi.c
+index bc7889c99..dee7f2419 100644
+--- a/drivers/pinctrl/qcom/pinctrl-sm8650-lpass-lpi.c
++++ b/drivers/pinctrl/qcom/pinctrl-sm8650-lpass-lpi.c
+@@ -6,8 +6,7 @@
+ #include <linux/gpio/driver.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+-#include <linux/pm_clock.h>
+-#include <linux/pm_runtime.h>
++#include <linux/pm.h>
+ 
+ #include "pinctrl-lpass-lpi.h"
+ 
+@@ -219,10 +218,6 @@ static const struct of_device_id lpi_pinctrl_of_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, lpi_pinctrl_of_match);
+ 
+-static const struct dev_pm_ops lpi_pinctrl_pm_ops = {
+-	RUNTIME_PM_OPS(pm_clk_suspend, pm_clk_resume, NULL)
+-};
+-
+ static struct platform_driver lpi_pinctrl_driver = {
+ 	.driver = {
+ 		.name = "qcom-sm8650-lpass-lpi-pinctrl",
+diff --git a/drivers/soc/qcom/icc-bwmon.c b/drivers/soc/qcom/icc-bwmon.c
+index 2177e146d..3bcbb10db 100644
+--- a/drivers/soc/qcom/icc-bwmon.c
++++ b/drivers/soc/qcom/icc-bwmon.c
+@@ -849,12 +849,16 @@ static int bwmon_resume(struct device *dev)
+ 	int ret;
+ 
+ 	opp = dev_pm_opp_find_bw_ceil(dev, &bw, 0);
+-	if (IS_ERR(opp))
++	if (IS_ERR(opp)) {
++		enable_irq(bwmon->irq);
+ 		return PTR_ERR(opp);
++	}
+ 	ret = dev_pm_opp_set_opp(dev, opp);
+ 	dev_pm_opp_put(opp);
+-	if (ret)
++	if (ret) {
++		enable_irq(bwmon->irq);
+ 		return ret;
++	}
+ 	bwmon->current_kbps = bw;
+ 	bwmon_start(bwmon);
+ 	enable_irq(bwmon->irq);
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index b2695cfb8..224db23b3 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -232,6 +232,7 @@ struct qcom_swrm_ctrl {
+ 	struct task_struct *pm_owner, *enum_owner;
+ 	bool retained;
+ 	bool hclk_on;
++	bool system_suspended;
+ 	bool restart_pending;
+ 	bool restarting_enum;
+ 	/* Per-Slave SCP_ADDRPAGE1/2 shadow; -1 = unknown. */
+@@ -713,6 +714,7 @@ static int qcom_swrm_enumerate(struct sdw_bus *bus)
+ 	u64 addr;
+ 	int i;
+ 	char *buf1 = (char *)&val1, *buf2 = (char *)&val2;
++	bool found_any = false, clk_stop_unsupported = false;
+ 
+ 	for (i = 1; i <= SDW_MAX_DEVICES; i++) {
+ 		/* do not continue if the status is Not Present  */
+@@ -734,15 +736,15 @@ static int qcom_swrm_enumerate(struct sdw_bus *bus)
+ 
+ 		sdw_extract_slave_id(bus, addr, &id);
+ 		found = false;
+-		ctrl->clock_stop_not_supported = false;
+ 		/* Now compare with entries */
+ 		list_for_each_entry_safe(slave, _s, &bus->slaves, node) {
+ 			if (sdw_compare_devid(slave, id) == 0) {
+ 				qcom_swrm_set_slave_dev_num(bus, slave, i);
+ 				if (slave->prop.clk_stop_mode1)
+-					ctrl->clock_stop_not_supported = true;
++					clk_stop_unsupported = true;
+ 
+ 				found = true;
++				found_any = true;
+ 				break;
+ 			}
+ 		}
+@@ -753,6 +755,9 @@ static int qcom_swrm_enumerate(struct sdw_bus *bus)
+ 		}
+ 	}
+ 
++	if (found_any)
++		ctrl->clock_stop_not_supported = clk_stop_unsupported;
++
+ 	return 0;
+ }
+ 
+@@ -761,18 +766,18 @@ static irqreturn_t qcom_swrm_wake_irq_handler(int irq, void *dev_id)
+ 	struct qcom_swrm_ctrl *ctrl = dev_id;
+ 	int ret;
+ 
++	if (ctrl->wake_irq > 0) {
++		if (!irqd_irq_disabled(irq_get_irq_data(ctrl->wake_irq)))
++			disable_irq_nosync(ctrl->wake_irq);
++	}
++
+ 	ret = pm_runtime_get_sync(ctrl->dev);
+ 	if (ret < 0 && ret != -EACCES) {
+ 		dev_err_ratelimited(ctrl->dev,
+ 				    "pm_runtime_get_sync failed in %s, ret %d\n",
+ 				    __func__, ret);
+ 		pm_runtime_put_noidle(ctrl->dev);
+-		return ret;
+-	}
+-
+-	if (ctrl->wake_irq > 0) {
+-		if (!irqd_irq_disabled(irq_get_irq_data(ctrl->wake_irq)))
+-			disable_irq_nosync(ctrl->wake_irq);
++		return IRQ_HANDLED;
+ 	}
+ 
+ 	pm_runtime_mark_last_busy(ctrl->dev);
+@@ -1868,8 +1873,10 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
+ 	bool wake_enabled = ctrl->wake_irq > 0 &&
+ 			    !irqd_irq_disabled(irq_get_irq_data(ctrl->wake_irq));
+-	bool enumerate = ctrl->clock_stop_not_supported;
++	bool enumerate = ctrl->clock_stop_not_supported || ctrl->system_suspended;
++	bool fallback_tried = false;
+ 	const char *stage = "interface clock";
++	u32 comp_cfg = 0;
+ 	int ret;
+ 
+ 	ret = ylp_supplier_check(dev);
+@@ -1882,12 +1889,21 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
+ 
+ 	WRITE_ONCE(ctrl->pm_owner, current);
+ 	if (ctrl->restart_pending) {
+-		/* Recheck the previous start, without taking a second reference
+-		 * or issuing a second reset. The failure path masked this IRQ.
++		if (ctrl->restarting_enum) {
++			/* Recheck the previous reset start, without taking a second
++			 * reference or issuing a second reset. The failure path masked
++			 * this IRQ.
++			 */
++			enumerate = true;
++			enable_irq(ctrl->irq);
++			goto check_link;
++		}
++		/* A prior shallow clock-stop resume failed; reuse the held clock
++		 * reference to perform a full controller reset and re-enumeration.
+ 		 */
+-		enumerate = ctrl->restarting_enum;
+-		enable_irq(ctrl->irq);
+-		goto check_link;
++		enumerate = true;
++		fallback_tried = true;
++		goto start_bus;
+ 	}
+ 	ret = clk_prepare_enable(ctrl->hclk);
+ 	if (ret) {
+@@ -1898,8 +1914,20 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
+ 		return ret;
+ 	}
+ 	WRITE_ONCE(ctrl->hclk_on, true);
++	if (!enumerate) {
++		/* Detect hardware register loss after LPASS power collapse. */
++		if (ctrl->reg_read(ctrl, SWRM_COMP_CFG_ADDR, &comp_cfg) != SDW_CMD_OK ||
++		    !(comp_cfg & SWRM_COMP_CFG_ENABLE_MSK))
++			enumerate = true;
++	}
++
++start_bus:
++	ctrl->restart_pending = false;
+ 	ctrl->restarting_enum = enumerate;
+ 	if (enumerate) {
++		memset(ctrl->page1_cache, 0xff, sizeof(ctrl->page1_cache));
++		memset(ctrl->page2_cache, 0xff, sizeof(ctrl->page2_cache));
++		sdw_clear_slave_status(&ctrl->bus, SDW_UNATTACH_REQUEST_MASTER_RESET);
+ 		reinit_completion(&ctrl->enumeration);
+ 		ctrl->slave_status = 0;
+ 		ctrl->enum_result = -ETIMEDOUT;
+@@ -1956,31 +1984,42 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
+ 	stage = "frame generator";
+ 	ret = -ETIMEDOUT;
+ 	if (!swrm_wait_for_frame_gen_enabled(ctrl))
+-		goto failed;
++		goto check_failed;
+ 
+ 	if (enumerate) {
+ 		stage = "enumeration";
+ 		if (!wait_for_completion_timeout(&ctrl->enumeration,
+ 						 msecs_to_jiffies(TIMEOUT_MS)))
+-			goto failed;
++			goto check_failed;
+ 		ret = ctrl->enum_result;
+ 	} else {
+ 		stage = "exit clock stop";
+ 		ret = sdw_bus_exit_clk_stop(&ctrl->bus);
+ 	}
+ 	if (ret < 0)
+-		goto failed;
++		goto check_failed;
+ 	stage = "slave";
+ 	ret = swrm_check_wcd(ctrl);
+ 	if (ret)
+-		goto failed;
++		goto check_failed;
++	ctrl->system_suspended = false;
+ 	ctrl->restart_pending = false;
++	ctrl->restarting_enum = false;
+ 	WRITE_ONCE(ctrl->pm_fault, false);
+ 	WRITE_ONCE(ctrl->pm_owner, NULL);
+ 	if (of_machine_is_compatible("honor,ylp-w00"))
+ 		dev_info(dev, "SWR resume %s rc=0\n", stage);
+ 	return 0;
+ 
++check_failed:
++	if (!enumerate && !fallback_tried) {
++		dev_warn(dev, "SWR shallow resume %s rc=%d, retrying full reset\n",
++			 stage, ret);
++		disable_irq(ctrl->irq);
++		enumerate = true;
++		fallback_tried = true;
++		goto start_bus;
++	}
+ failed:
+ 	/* A started bus may still have pending writes. Quarantine it with
+ 	 * one clock reference until a verified restart or removal.
+@@ -2079,6 +2118,8 @@ static int swrm_suspend(struct device *dev)
+ 			 atomic_read(&dev->power.child_count);
+ 	if (!ctrl->retained) {
+ 		ret = pm_runtime_force_suspend(dev);
++		if (!ret)
++			ctrl->system_suspended = true;
+ 		pm_runtime_enable(dev);
+ 	}
+ 	dev_info(dev, "SWR system suspend retained=%d rc=%d\n", ctrl->retained, ret);

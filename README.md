@@ -31,7 +31,7 @@ An existing Linux repository containing the pinned commit also works.
 Preparation exports [the upstream commit](kernel/upstream), applies
 [the series](kernel/series) in order (Linux changes, then bindings and
 SoC DTS integration), and copies [the board files](board/) into
-`arch/arm64/boot/dts/qcom/`. It checks all 283 resulting paths against
+`arch/arm64/boot/dts/qcom/`. It checks all 286 resulting paths against
 [SHA-256 digests](kernel/files.sha256) of the merged sources. Always use
 a new destination. No checkout of the input repository is required.
 
@@ -134,8 +134,8 @@ private. Nothing installs or starts this helper automatically.
 | Input | Revision |
 | --- | --- |
 | Linux v7.4-rc6 | `292ac9b693fa0ccb541abb54c60a8507507ce364` |
-| Linux port main | `e5edc1865590c4c9729f711de4d295a53b3a81db` |
-| Integration main | `5ded8d88b614051105955ecfc63e9f01a0477e10` |
+| Linux port main | `6f9d613e86a084ba4733300fe46077d46684cc7c` |
+| Integration main | `935921c18c5d448a8c9a72f9d32037ee2053e010` |
 
 The Iris driver includes Radxa patches 0004 and 0005 by Xilin Wu.
 They preserve timestamps on error buffers and recycle successful hidden
@@ -229,3 +229,31 @@ cap rechecks so they do not wake idle CPUs, and shorten YLP UFS runtime
 autosuspend delay to 250 ms via the existing Hibern8 park path. On-device boot
 and short `s2idle` acceptance passed; long-term battery life and overnight
 residency remain under evaluation.
+
+## `s2idle` and runtime PM fixes (`0012-ylp-s2idle-pm-fixes.patch`)
+
+- **SoundWire (`drivers/soundwire/qcom.c`)**: track system suspend and check
+  `SWRM_COMP_CFG_ENABLE` after enabling `hclk` on runtime resume; when LPASS or
+  SWRM hardware context is lost across `s2idle`, clear `page1/2_cache`, call
+  `sdw_clear_slave_status(SDW_UNATTACH_REQUEST_MASTER_RESET)`, issue
+  `SWRM_COMP_SW_RESET` and `qcom_swrm_init()`, and fall back once to full reset
+  reusing the held `hclk` if shallow clock-stop exit unexpectedly fails. Mask
+  `wake_irq` before `pm_runtime_get_sync()` and return `IRQ_HANDLED` on error
+  to prevent high-level interrupt storms, and preserve `clock_stop_not_supported`
+  across multi-slave enumeration.
+- **LPASS LPI pinctrl (`drivers/pinctrl/qcom/pinctrl-lpass-lpi.{h,c}`,
+  `pinctrl-sm8650-lpass-lpi.c`)**: export shared `lpi_pinctrl_pm_ops` with
+  explicit `lpi_pinctrl_suspend()`/`lpi_pinctrl_resume()` callbacks mirroring
+  `lpass_pm_sleep()`, add consumer->supplier device links to `q6prmcc` so idle
+  votes are released before `q6prm` suspends, and propagate
+  `ylp_supplier_check()` / `clk_bulk_prepare_enable()` failures so callers abort
+  without touching LPI MMIO.
+- **`icc-bwmon` (`drivers/soc/qcom/icc-bwmon.c`)**: pair `enable_irq()` on both
+  `bwmon_resume()` OPP error paths so shared `GIC_SPI 581` is never left masked.
+- **Power key (`drivers/input/misc/pm8941-pwrkey.c`)**: use
+  `ktime_get_boottime()` for the 15.6 ms mechanical debounce deadline so elapsed
+  `s2idle` time is accounted for on wake presses.
+
+These fixes pass `checkpatch.pl`, deterministic C callback/ordering replay, full
+ARM64 kernel build, and ARM64 QEMU regression; on-device `s2idle` retest is
+pending.
