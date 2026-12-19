@@ -31,7 +31,7 @@ An existing Linux repository containing the pinned commit also works.
 Preparation exports [the upstream commit](kernel/upstream), applies
 [the series](kernel/series) in order (Linux changes, then bindings and
 SoC DTS integration), and copies [the board files](board/) into
-`arch/arm64/boot/dts/qcom/`. It checks all 246 resulting paths against
+`arch/arm64/boot/dts/qcom/`. It checks all 280 resulting paths against
 [SHA-256 digests](kernel/files.sha256) of the merged sources. Always use
 a new destination. No checkout of the input repository is required.
 
@@ -160,3 +160,20 @@ and the scheduler enabled EAS with capacities of 799 and 1024. The two
 highest states on CPUs 6–7 are boost states. Boost remained disabled.
 This verifies scheduler activation on that firmware. Battery-life effects
 and sustained thermal behavior have not been measured.
+
+## Runtime and system power management
+
+The integrated YLP-W00 VB test covered one short s2idle cycle after H.264
+decode. Audio PRM acknowledged the final shared MACRO/LPR and DCODEC releases
+before suspend. Linux recorded 40.191 seconds asleep and the APSS counter
+advanced by 40.188 seconds. Playback and capture streams ran again after
+resume. Two CPU frequency requests returned -EAGAIN during resume. The
+screen keyboard and lock screen still need follow-up after a transient
+focus issue. This run does not establish overnight stability or CX/DDR depth.
+
+Separate awake tests on the integrated build observed increasing runtime
+suspend times before and after read traffic on UFS, and on the associated
+Wi-Fi endpoint, root port and controller around a successful packet.
+WCN7861 retains PCI D0. MHI reported M2 across that packet window, so
+there is no demonstrated M0 transition or measured radio residency.
+The preview omits the boot volume, firmware, audio payload and test tooling.
