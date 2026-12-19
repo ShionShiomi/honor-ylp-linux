@@ -1,0 +1,355 @@
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index 27a157b62..499443a3d 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -218,12 +218,12 @@ config BATTERY_QCOM_BATTMGR
+ 	  power supply information.
+ 
+ config BATTERY_QCOM_YLP_RO
+-	bool "Honor YLP-W00 SoCCP battery telemetry only"
++	bool "Honor YLP-W00 SoCCP battery telemetry and link presence"
+ 	depends on ARM64 && ARCH_QCOM && QCOM_PMIC_GLINK=y
+ 	depends on BATTERY_QCOM_BATTMGR=n
+ 	help
+ 	  Dedicated YLP-W00 bring-up configuration. Bind only the SoCCP
+-	  battery service, expose selected battery and USB input GETs, and
++	  battery service, announce the AP OEM link, expose selected GETs and
+ 	  leave port management and charging policy to firmware. The SoCCP
+ 	  must already be running. Do not enable on a multi-board kernel.
+ 
+diff --git a/drivers/power/supply/qcom_battmgr_ro.c b/drivers/power/supply/qcom_battmgr_ro.c
+index 2d2fe667c..a4852bedf 100644
+--- a/drivers/power/supply/qcom_battmgr_ro.c
++++ b/drivers/power/supply/qcom_battmgr_ro.c
+@@ -1,11 +1,12 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+-/* Honor YLP-W00: read-only telemetry from the running SoCCP. */
++/* Honor YLP-W00: telemetry and AP OEM link presence. */
+ #include <linux/auxiliary_bus.h>
+ #include <linux/completion.h>
+ #include <linux/devm-helpers.h>
+ #include <linux/math.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/of.h>
+ #include <linux/overflow.h>
+ #include <linux/power_supply.h>
+ #include <linux/slab.h>
+@@ -16,6 +17,14 @@
+ #include <linux/timekeeping.h>
+ #include <linux/workqueue.h>
+ 
++static bool observe_soccp = true;
++module_param(observe_soccp, bool, 0444);
++MODULE_PARM_DESC(observe_soccp, "Record YLP-W00 OEM notification IDs locally");
++
++static bool soccp_link_up = true;
++module_param(soccp_link_up, bool, 0444);
++MODULE_PARM_DESC(soccp_link_up, "Announce AP OEM GLINK availability on YLP-W00");
++
+ #define BATT_GET	0x30
+ #define USB_GET		0x32
+ #define USB_ADAPTER_ID	7
+@@ -92,7 +101,22 @@ struct ro_charge {
+ 	u64 rise;
+ };
+ 
++#define OEM_NOTIFY_OPCODE	0x10002
++#define OEM_HISTORY		32
++
++struct ro_history {
++	u32 attempts;
++	int result;
++	bool attempted;
++	u64 count;
++	struct {
++		u64 ns;
++		u32 id;
++	} events[OEM_HISTORY];
++};
++
+ struct ro_battmgr {
++	struct ro_history *history;
+ 	struct pmic_glink_client *client;
+ 	struct pmic_glink_client *oem;
+ 	struct mutex transaction;
+@@ -100,6 +124,8 @@ struct ro_battmgr {
+ 	struct power_supply *bat;
+ 	struct power_supply *usb;
+ 	struct delayed_work poll;
++	struct delayed_work announce;
++	bool announce_enabled;
+ 	int last_online;
+ 	int last_capacity;
+ 	spinlock_t lock; /* pending request and service state, including callbacks */
+@@ -160,16 +186,83 @@ static void ro_finish(struct ro_battmgr *bm, int error)
+ 	complete(&bm->done);
+ }
+ 
++/* AP OEM link only. No Android module-ready, policy, subscription or ACK. */
++static void ro_announce(struct work_struct *work)
++{
++	struct ro_battmgr *bm = container_of(to_delayed_work(work),
++					     struct ro_battmgr, announce);
++	const struct {
++		struct pmic_glink_hdr hdr;
++		__le32 event;
++		__le32 data[128];
++	} frame = {
++		.hdr.owner = cpu_to_le32(OEM_OWNER),
++		.hdr.type = cpu_to_le32(PMIC_GLINK_REQ_RESP),
++		.hdr.opcode = cpu_to_le32(OEM_NOTIFY_OPCODE),
++		.event = cpu_to_le32(0x4e),
++	};
++	struct ro_history *h = bm->history;
++	unsigned long flags;
++	u32 session, edge;
++	int ret;
++
++	static_assert(sizeof(frame) == 528);
++	spin_lock_irqsave(&bm->lock, flags);
++	if (!bm->announce_enabled || !bm->up || h->attempted) {
++		spin_unlock_irqrestore(&bm->lock, flags);
++		return;
++	}
++	session = pmic_glink_session(bm->oem);
++	edge = bm->obs.transitions;
++	h->attempted = true;
++	h->attempts++;
++	h->result = -EINPROGRESS;
++	spin_unlock_irqrestore(&bm->lock, flags);
++
++	ret = pmic_glink_trysend_session(bm->oem, session, &frame, sizeof(frame));
++
++	spin_lock_irqsave(&bm->lock, flags);
++	if (bm->obs.transitions == edge)
++		h->result = ret;
++	spin_unlock_irqrestore(&bm->lock, flags);
++}
++
++/* Let RPMSG advertise intents after probe, as for the first gauge poll. */
++static void ro_announce_schedule(struct ro_battmgr *bm)
++{
++	lockdep_assert_held(&bm->lock);
++	if (bm->announce_enabled && bm->up && !bm->history->attempted)
++		mod_delayed_work(system_freezable_wq, &bm->announce, HZ);
++}
++
++static void ro_announce_stop(void *data)
++{
++	struct ro_battmgr *bm = data;
++	unsigned long flags;
++
++	spin_lock_irqsave(&bm->lock, flags);
++	bm->announce_enabled = false;
++	spin_unlock_irqrestore(&bm->lock, flags);
++	cancel_delayed_work_sync(&bm->announce);
++}
++
+ static void ro_service(void *priv, int state)
+ {
+ 	struct ro_battmgr *bm = priv;
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&bm->lock, flags);
+-	if (bm->up != (state == SERVREG_SERVICE_STATE_UP))
++	if (bm->up != (state == SERVREG_SERVICE_STATE_UP)) {
+ 		bm->obs.transitions++;
++		if (bm->history) {
++			bm->history->count = 0;
++			bm->history->attempted = false;
++			bm->history->result = 0;
++		}
++	}
+ 	if (state == SERVREG_SERVICE_STATE_UP) {
+ 		bm->up = true;
++		ro_announce_schedule(bm);
+ 	} else if (bm->up) {
+ 		bm->up = false;
+ 		bm->retired = true;
+@@ -206,6 +299,31 @@ static int ro_decode_gauge(struct ro_battmgr *bm, const void *data, size_t len)
+ 	return 0;
+ }
+ 
++/* No subscription, ACK or payload retention. The wire has no epoch tag. */
++static void ro_observe(struct ro_battmgr *bm, const void *data, size_t len)
++{
++	const struct pmic_glink_hdr *hdr = data;
++	const __le32 *event = (const __le32 *)(hdr + 1);
++	struct ro_history *h = bm->history;
++	unsigned long flags;
++	u32 id, slot;
++
++	if (!h || len != 528 || le32_to_cpu(hdr->owner) != OEM_OWNER ||
++	    le32_to_cpu(hdr->opcode) != OEM_NOTIFY_OPCODE)
++		return;
++	id = le32_to_cpu(*event);
++	if (id >= 0x10d)
++		return;
++
++	spin_lock_irqsave(&bm->lock, flags);
++	if (bm->up) {
++		slot = h->count++ % OEM_HISTORY;
++		h->events[slot].ns = ktime_get_boottime_ns();
++		h->events[slot].id = id;
++	}
++	spin_unlock_irqrestore(&bm->lock, flags);
++}
++
+ static void ro_receive(const void *data, size_t len, void *priv)
+ {
+ 	const struct pmic_glink_hdr *hdr = data;
+@@ -216,8 +334,12 @@ static void ro_receive(const void *data, size_t len, void *priv)
+ 	int error = 0;
+ 
+ 	/* The remote may notify without a local subscription. Never ACK it. */
+-	if (len < sizeof(*hdr) || le32_to_cpu(hdr->type) == PMIC_GLINK_NOTIFY)
++	if (len < sizeof(*hdr))
++		return;
++	if (le32_to_cpu(hdr->type) == PMIC_GLINK_NOTIFY) {
++		ro_observe(bm, data, len);
+ 		return;
++	}
+ 
+ 	spin_lock_irqsave(&bm->lock, flags);
+ 	oem = bm->opcode == OEM_GET;
+@@ -514,6 +636,41 @@ static void ro_poll(struct work_struct *work)
+ 		queue_delayed_work(system_freezable_wq, &bm->poll, 15 * HZ);
+ }
+ 
++static ssize_t soccp_events_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct ro_battmgr *bm = dev_get_drvdata(dev);
++	struct ro_history snapshot;
++	unsigned long flags;
++	u32 transitions, slot;
++	ssize_t n;
++	bool up;
++	u64 i;
++
++	spin_lock_irqsave(&bm->lock, flags);
++	snapshot = *bm->history;
++	transitions = bm->obs.transitions;
++	up = bm->up;
++	spin_unlock_irqrestore(&bm->lock, flags);
++
++	n = sysfs_emit(buf, "transitions=%u up=%u count=%llu\n", transitions, up, snapshot.count);
++	n += sysfs_emit_at(buf, n, "ap_up_attempts=%u current=%u rc=%d\n",
++			   snapshot.attempts, snapshot.attempted, snapshot.result);
++	i = snapshot.count > OEM_HISTORY ? snapshot.count - OEM_HISTORY : 0;
++	for (; i < snapshot.count; i++) {
++		slot = i % OEM_HISTORY;
++		n += sysfs_emit_at(buf, n, "%llu %llu %#x\n", i + 1,
++				   snapshot.events[slot].ns, snapshot.events[slot].id);
++	}
++	return n;
++}
++static DEVICE_ATTR_ADMIN_RO(soccp_events);
++
++static struct attribute *soccp_attrs[] = {
++	&dev_attr_soccp_events.attr,
++	NULL,
++};
++static const struct attribute_group soccp_group = { .attrs = soccp_attrs };
++
+ static ssize_t telemetry_state_show(struct device *dev,
+ 				    struct device_attribute *attr, char *buf)
+ {
+@@ -598,6 +755,9 @@ static int ro_probe(struct auxiliary_device *aux, const struct auxiliary_device_
+ 	mutex_init(&bm->transaction);
+ 	spin_lock_init(&bm->lock);
+ 	init_completion(&bm->done);
++	INIT_DELAYED_WORK(&bm->announce, ro_announce);
++	if (observe_soccp && of_machine_is_compatible("honor,ylp-w00"))
++		bm->history = devm_kzalloc(dev, sizeof(*bm->history), GFP_KERNEL);
+ 	bm->client = devm_pmic_glink_client_alloc(dev, PMIC_GLINK_OWNER_BATTMGR,
+ 						  ro_receive, ro_service, bm);
+ 	if (IS_ERR(bm->client))
+@@ -621,6 +781,15 @@ static int ro_probe(struct auxiliary_device *aux, const struct auxiliary_device_
+ 	ret = devm_delayed_work_autocancel(dev, &bm->poll, ro_poll);
+ 	if (ret)
+ 		return ret;
++	if (bm->history) {
++		if (devm_device_add_group(dev, &soccp_group)) {
++			dev_warn(dev, "SoCCP notification history unavailable\n");
++		} else if (soccp_link_up && !devm_add_action(dev, ro_announce_stop, bm)) {
++			guard(spinlock_irq)(&bm->lock);
++			bm->announce_enabled = true;
++			ro_announce_schedule(bm);
++		}
++	}
+ 	bm->last_online = -1;
+ 	bm->last_capacity = -1;
+ 	queue_delayed_work(system_freezable_wq, &bm->poll, HZ);
+@@ -631,6 +800,7 @@ static void ro_shutdown(struct auxiliary_device *aux)
+ {
+ 	struct ro_battmgr *bm = dev_get_drvdata(&aux->dev);
+ 
++	ro_announce_stop(bm);
+ 	cancel_delayed_work_sync(&bm->poll);
+ }
+ 
+diff --git a/drivers/soc/qcom/pmic_glink.c b/drivers/soc/qcom/pmic_glink.c
+index d6299b0cb..3d7d80725 100644
+--- a/drivers/soc/qcom/pmic_glink.c
++++ b/drivers/soc/qcom/pmic_glink.c
+@@ -44,6 +44,7 @@ struct pmic_glink {
+ 	/* serializing client_state and pdr_state updates */
+ 	struct mutex state_lock;
+ 	unsigned int client_state;
++	u32 session;
+ 	unsigned int pdr_state;
+ 	bool pdr_available;
+ 
+@@ -152,6 +153,27 @@ int pmic_glink_send(struct pmic_glink_client *client, void *data, size_t len)
+ }
+ EXPORT_SYMBOL_GPL(pmic_glink_send);
+ 
++/* Recheck this session under state_lock before sending deferred work. */
++u32 pmic_glink_session(struct pmic_glink_client *client)
++{
++	return READ_ONCE(client->pg->session);
++}
++EXPORT_SYMBOL_GPL(pmic_glink_session);
++
++int pmic_glink_trysend_session(struct pmic_glink_client *client, u32 session,
++			       const void *data, size_t len)
++{
++	struct pmic_glink *pg = client->pg;
++
++	guard(mutex)(&pg->state_lock);
++	if (!pg->ept || pg->client_state != SERVREG_SERVICE_STATE_UP ||
++	    pg->session != session)
++		return -ENOTCONN;
++
++	return rpmsg_trysend(pg->ept, data, len);
++}
++EXPORT_SYMBOL_GPL(pmic_glink_trysend_session);
++
+ static int pmic_glink_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
+ 				     int len, void *priv, u32 addr)
+ {
+@@ -231,6 +253,8 @@ static void pmic_glink_state_notify_clients(struct pmic_glink *pg)
+ 	}
+ 
+ 	if (new_state != pg->client_state) {
++		if (new_state == SERVREG_SERVICE_STATE_UP)
++			WRITE_ONCE(pg->session, pg->session + 1);
+ 		spin_lock_irqsave(&pg->client_lock, flags);
+ 		list_for_each_entry(client, &pg->clients, node)
+ 			client->pdr_notify(client->priv, new_state);
+diff --git a/include/linux/soc/qcom/pmic_glink.h b/include/linux/soc/qcom/pmic_glink.h
+index 7cddf1027..59f8b004f 100644
+--- a/include/linux/soc/qcom/pmic_glink.h
++++ b/include/linux/soc/qcom/pmic_glink.h
+@@ -23,6 +23,10 @@ struct pmic_glink_hdr {
+ 
+ int pmic_glink_send(struct pmic_glink_client *client, void *data, size_t len);
+ 
++u32 pmic_glink_session(struct pmic_glink_client *client);
++int pmic_glink_trysend_session(struct pmic_glink_client *client, u32 session,
++			       const void *data, size_t len);
++
+ struct pmic_glink_client *devm_pmic_glink_client_alloc(struct device *dev,
+ 						       unsigned int id,
+ 						       void (*cb)(const void *, size_t, void *),

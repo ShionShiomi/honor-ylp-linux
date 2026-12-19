@@ -31,13 +31,13 @@ An existing Linux repository containing the pinned commit also works.
 Preparation exports [the upstream commit](kernel/upstream), applies
 [the series](kernel/series) in order (Linux changes, then bindings and
 SoC DTS integration), and copies [the board files](board/) into
-`arch/arm64/boot/dts/qcom/`. It checks all 280 resulting paths against
+`arch/arm64/boot/dts/qcom/`. It checks all 281 resulting paths against
 [SHA-256 digests](kernel/files.sha256) of the merged sources. Always use
 a new destination. No checkout of the input repository is required.
 
 `check` resolves [the ARM64 configuration](kernel/preview.config), builds
 `arch/arm64/boot/dts/qcom/kaanapali-honor-ylp-w00.dtb` under the object
-directory, and compiles sleep, battery, display and keyboard relay objects.
+directory, and compiles sleep, battery, PMIC GLINK, display and keyboard relay objects.
 To continue through kernel linking and module builds, run
 
 ```sh
@@ -184,3 +184,22 @@ Wi-Fi endpoint, root port and controller around a successful packet.
 WCN7861 retains PCI D0. MHI reported M2 across that packet window, so
 there is no demonstrated M0 transition or measured radio residency.
 The preview omits the boot volume, firmware, audio payload and test tooling.
+
+## SoCCP link reporting on YLP-W00
+
+The board driver announces AP OEM GLINK availability once per service
+interval. It uses a deferred, session-checked transport attempt. The
+firmware retains charging policy. The patch sends no current votes, thermal
+tables, module readiness claims, screen state or sleep commands.
+
+The auxiliary power-supply device exposes a root-readable `soccp_events`
+snapshot. The first two lines report service transitions, event count and
+the link announcement result. A zero transport result with `current=1`
+indicates local submission. The remaining lines contain up to 32 received
+event IDs with sequence numbers and arrival times in boot-time nanoseconds.
+No event payload is stored. The history clears on link changes.
+
+Set `qcom_battmgr_ro.soccp_link_up=0` at boot to observe without announcing
+the link, or `qcom_battmgr_ro.observe_soccp=0` to disable both additions.
+The existing telemetry GETs and conversion rules remain in place. These
+observations alone cannot establish an adapter contract or charging power.

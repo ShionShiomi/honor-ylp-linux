@@ -5,3 +5,4 @@
 0006-input-ylp-pogo-reinsert.patch
 0007-ylp-runtime-system-pm.patch
 0008-ylp-scmi-cpufreq-resume.patch
+0009-ylp-soccp-up.patch
