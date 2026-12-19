@@ -18,7 +18,7 @@ index 27a157b62..499443a3d 100644
  	  must already be running. Do not enable on a multi-board kernel.
  
 diff --git a/drivers/power/supply/qcom_battmgr_ro.c b/drivers/power/supply/qcom_battmgr_ro.c
-index 2d2fe667c..a4852bedf 100644
+index 2d2fe667c..639ab86ca 100644
 --- a/drivers/power/supply/qcom_battmgr_ro.c
 +++ b/drivers/power/supply/qcom_battmgr_ro.c
 @@ -1,11 +1,12 @@
@@ -119,7 +119,7 @@ index 2d2fe667c..a4852bedf 100644
 +	h->result = -EINPROGRESS;
 +	spin_unlock_irqrestore(&bm->lock, flags);
 +
-+	ret = pmic_glink_trysend_session(bm->oem, session, &frame, sizeof(frame));
++	ret = pmic_glink_send_session(bm->oem, session, &frame, sizeof(frame));
 +
 +	spin_lock_irqsave(&bm->lock, flags);
 +	if (bm->obs.transitions == edge)
@@ -289,11 +289,105 @@ index 2d2fe667c..a4852bedf 100644
  	cancel_delayed_work_sync(&bm->poll);
  }
  
+diff --git a/drivers/rpmsg/qcom_glink_native.c b/drivers/rpmsg/qcom_glink_native.c
+index fe38f7f12..2a586f70b 100644
+--- a/drivers/rpmsg/qcom_glink_native.c
++++ b/drivers/rpmsg/qcom_glink_native.c
+@@ -15,6 +15,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+ #include <linux/rpmsg.h>
++#include <linux/rpmsg/qcom_glink.h>
+ #include <linux/sizes.h>
+ #include <linux/slab.h>
+ #include <linux/wait.h>
+@@ -1439,7 +1440,7 @@ static void qcom_glink_destroy_ept(struct rpmsg_endpoint *ept)
+ 
+ static int qcom_glink_request_intent(struct qcom_glink *glink,
+ 				     struct glink_channel *channel,
+-				     size_t size)
++				     size_t size, bool wait_tx)
+ {
+ 	struct {
+ 		u16 id;
+@@ -1449,7 +1450,10 @@ static int qcom_glink_request_intent(struct qcom_glink *glink,
+ 
+ 	int ret;
+ 
+-	mutex_lock(&channel->intent_req_lock);
++	if (wait_tx)
++		mutex_lock(&channel->intent_req_lock);
++	else if (!mutex_trylock(&channel->intent_req_lock))
++		return -EBUSY;
+ 
+ 	WRITE_ONCE(channel->intent_req_result, -1);
+ 	WRITE_ONCE(channel->intent_received, false);
+@@ -1462,7 +1466,7 @@ static int qcom_glink_request_intent(struct qcom_glink *glink,
+ 					      channel->lcid, channel->rcid,
+ 					      cmd.size);
+ 
+-	ret = qcom_glink_tx(glink, &cmd, sizeof(cmd), NULL, 0, true);
++	ret = qcom_glink_tx(glink, &cmd, sizeof(cmd), NULL, 0, wait_tx);
+ 	if (ret)
+ 		goto unlock;
+ 
+@@ -1527,7 +1531,7 @@ static int __qcom_glink_send(struct glink_channel *channel,
+ 			if (!wait)
+ 				return -EBUSY;
+ 
+-			ret = qcom_glink_request_intent(glink, channel, len);
++			ret = qcom_glink_request_intent(glink, channel, len, true);
+ 			if (ret < 0)
+ 				return ret;
+ 		}
+@@ -1581,6 +1585,34 @@ static int qcom_glink_trysend(struct rpmsg_endpoint *ept, const void *data,
+ 	return __qcom_glink_send(channel, data, len, false);
+ }
+ 
++/*
++ * One data submission. Only a missing intent can trigger negotiation:
++ * -EBUSY from trysend is returned before any data reaches the FIFO.
++ * Both FIFO writes are nonblocking. Only the intent handshake can sleep.
++ */
++int qcom_glink_send_once(struct rpmsg_endpoint *ept, const void *data, int len)
++{
++	struct glink_channel *channel;
++	int ret;
++
++	if (ept->ops != &glink_endpoint_ops)
++		return -EOPNOTSUPP;
++	if (len <= 0 || len > SZ_8K)
++		return -EINVAL;
++
++	channel = to_glink_channel(ept);
++	ret = qcom_glink_trysend(ept, data, len);
++	if (ret != -EBUSY)
++		return ret;
++
++	ret = qcom_glink_request_intent(channel->glink, channel, len, false);
++	if (ret)
++		return ret;
++
++	return qcom_glink_trysend(ept, data, len);
++}
++EXPORT_SYMBOL_GPL(qcom_glink_send_once);
++
+ static int qcom_glink_sendto(struct rpmsg_endpoint *ept, const void *data,
+ 			     int len, u32 dst)
+ {
 diff --git a/drivers/soc/qcom/pmic_glink.c b/drivers/soc/qcom/pmic_glink.c
-index d6299b0cb..3d7d80725 100644
+index d6299b0cb..ca5c96bbf 100644
 --- a/drivers/soc/qcom/pmic_glink.c
 +++ b/drivers/soc/qcom/pmic_glink.c
-@@ -44,6 +44,7 @@ struct pmic_glink {
+@@ -10,6 +10,7 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/rpmsg.h>
++#include <linux/rpmsg/qcom_glink.h>
+ #include <linux/slab.h>
+ #include <linux/soc/qcom/pdr.h>
+ #include <linux/soc/qcom/pmic_glink.h>
+@@ -44,6 +45,7 @@ struct pmic_glink {
  	/* serializing client_state and pdr_state updates */
  	struct mutex state_lock;
  	unsigned int client_state;
@@ -301,7 +395,7 @@ index d6299b0cb..3d7d80725 100644
  	unsigned int pdr_state;
  	bool pdr_available;
  
-@@ -152,6 +153,27 @@ int pmic_glink_send(struct pmic_glink_client *client, void *data, size_t len)
+@@ -152,6 +154,27 @@ int pmic_glink_send(struct pmic_glink_client *client, void *data, size_t len)
  }
  EXPORT_SYMBOL_GPL(pmic_glink_send);
  
@@ -312,7 +406,7 @@ index d6299b0cb..3d7d80725 100644
 +}
 +EXPORT_SYMBOL_GPL(pmic_glink_session);
 +
-+int pmic_glink_trysend_session(struct pmic_glink_client *client, u32 session,
++int pmic_glink_send_session(struct pmic_glink_client *client, u32 session,
 +			       const void *data, size_t len)
 +{
 +	struct pmic_glink *pg = client->pg;
@@ -322,14 +416,14 @@ index d6299b0cb..3d7d80725 100644
 +	    pg->session != session)
 +		return -ENOTCONN;
 +
-+	return rpmsg_trysend(pg->ept, data, len);
++	return qcom_glink_send_once(pg->ept, data, len);
 +}
-+EXPORT_SYMBOL_GPL(pmic_glink_trysend_session);
++EXPORT_SYMBOL_GPL(pmic_glink_send_session);
 +
  static int pmic_glink_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
  				     int len, void *priv, u32 addr)
  {
-@@ -231,6 +253,8 @@ static void pmic_glink_state_notify_clients(struct pmic_glink *pg)
+@@ -231,6 +254,8 @@ static void pmic_glink_state_notify_clients(struct pmic_glink *pg)
  	}
  
  	if (new_state != pg->client_state) {
@@ -338,8 +432,30 @@ index d6299b0cb..3d7d80725 100644
  		spin_lock_irqsave(&pg->client_lock, flags);
  		list_for_each_entry(client, &pg->clients, node)
  			client->pdr_notify(client->priv, new_state);
+diff --git a/include/linux/rpmsg/qcom_glink.h b/include/linux/rpmsg/qcom_glink.h
+index bfbd48f43..cb86178ec 100644
+--- a/include/linux/rpmsg/qcom_glink.h
++++ b/include/linux/rpmsg/qcom_glink.h
+@@ -6,6 +6,17 @@
+ #include <linux/device.h>
+ 
+ struct qcom_glink_smem;
++struct rpmsg_endpoint;
++
++#if IS_REACHABLE(CONFIG_RPMSG_QCOM_GLINK)
++int qcom_glink_send_once(struct rpmsg_endpoint *ept, const void *data, int len);
++#else
++static inline int qcom_glink_send_once(struct rpmsg_endpoint *ept,
++				       const void *data, int len)
++{
++	return -EOPNOTSUPP;
++}
++#endif
+ 
+ #if IS_ENABLED(CONFIG_RPMSG_QCOM_GLINK)
+ void qcom_glink_ssr_notify(const char *ssr_name);
 diff --git a/include/linux/soc/qcom/pmic_glink.h b/include/linux/soc/qcom/pmic_glink.h
-index 7cddf1027..59f8b004f 100644
+index 7cddf1027..00eda6d50 100644
 --- a/include/linux/soc/qcom/pmic_glink.h
 +++ b/include/linux/soc/qcom/pmic_glink.h
 @@ -23,6 +23,10 @@ struct pmic_glink_hdr {
@@ -347,7 +463,7 @@ index 7cddf1027..59f8b004f 100644
  int pmic_glink_send(struct pmic_glink_client *client, void *data, size_t len);
  
 +u32 pmic_glink_session(struct pmic_glink_client *client);
-+int pmic_glink_trysend_session(struct pmic_glink_client *client, u32 session,
++int pmic_glink_send_session(struct pmic_glink_client *client, u32 session,
 +			       const void *data, size_t len);
 +
  struct pmic_glink_client *devm_pmic_glink_client_alloc(struct device *dev,
