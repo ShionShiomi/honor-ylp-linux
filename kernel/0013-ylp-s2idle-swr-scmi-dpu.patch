@@ -1,0 +1,207 @@
+diff --git a/drivers/firmware/arm_scmi/driver.c b/drivers/firmware/arm_scmi/driver.c
+index b753a02f1..30a945e47 100644
+--- a/drivers/firmware/arm_scmi/driver.c
++++ b/drivers/firmware/arm_scmi/driver.c
+@@ -31,6 +31,7 @@
+ #include <linux/hashtable.h>
+ #include <linux/list.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/property.h>
+ #include <linux/platform_device.h>
+ #include <linux/processor.h>
+@@ -3238,7 +3239,9 @@ static const struct scmi_desc *scmi_transport_setup(struct device *dev)
+ 
+ 	ret = fwnode_property_read_u32(dev_fwnode(dev), "arm,max-rx-timeout-ms",
+ 				       &trans->desc.max_rx_timeout_ms);
+-	if (ret && ret != -EINVAL)
++	if (ret == -EINVAL && of_machine_is_compatible("honor,ylp-w00"))
++		trans->desc.max_rx_timeout_ms = 200;
++	else if (ret && ret != -EINVAL)
+ 		dev_err(dev, "Malformed arm,max-rx-timeout-ms property.\n");
+ 
+ 	ret = fwnode_property_read_u32(dev_fwnode(dev), "arm,max-msg-size",
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index afb0d02b4..3693637ed 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -172,6 +172,7 @@ enum dpu_enc_rc_states {
+  * @idle_timeout:		idle timeout duration in milliseconds
+  * @wide_bus_en:		wide bus is enabled on this interface
+  * @dsc:			drm_dsc_config pointer, for DSC-enabled encoders
++ * @dsc_configured:		true once DSC registers are programmed for active video mode
+  */
+ struct dpu_encoder_virt {
+ 	struct drm_encoder base;
+@@ -217,6 +218,7 @@ struct dpu_encoder_virt {
+ 
+ 	/* DSC configuration */
+ 	struct drm_dsc_config *dsc;
++	bool dsc_configured;
+ };
+ 
+ #define to_dpu_encoder_virt(x) container_of(x, struct dpu_encoder_virt, base)
+@@ -1175,6 +1177,7 @@ static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
+ 	}
+ 
+ 	dpu_enc = to_dpu_encoder_virt(drm_enc);
++	dpu_enc->dsc_configured = false;
+ 	DPU_DEBUG_ENC(dpu_enc, "\n");
+ 
+ 	priv = drm_enc->dev->dev_private;
+@@ -1324,6 +1327,8 @@ void dpu_encoder_virt_runtime_resume(struct drm_encoder *drm_enc)
+ 	if (!dpu_enc->enabled)
+ 		goto out;
+ 
++	dpu_enc->dsc_configured = false;
++
+ 	if (dpu_enc->cur_slave && dpu_enc->cur_slave->ops.restore)
+ 		dpu_enc->cur_slave->ops.restore(dpu_enc->cur_slave);
+ 	if (dpu_enc->cur_master && dpu_enc->cur_master->ops.restore)
+@@ -1344,6 +1349,7 @@ static void dpu_encoder_virt_atomic_enable(struct drm_encoder *drm_enc,
+ 
+ 	dpu_enc = to_dpu_encoder_virt(drm_enc);
+ 	dpu_enc->dsc = dpu_encoder_get_dsc_config(drm_enc);
++	dpu_enc->dsc_configured = false;
+ 
+ 	atomic_set(&dpu_enc->frame_done_timeout_cnt, 0);
+ 
+@@ -1405,6 +1411,7 @@ static void dpu_encoder_virt_atomic_disable(struct drm_encoder *drm_enc,
+ 
+ 	mutex_lock(&dpu_enc->enc_lock);
+ 	dpu_enc->enabled = false;
++	dpu_enc->dsc_configured = false;
+ 
+ 	trace_dpu_enc_disable(DRMID(drm_enc));
+ 
+@@ -2124,8 +2131,16 @@ void dpu_encoder_prepare_for_kickoff(struct drm_encoder *drm_enc)
+ 		}
+ 	}
+ 
+-	if (dpu_enc->dsc)
+-		dpu_encoder_prep_dsc(dpu_enc, dpu_enc->dsc);
++	if (dpu_enc->dsc) {
++		bool vid_mode = dpu_enc->cur_master &&
++				dpu_enc->cur_master->intf_mode == INTF_MODE_VIDEO;
++
++		if (!vid_mode || !dpu_enc->dsc_configured || needs_hw_reset ||
++		    dpu_enc->cur_master->enable_state != DPU_ENC_ENABLED) {
++			dpu_encoder_prep_dsc(dpu_enc, dpu_enc->dsc);
++			dpu_enc->dsc_configured = true;
++		}
++	}
+ }
+ 
+ /**
+@@ -2347,6 +2362,7 @@ void dpu_encoder_helper_phys_cleanup(struct dpu_encoder_phys *phys_enc)
+ 	if (dpu_enc->dsc) {
+ 		dpu_encoder_unprep_dsc(dpu_enc);
+ 		dpu_enc->dsc = NULL;
++		dpu_enc->dsc_configured = false;
+ 	}
+ 
+ 	intf_cfg.stream_sel = 0; /* Don't care value for video mode */
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index 224db23b3..e1c48b0c4 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -232,7 +232,6 @@ struct qcom_swrm_ctrl {
+ 	struct task_struct *pm_owner, *enum_owner;
+ 	bool retained;
+ 	bool hclk_on;
+-	bool system_suspended;
+ 	bool restart_pending;
+ 	bool restarting_enum;
+ 	/* Per-Slave SCP_ADDRPAGE1/2 shadow; -1 = unknown. */
+@@ -1860,7 +1859,9 @@ static int swrm_check_wcd(struct qcom_swrm_ctrl *ctrl)
+ 		if (!slave->dev_num || slave->dev_num > SDW_MAX_DEVICES)
+ 			break;
+ 		status = (value >> (slave->dev_num * 2)) & SWRM_MCP_SLV_STATUS_MASK;
+-		if (status == SDW_SLAVE_ATTACHED || status == SDW_SLAVE_ALERT)
++		if ((status == SDW_SLAVE_ATTACHED || status == SDW_SLAVE_ALERT) &&
++		    (slave->status == SDW_SLAVE_ATTACHED ||
++		     slave->status == SDW_SLAVE_ALERT))
+ 			ret = 0;
+ 		break;
+ 	}
+@@ -1873,7 +1874,7 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
+ 	bool wake_enabled = ctrl->wake_irq > 0 &&
+ 			    !irqd_irq_disabled(irq_get_irq_data(ctrl->wake_irq));
+-	bool enumerate = ctrl->clock_stop_not_supported || ctrl->system_suspended;
++	bool enumerate = ctrl->clock_stop_not_supported;
+ 	bool fallback_tried = false;
+ 	const char *stage = "interface clock";
+ 	u32 comp_cfg = 0;
+@@ -1987,22 +1988,51 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
+ 		goto check_failed;
+ 
+ 	if (enumerate) {
+-		stage = "enumeration";
+-		if (!wait_for_completion_timeout(&ctrl->enumeration,
+-						 msecs_to_jiffies(TIMEOUT_MS)))
++		unsigned long deadline = jiffies + msecs_to_jiffies(TIMEOUT_MS);
++
++		for (;;) {
++			unsigned long now = jiffies;
++			unsigned long rem;
++
++			stage = "enumeration";
++			if (time_after_eq(now, deadline)) {
++				ret = -ETIMEDOUT;
++				goto check_failed;
++			}
++			rem = deadline - now;
++			if (!wait_for_completion_timeout(&ctrl->enumeration, rem)) {
++				ret = -ETIMEDOUT;
++				goto check_failed;
++			}
++			ret = ctrl->enum_result;
++			if (ret < 0)
++				goto check_failed;
++			stage = "slave";
++			ret = swrm_check_wcd(ctrl);
++			if (ret != -ENODEV)
++				break;
++			/*
++			 * Full re-enumeration can signal dev0 before DEV_NUM=1
++			 * appears in slot 1 and updates slave->status. Rearm
++			 * and re-check to close the missed-wakeup window.
++			 */
++			reinit_completion(&ctrl->enumeration);
++			ret = swrm_check_wcd(ctrl);
++			if (ret != -ENODEV)
++				break;
++		}
++		if (ret)
+ 			goto check_failed;
+-		ret = ctrl->enum_result;
+ 	} else {
+ 		stage = "exit clock stop";
+ 		ret = sdw_bus_exit_clk_stop(&ctrl->bus);
++		if (ret < 0)
++			goto check_failed;
++		stage = "slave";
++		ret = swrm_check_wcd(ctrl);
++		if (ret)
++			goto check_failed;
+ 	}
+-	if (ret < 0)
+-		goto check_failed;
+-	stage = "slave";
+-	ret = swrm_check_wcd(ctrl);
+-	if (ret)
+-		goto check_failed;
+-	ctrl->system_suspended = false;
+ 	ctrl->restart_pending = false;
+ 	ctrl->restarting_enum = false;
+ 	WRITE_ONCE(ctrl->pm_fault, false);
+@@ -2118,8 +2148,6 @@ static int swrm_suspend(struct device *dev)
+ 			 atomic_read(&dev->power.child_count);
+ 	if (!ctrl->retained) {
+ 		ret = pm_runtime_force_suspend(dev);
+-		if (!ret)
+-			ctrl->system_suspended = true;
+ 		pm_runtime_enable(dev);
+ 	}
+ 	dev_info(dev, "SWR system suspend retained=%d rc=%d\n", ctrl->retained, ret);

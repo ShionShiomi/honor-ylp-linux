@@ -31,7 +31,7 @@ An existing Linux repository containing the pinned commit also works.
 Preparation exports [the upstream commit](kernel/upstream), applies
 [the series](kernel/series) in order (Linux changes, then bindings and
 SoC DTS integration), and copies [the board files](board/) into
-`arch/arm64/boot/dts/qcom/`. It checks all 286 resulting paths against
+`arch/arm64/boot/dts/qcom/`. It checks all 287 resulting paths against
 [SHA-256 digests](kernel/files.sha256) of the merged sources. Always use
 a new destination. No checkout of the input repository is required.
 
@@ -255,5 +255,28 @@ residency remain under evaluation.
   `s2idle` time is accounted for on wake presses.
 
 These fixes pass `checkpatch.pl`, deterministic C callback/ordering replay, full
-ARM64 kernel build, and ARM64 QEMU regression; on-device `s2idle` retest is
-pending.
+ARM64 kernel build, and ARM64 QEMU regression; plugged-in `s2idle` verified
+`lpass_tlmm` sleep ordering, `icc-bwmon` IRQ handling, and `pm8941-pwrkey` wake.
+
+## SoundWire attach, SCMI timeout, and DPU DSC fixes (`0013-ylp-s2idle-swr-scmi-dpu.patch`)
+
+- **SoundWire (`drivers/soundwire/qcom.c`)**: keep shallow clock-stop exit
+  across `s2idle` when `SWRM_COMP_CFG_ENABLE_MSK` is still set (instead of
+  unconditionally forcing a controller reset); on LPASS power collapse or
+  shallow-resume fallback, verify both the live `SWRM_MCP_SLV_STATUS` slot and
+  core `slave->status` in `swrm_check_wcd()` and loop until `TIMEOUT_MS`
+  rearming and re-checking `ctrl->enumeration` so the transient `dev0 -> dev1`
+  window no longer returns `-ENODEV` (`-19`) or races with `wcd939x` resume.
+- **SCMI (`drivers/firmware/arm_scmi/driver.c`)**: when the device tree omits
+  `arm,max-rx-timeout-ms`, raise the default `max_rx_timeout_ms` from 30 ms to
+  200 ms on `honor,ylp-w00` so deep-idle CPUCP responses after screen blank do
+  not trip false timeouts or `shmem_tx_prepare` busy-channel warnings.
+- **DPU DSC (`drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c`)**: track active
+  video-mode DSC programming (`dsc_configured`, cleared on `mode_set`,
+  `atomic_enable`, `atomic_disable`, `runtime_resume`, and `phys_cleanup`) and
+  skip redundant per-frame `dpu_encoder_prep_dsc()` / `CTL_DSC_FLUSH`
+  (`0x400000`) rewrites during steady-state `DPU_ENC_ENABLED` video commits.
+
+These follow-up fixes pass `checkpatch.pl`, expanded offline C replay, and
+incremental ARM64 build verification; on-device plugged and unplugged `s2idle`
+retesting is pending.

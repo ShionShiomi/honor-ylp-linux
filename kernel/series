@@ -9,3 +9,4 @@
 0010-ylp-power-p0.patch
 0011-ylp-soccp-charge-sync.patch
 0012-ylp-s2idle-pm-fixes.patch
+0013-ylp-s2idle-swr-scmi-dpu.patch
