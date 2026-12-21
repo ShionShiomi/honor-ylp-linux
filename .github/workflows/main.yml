@@ -1,0 +1,94 @@
+name: YLP-W00 Linux
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'check = DTB + selected objects; full = also Image + modules'
+        type: choice
+        options: [check, full]
+        default: check
+        required: true
+
+permissions:
+  contents: read
+concurrency:
+  group: ylp-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      PORT_REV: 4c5e8daf145bb95cf51e7c39ba7df6243b5cfd88
+      LINUX_REV: 292ac9b693fa0ccb541abb54c60a8507507ce364
+      MODE: ${{ inputs.mode }}
+    steps:
+      - name: Fetch pinned public sources (no checkout of private files)
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$MODE" in check|full) ;; *) exit 2 ;; esac
+          mkdir logs out
+          exec > >(tee logs/fetch.log) 2>&1
+          df -h .
+          git init -q port
+          git -C port fetch --no-tags --depth=1 https://github.com/ydog0654/honor-ylp-linux.git "$PORT_REV"
+          git -C port checkout -q --detach FETCH_HEAD
+          test "$(git -C port rev-parse HEAD)" = "$PORT_REV"
+          test "$(cat port/kernel/upstream)" = "$LINUX_REV"
+          git clone --depth=1 --single-branch --branch v7.4-rc6 --no-checkout https://github.com/torvalds/linux.git upstream
+          test "$(git -C upstream rev-parse HEAD)" = "$LINUX_REV"
+          printf 'port=%s\nlinux=%s\nmode=%s\n' "$PORT_REV" "$LINUX_REV" "$MODE" > logs/versions.txt
+      - name: Install Nix
+        uses: cachix/install-nix-action@d698718aa798980d17dd749f03beae0b51183399 # v31
+      - name: Verify merged sources and compile with upstream LLVM 21 environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd port
+          nix-shell --pure --keep MODE --run 'set -euo pipefail
+            work=$(dirname "$PWD")
+            "$TARGET_CLANG" --version
+            "$TARGET_CLANG" --version | grep -F "clang version 21."
+            bash tools/prepare.sh "$work/upstream" "$work/linux"
+            bash tools/build.sh "$work/linux" "$work/obj" "$MODE"
+          ' 2>&1 | tee ../logs/build.log
+      - name: Collect development artifacts and verify hashes
+        shell: bash
+        run: |
+          set -euo pipefail
+          boot=obj/arch/arm64/boot
+          dtb="$boot/dts/qcom/kaanapali-honor-ylp-w00.dtb"
+          test -s "$dtb"
+          test -s obj/.config
+          cp "$dtb" logs/versions.txt out/
+          cp obj/.config out/kernel.config
+          if [[ "$MODE" == full ]]; then
+            test -s "$boot/Image"
+            cp "$boot/Image" out/
+            (cd obj && find . -type f -name '*.ko' -print0 | LC_ALL=C sort -z) > modules.list
+            test -s modules.list
+            tar -C obj --null -T modules.list -czf out/modules.tar.gz
+            cp obj/include/config/kernel.release out/
+          fi
+          cd out
+          printf '%s\n' 'Development only. Base DTB, not a boot image. No firmware, boot volume or stage 1.' > README.txt
+          sha256sum -- * > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          du -h * >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload successful build only
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: YLP-W00-${{ inputs.mode }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Preserve logs even on failure
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: YLP-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: logs/
+          if-no-files-found: warn
+          retention-days: 7
