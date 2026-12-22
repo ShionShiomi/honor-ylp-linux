@@ -14,10 +14,14 @@ def summarize(data):
     totals = {}
     ids = set()
     intervals = 0
+    audit_lines = 0
+    info_lines = 0
     for line in data.splitlines():
         line = re.sub(r'\x1b\[[0-9;]*m', '', line)
         if 'expired completion-tagged output authorization' in line:
             ids.update(re.findall(r'\bcompletion_id=(\d+)\b', line))
+        info_lines += int('INFO' in line)
+        audit_lines += int('render_audit' in line)
         if 'render_audit' not in line or 'output_scheduler' not in line:
             continue
         fields = dict(re.findall(r'\b([a-z_]+)=(\d{1,15})(?=\s|$|,)', line))
@@ -27,7 +31,8 @@ def summarize(data):
         for key in KEYS:
             if key in fields:
                 totals[key] = totals.get(key, 0) + int(fields[key])
-    return dict(intervals=intervals, watchdog_ids=len(ids), **totals)
+    return dict(intervals=intervals, watchdog_ids=len(ids), info_lines=info_lines,
+                audit_lines=audit_lines, **totals)
 
 
 if __name__ == '__main__':

@@ -66,6 +66,22 @@ def registry(path, uid):
     raise RuntimeError("Wayland registry exceeded its time or data limit")
 
 
+def delivery_summary(ui):
+    trace = ui.get('output_frame_delivery')
+    if not isinstance(trace, dict) or trace.get('enabled') is not True:
+        return {'enabled': False}
+    result = {'enabled': True}
+    for key in ('total_published', 'evicted_terminal_records'):
+        if type(trace.get(key)) is int:
+            result[key] = trace[key]
+    for key, value in zip(trace.get('outcomes', []), trace.get('total_outcomes', [])):
+        if key in ('presented', 'elapsed_successor', 'power_off', 'unpowered_output',
+                   'invalid_wake_or_fingerprint') and type(value) is int:
+            result[key] = value
+    result['pending_count'] = len(trace.get('pending', []))
+    return result
+
+
 def observe(path, uid, ctl):
     token, names=registry(path,uid)
     env=dict(os.environ,WAYLAND_DISPLAY=path.name)
@@ -79,7 +95,10 @@ def observe(path, uid, ctl):
     m=outputs[0]["current_mode"]
     size=(m["width"],m["height"])
     need(all(type(x) is int and 128<=x<=4096 for x in size),"unusable active output mode")
-    return token, frozenset(names)&REQUIRED, ui["generation"], size
+    if 'output_frame_delivery' not in ui:
+        detail = json.loads(command([ctl,'--json','ui','status'],env=env,timeout=12))
+        ui = detail.get('ui',detail)
+    return (token, frozenset(names)&REQUIRED, status['ui']['generation'], size), delivery_summary(ui)
 
 
 def mcp(entry):
@@ -146,7 +165,7 @@ def main():
             if not re.fullmatch(r"wayland-[0-9]{1,4}",p.name):
                 continue
             try:
-                first=observe(p,uid,ctl)
+                first,early=observe(p,uid,ctl)
                 path=p
                 break
             except (OSError,ValueError,RuntimeError,KeyError,subprocess.SubprocessError) as error:
@@ -169,7 +188,7 @@ def main():
     need(system["unit"]=="multi-user.target" and system["load"]=="loaded" and
          system["active"]=="active","MCP did not read active multi-user")
     time.sleep(max(0,MIN_STABLE-(time.monotonic()-start)))
-    second=observe(path,uid,ctl)
+    second,late=observe(path,uid,ctl)
     need(second==first,"Wayland peer, UI generation or mode did not remain stable")
     elapsed=round(time.monotonic()-start,3)
     proof={"stage":"actual-patched-ext4-stage2","pid1":"systemd","uid":uid,
@@ -182,6 +201,7 @@ def main():
            "kernel":summary["kernel_version"],"connected_drm":drm["connected"],
            "mcp_protocol":PROTOCOL,"mcp_tool_calls":3,"tablet_verified":False}
     proof["software_renderer_route"]=route
+    proof["delivery_snapshots"]=[early,late]
     dest=runtime/"shio-m6-proof.json"
     temp=dest.with_suffix(".partial")
     with temp.open("x") as f:

@@ -107,6 +107,8 @@ def ppm_metrics(frame, wanted):
         count+=1
     fraction=lit/count
     metrics={"width":w,"height":h,"quantized_colors":len(palette),
+             "capture_sha256":hashlib.sha256(frame).hexdigest(),
+             "all_rgb_bytes_zero":not any(data),
              "lit_sample_percent":round(fraction*100,2)}
     if fraction<.15 or len(palette)<5:
         raise BlankScanout(metrics)
@@ -196,6 +198,10 @@ def run(a):
           "systemd.mount-extra=/dev/vdb:/mnt/shio-m6:ext4:ro,nosuid,nodev",
           "systemd.run=/mnt/shio-m6/guest-bootstrap.sh",
         ))
+        gpu = 'virtio-gpu-pci'
+        if a.compact:
+            gpu += ',xres=800,yres=600'
+            append += ' video=Virtual-1:800x600@60'
         cmd=[str(a.qemu.resolve(strict=True)), "-no-user-config","-nodefaults","-machine","virt","-accel","tcg",
              "-cpu","max","-smp","2","-m","3584","-display","none","-monitor","none",
              "-chardev","file,id=serialout,path="+str(a.serial.resolve()).replace(",",",,"),
@@ -204,7 +210,7 @@ def run(a):
              "-drive","if=none,format=raw,snapshot=on,id=root,file="+pathval(a.rootfs),
              "-device","virtio-blk-pci,drive=root",
              "-drive","if=none,format=raw,readonly=on,id=sidecar,file="+pathval(a.payload),
-             "-device","virtio-blk-pci,drive=sidecar","-device","virtio-gpu-pci",
+             "-device","virtio-blk-pci,drive=sidecar","-device",gpu,
              "-device","qemu-xhci","-device","usb-tablet"]
         for p in a.qemu_data_dir:
             cmd.extend(("-L",str(p.resolve(strict=True))))
@@ -260,6 +266,8 @@ def run(a):
                 proc.stdout.close()
         serial = log_text(a.serial)
         verified=extract(serial,final=True)
+        verified['compact_requested']=a.compact
+        verified['compact_observed']=(verified['mode_width'],verified['mode_height'])==(800,600)
         # Cumulative snapshots, never sum repeated observations.
         verified['render_snapshots'] = [json.loads(row) for row in
             re.findall(r'M7_STATS=(\{[^\r\n]{1,768}\})', serial)[:4]]
@@ -289,6 +297,7 @@ def main():
     p.add_argument("--qemu-data-dir",nargs="*",default=[],type=Path)
     p.add_argument("--keep-scanout",type=Path,help="Optional local synthetic fixture outputs; do not upload.")
     p.add_argument("--timeout",default=255,type=int)
+    p.add_argument('--compact',action='store_true',help='Request 800x600; actual mode is read back from Denial')
     try:
         run(p.parse_args())
     except (ValueError,OSError,RuntimeError,subprocess.TimeoutExpired) as err:
