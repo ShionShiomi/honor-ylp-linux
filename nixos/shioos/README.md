@@ -1,6 +1,8 @@
 # ShioOS：ARM64 NixOS stage 2
 这份分支保留板级工程与 CI，只增加 ShioOS 的用户空间组件。它不提供可刷镜像、板级引导或固件。
 
+**当前进度：[M7 六轮 ARM64 QEMU 图形诊断](M7.md)**。已定位到绘图缓冲区绑定之后、画面提交之前；桌面双帧验收仍未通过。
+
 ## 只读系统接口（M1–M4）
 - `shioctl mcp` 是本地 stdio 服务，不监听端口、不新增权限。
 - `shioMcp` 与 `shioYlpReadiness` 默认关闭；后一项需要前一项。开启后，硬件探针只读触控、传感器或 USB 的状态。未找到设备时返回 `not-observed`，不是硬件验收通过。
