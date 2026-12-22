@@ -8,19 +8,28 @@ import sys
 import tempfile
 
 from prepare_official_modules import GPU, selected
-from verify_guest import StdioMonitor, extract, ppm_metrics
+from verify_guest import BlankScanout, StdioMonitor, extract, ppm_metrics
 from render_stats import summarize
 
 
 class RenderAudit(unittest.TestCase):
     def test_no_audit_is_not_zero_submissions(self):
         line='expired completion-tagged output authorization after watchdog timeout completion_id=202\n'
-        self.assertEqual(summarize(line*4), {'watchdog_ids':1,'intervals':0})
+        self.assertEqual(summarize(line*4), {'watchdog_ids':1,'intervals':0,'info_lines':0,'audit_lines':0})
 
     def test_intervals(self):
         line='deniald::render_audit source="output_scheduler" ready_published=2 real_submissions=1 presentations=0\n'
-        self.assertEqual(summarize(line*2), dict(intervals=2, watchdog_ids=0,
+        self.assertEqual(summarize(line*2), dict(intervals=2, watchdog_ids=0,info_lines=0,audit_lines=2,
                          ready_published=4,real_submissions=2,presentations=0))
+
+    def test_native_frame_counts(self):
+        import runpy
+        summary = runpy.run_path(str(Path(__file__).with_name('guest-probe.py')))['delivery_summary']
+        self.assertEqual(summary({}), {'enabled': False})
+        raw = {'enabled':True, 'total_published':7, 'pending':[[3]], 'total_outcomes':[0,5,1],
+               'outcomes':['pending','presented','elapsed_successor']}
+        self.assertEqual(summary({'output_frame_delivery':raw}),
+            dict(enabled=True,total_published=7,pending_count=1,presented=5,elapsed_successor=1))
 
 BASE={"stage":"actual-patched-ext4-stage2","pid1":"systemd","uid":15008,
       "extra_seat_group_only":True,"active_seat":True,"same_compositor_peer":True,
@@ -98,6 +107,20 @@ class Screen(unittest.TestCase):
     def test_display_size_must_match_denial(self):
         with self.assertRaises(ValueError):
             ppm_metrics(self.frame,(self.w*2,self.h))
+
+    def test_m6_reference_and_unsampled_pixel(self):
+        frame = ppm(1280, 800, bytes(1280*800*3))
+        with self.assertRaises(BlankScanout) as black:
+            ppm_metrics(frame, (1280, 800))
+        self.assertTrue(black.exception.details['all_rgb_bytes_zero'])
+        self.assertEqual(black.exception.details['capture_sha256'],
+                         'd4e96a65fd4f8e97bc1d762fc90cf2593bc2efb53a3125a72502fdae0f09395c')
+        rgb = bytearray(128*128*3)
+        rgb[3] = 255
+        with self.assertRaises(BlankScanout) as tiny:
+            ppm_metrics(ppm(128,128,bytes(rgb)), (128,128))
+        self.assertEqual(tiny.exception.details['lit_sample_percent'], 0)
+        self.assertFalse(tiny.exception.details['all_rgb_bytes_zero'])
 
 
 class Modules(unittest.TestCase):
