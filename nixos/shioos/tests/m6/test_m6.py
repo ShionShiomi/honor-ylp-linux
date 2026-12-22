@@ -9,6 +9,18 @@ import tempfile
 
 from prepare_official_modules import GPU, selected
 from verify_guest import StdioMonitor, extract, ppm_metrics
+from render_stats import summarize
+
+
+class RenderAudit(unittest.TestCase):
+    def test_no_audit_is_not_zero_submissions(self):
+        line='expired completion-tagged output authorization after watchdog timeout completion_id=202\n'
+        self.assertEqual(summarize(line*4), {'watchdog_ids':1,'intervals':0})
+
+    def test_intervals(self):
+        line='deniald::render_audit source="output_scheduler" ready_published=2 real_submissions=1 presentations=0\n'
+        self.assertEqual(summarize(line*2), dict(intervals=2, watchdog_ids=0,
+                         ready_published=4,real_submissions=2,presentations=0))
 
 BASE={"stage":"actual-patched-ext4-stage2","pid1":"systemd","uid":15008,
       "extra_seat_group_only":True,"active_seat":True,"same_compositor_peer":True,

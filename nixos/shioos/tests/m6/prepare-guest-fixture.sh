@@ -3,7 +3,7 @@
 set -eu
 { [ "$#" = 3 ] || [ "$#" = 4 ]; } || exit 2
 route=${4:-software-default}
-case "$route" in software-default|software-offscreen) ;; *) exit 2;; esac
+case "$route" in software-default|software-offscreen|software-single) ;; *) exit 2;; esac
 top=$1
 kmods=$2
 out=$3
@@ -15,7 +15,7 @@ t=$(mktemp -d)
 trap 'rm -r -- "$t"' EXIT
 mkdir -m0755 "$t/files" "$t/files/kmods"
 install -m0555 "$B/guest-bootstrap.sh" "$B/guest-session.sh" "$t/files/"
-install -m0444 "$B/guest-probe.py" "$t/files/"
+install -m0444 "$B/guest-probe.py" "$B/render_stats.py" "$t/files/"
 printf '%s\n' "$top" > "$t/files/expected-toplevel"
 printf '%s\n' "$route" > "$t/files/render-route"
 python3 -IB - "$kmods" "$t/files/kmods" <<'PY'

@@ -1,0 +1,67 @@
+name: ShioOS M7 scanout
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency:
+  group: shio-m7
+  cancel-in-progress: false
+jobs:
+  scanout:
+    if: github.repository == 'ShionShiomi/honor-ylp-linux' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 80
+    steps:
+      - name: Checkout immutable dispatch revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Regression and guest tools
+        run: |
+          sh nixos/shioos/tests/run.sh
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-arm xorriso squashfs-tools e2fsprogs
+          df -h .
+      - uses: cachix/install-nix-action@d698718aa798980d17dd749f03beae0b51183399
+      - name: Build and inspect ARM64 stage 2
+        run: |
+          set -euo pipefail
+          D="$PWD/nixos/shioos/tests/m6"
+          mkdir results
+          nix-instantiate --eval --strict --json -E 'import ./nixos/shioos/tests/m6/audit-profile.nix {}' > results/policy.json
+          opts=(--arg shioMcp true --arg shioDenial true --no-out-link)
+          ROOTFS=$(nix-build nixos -A rootfs "${opts[@]}")
+          TOP=$(nix-build nixos -A toplevel "${opts[@]}")
+          python3 -B "$D/inspect_image.py" --rootfs "$ROOTFS" --toplevel "$TOP" > results/image.json
+          printf 'D=%s\nROOTFS=%s\nTOP=%s\n' "$D" "$ROOTFS" "$TOP" >> "$GITHUB_ENV"
+      - name: Prepare pinned generic QEMU kernel and virtio modules
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --retry 3 -fsSL 'https://releases.nixos.org/nixos/26.11/nixos-26.11.2936.d33083e70a19/nixos-minimal-26.11.2936.d33083e70a19-aarch64-linux.iso' -o generic.iso
+          echo '773b45aabce9f6a5186c688a46f36cce1f402cad057921c179cadcaa8886139a  generic.iso' | sha256sum -c -
+          xorriso -osirrox on -indev generic.iso -extract /boot/nix/store/lw8dl3rf0102pl5c8g83gpdxdpfin3x0-linux-6.18.68/Image "$PWD/Image"
+          python3 -B "$D/prepare_official_modules.py" --unsquashfs "$(command -v unsquashfs)" --iso generic.iso --out modules
+      - name: Compare default and single-thread Mesa on the same image
+        run: |
+          set -euo pipefail
+          out="$PWD/results"
+          cd "$RUNNER_TEMP"
+          rc=0
+          for route in software-default software-single; do
+            sh "$D/prepare-guest-fixture.sh" "$TOP" "$PWD/modules" "$PWD/$route.ext4" "$route"
+            python3 -B "$D/verify_guest.py" --qemu "$(command -v qemu-system-aarch64)" \
+              --kernel Image --rootfs "$ROOTFS" --payload "$route.ext4" --timeout 420 \
+              --serial "$route.serial" --evidence "$out/$route.json" || rc=1
+            if test -f "$route.serial"; then
+              grep -E 'SHIO_M6_(ERROR|STAGE|RETURN)|M7_STATS|M6_SESSION_STAGE' "$route.serial" | tail -20 || true
+            fi
+          done
+          exit "$rc"
+      - name: Retain structured evidence only
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: shio-m7-${{ github.run_id }}-${{ github.run_attempt }}
+          path: results/*.json
+          if-no-files-found: warn
+          retention-days: 7

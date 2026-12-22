@@ -122,8 +122,9 @@ while [ "$i" -lt 130 ]; do
             log="/run/user/$uid/shio-m6-denial.log"
             if [ -f "$log" ]; then
                 printf 'M6_RENDER_TRACE sample=%s\n' "$settle_sample"
-                tail -55 "$log" | grep -Ei 'render|flutter|swapchain|present|frame|egl|gbm|error|warning|failed' |
-                    tail -14 | cut -c1-360 || :
+                systemd-run --quiet --wait --pipe --uid="$U" --gid="$U" \
+                    --property=NoNewPrivileges=yes --property=RuntimeMaxSec=5s \
+                    "$interp" -IB "$B/render_stats.py" "$log" || printf 'M7_STATS_UNAVAILABLE\n'
             fi
         done
         exit 0
