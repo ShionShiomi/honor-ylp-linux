@@ -20,6 +20,7 @@ launcher=$(cat "$R/launcher")
 py=$(cat "$R/python")
 export PATH="/run/current-system/sw/bin:${launcher%/*}"
 export DENIAL_DISPLAY_WAIT=70 DENIAL_NO_VULKAN=1 DENIAL_RUST_LOG=warn,deniald=info,smithay=warn
+export DENIAL_RENDER_AUDIT=1
 test "$(id -u)" = 15008
 test "$(id -g)" = 15008
 test "${XDG_RUNTIME_DIR:-}" = /run/user/15008
@@ -42,6 +43,7 @@ printf 'M6_SESSION_STAGE=preflight\n'
 route=$(cat "$B/render-route")
 case "$route" in
     software-default) set -- --software-rendering ;;
+    software-single) export LP_NUM_THREADS=1; set -- --software-rendering ;;
     software-offscreen) set -- --software-rendering --flutter-offscreen-blit ;;
     *) exit 32 ;;
 esac

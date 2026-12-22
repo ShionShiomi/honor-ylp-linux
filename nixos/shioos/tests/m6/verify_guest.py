@@ -258,7 +258,11 @@ def run(a):
                     proc.wait(timeout=10)
                 proc.stdin.close()
                 proc.stdout.close()
-        verified=extract(log_text(a.serial),final=True)
+        serial = log_text(a.serial)
+        verified=extract(serial,final=True)
+        # Cumulative snapshots, never sum repeated observations.
+        verified['render_snapshots'] = [json.loads(row) for row in
+            re.findall(r'M7_STATS=(\{[^\r\n]{1,768}\})', serial)[:4]]
     need(hash_of(a.rootfs)==root_digest,"the original rootfs changed")
     verified.update({"readonly_scanout_samples":frames,"scanout_observations":observations,
                      "virtual_scanout_verified":len(frames)==2,
