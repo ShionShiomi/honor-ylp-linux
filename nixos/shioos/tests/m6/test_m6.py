@@ -13,6 +13,14 @@ from render_stats import summarize
 
 
 class RenderAudit(unittest.TestCase):
+    def test_callback_tail(self):
+        stats = summarize('SHIO_GL idle\n'*30 + 'SHIO_GL acquired tx=2\nSHIO_GL bound\n'
+                          'SHIO_GL store\nSHIO_GL secret\nSHIO_GL present unknown\n')
+        self.assertEqual(stats['acquired_tx'],2)
+        self.assertEqual(stats['gl_events'],33)
+        self.assertEqual(len(stats['gl_tail']),24)
+        self.assertEqual(stats['gl_tail'][-3:],['acquired','bound','store'])
+
     def test_broker_samples_are_gauges_not_counters(self):
         stats = summarize('SHIO_POOL sample=1 rendering=0 tx=1\n'
                           'SHIO_POOL sample=128 rendering=1 tx=23 held=1 extra=5\n')

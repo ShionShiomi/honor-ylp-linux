@@ -22,12 +22,23 @@ SIGNALS = ('Unhandled Exception', 'Dart Error', 'Failed to load', 'EGL_BAD_',
 def summarize(data):
     totals = {}
     last_pool = {}
+    stages = []
+    events = 0
+    acquired_tx = None
     ids = set()
     intervals = 0
     audit_lines = 0
     info_lines = 0
     for line in data.splitlines():
         line = re.sub(r'\x1b\[[0-9;]*m', '', line)
+        if 'SHIO_GL ' in line:
+            event = re.fullmatch(r'SHIO_GL (begin|idle|retired|create|acquired|bound|store|collect|view|present|presenting|fence|damage|ready|publish|release)(?: tx=(\d{1,15}))?',line.strip())
+            if event:
+                events += 1
+                stages = stages[-23:] + [event[1]]
+                if event[1] == 'acquired' and event[2]:
+                    acquired_tx = int(event[2])
+            continue
         if 'SHIO_POOL sample=' in line:
             fields = dict(re.findall(r'\b([a-z_]+)=(\d{1,15})\b', line))
             last_pool = {k:int(fields[k]) for k in ('sample','missing','auth','tagged','active',
@@ -56,6 +67,8 @@ def summarize(data):
                 totals[key] = totals.get(key, 0) + int(fields[key])
     if last_pool:
         totals['broker'] = last_pool
+    if events:
+        totals.update(gl_events=events,gl_tail=stages,acquired_tx=acquired_tx)
     return dict(intervals=intervals, watchdog_ids=len(ids), info_lines=info_lines,
                 audit_lines=audit_lines, **totals)
 
