@@ -1,0 +1,297 @@
+[
+  {
+    "run": "50957180844",
+    "commit": "2c20c6a",
+    "rootfs_sha256": "20ac97f06fda74b6da8aa0f5c6c757d222e6229dde2133597f25bf523142f75c",
+    "scanout_reports": {
+      "software-default": {
+        "mode": [
+          1280,
+          800
+        ],
+        "captures": 8,
+        "passed": 0,
+        "last_stats": {
+          "intervals": 0,
+          "truncated": false,
+          "watchdog_ids": 12
+        }
+      },
+      "software-single": {
+        "mode": [
+          1280,
+          800
+        ],
+        "captures": 8,
+        "passed": 0,
+        "last_stats": {
+          "intervals": 0,
+          "truncated": false,
+          "watchdog_ids": 15
+        }
+      }
+    }
+  },
+  {
+    "run": "50960499243",
+    "commit": "9ef6321",
+    "rootfs_sha256": "4a34ea260c24f2791c951e8e2ca93e13a1f385184677f2abc44eb3429624734d",
+    "scanout_reports": {
+      "compact": {
+        "mode": [
+          800,
+          600
+        ],
+        "captures": 8,
+        "passed": 0,
+        "last_stats": {
+          "audit_lines": 215,
+          "info_lines": 141,
+          "intervals": 0,
+          "truncated": false,
+          "watchdog_ids": 10
+        },
+        "black_frames": 8,
+        "ppm_sha256": "c3b3d73f6bbb08ab3fa3dfa65d01f89916ba25d37a4f5fbd8cd2202edaa58077",
+        "delivery": {
+          "total_published": 0,
+          "presented": 0
+        }
+      },
+      "default": {
+        "mode": [
+          1280,
+          800
+        ],
+        "captures": 8,
+        "passed": 0,
+        "last_stats": {
+          "audit_lines": 210,
+          "info_lines": 144,
+          "intervals": 0,
+          "truncated": false,
+          "watchdog_ids": 11
+        },
+        "black_frames": 8,
+        "ppm_sha256": "d4e96a65fd4f8e97bc1d762fc90cf2593bc2efb53a3125a72502fdae0f09395c",
+        "delivery": {
+          "total_published": 0,
+          "presented": 0
+        }
+      }
+    }
+  },
+  {
+    "run": "50964441529",
+    "commit": "09be784",
+    "rootfs_sha256": "bee5f516219dff724e6f072987dd83c08bd70aa683833a4604e8c1442ef259d2",
+    "scanout_reports": {
+      "software-locked": {
+        "mode": [
+          1280,
+          800
+        ],
+        "captures": 8,
+        "passed": 0,
+        "last_stats": {
+          "Permission denied": 9,
+          "audit_lines": 228,
+          "dirty_output_ticks": 5275,
+          "info_lines": 147,
+          "intervals": 0,
+          "output_ticks": 5275,
+          "render_requests": 151,
+          "scheduler_unavailable_ticks": 0,
+          "target_unavailable_ticks": 5124,
+          "truncated": false,
+          "watchdog_ids": 10
+        },
+        "black_frames": 8,
+        "ppm_sha256": "d4e96a65fd4f8e97bc1d762fc90cf2593bc2efb53a3125a72502fdae0f09395c",
+        "delivery": {
+          "total_published": 0,
+          "presented": 0
+        }
+      }
+    }
+  },
+  {
+    "run": "51011229956",
+    "commit": "cd694a0",
+    "rootfs_sha256": "dee18bb3efb6be87e5300da79ef9b0c09d97e0d3c618018d74f9b287872f76a6",
+    "scanout_reports": {
+      "software-default": {
+        "mode": [
+          1280,
+          800
+        ],
+        "captures": 8,
+        "passed": 0,
+        "last_stats": {
+          "Permission denied": 9,
+          "audit_lines": 209,
+          "broker": {
+            "active": 0,
+            "auth": 0,
+            "free": 2,
+            "held": 1,
+            "pending": 0,
+            "ready": 0,
+            "rendering": 1,
+            "replaying": 0,
+            "sample": 5376,
+            "tagged": 0,
+            "transferring": 0,
+            "tx": 2
+          },
+          "dirty_output_ticks": 5135,
+          "info_lines": 139,
+          "intervals": 0,
+          "output_ticks": 5135,
+          "render_requests": 198,
+          "scheduler_unavailable_ticks": 0,
+          "target_unavailable_ticks": 4937,
+          "truncated": false,
+          "watchdog_ids": 9
+        },
+        "black_frames": 8,
+        "ppm_sha256": "d4e96a65fd4f8e97bc1d762fc90cf2593bc2efb53a3125a72502fdae0f09395c",
+        "delivery": {
+          "total_published": 0,
+          "presented": 0
+        }
+      }
+    }
+  },
+  {
+    "run": "51030363695",
+    "commit": "b869c16",
+    "rootfs_sha256": "53bb2a20a3b4aaaf5982fe70f984183f6c900dab5ee5e4d6189ec08966dc9d08",
+    "scanout_reports": {}
+  },
+  {
+    "run": "51032891464",
+    "commit": "2cb658d",
+    "rootfs_sha256": "796aeafcec7030a211cca190f750f6cadc44c57cbfbda3144efac68ad69c06de",
+    "scanout_reports": {
+      "software-default": {
+        "mode": [
+          1280,
+          800
+        ],
+        "captures": 8,
+        "passed": 0,
+        "last_stats": {
+          "ERROR": 2,
+          "Permission denied": 9,
+          "acquired_tx": 3,
+          "audit_lines": 233,
+          "broker": {
+            "active": 0,
+            "auth": 0,
+            "free": 2,
+            "held": 1,
+            "pending": 0,
+            "ready": 0,
+            "rendering": 1,
+            "replaying": 0,
+            "sample": 5376,
+            "tagged": 0,
+            "transferring": 0,
+            "tx": 3
+          },
+          "dirty_output_ticks": 5298,
+          "empty_transactions": 2,
+          "gl_events": 13,
+          "gl_tail": [
+            "begin",
+            "idle",
+            "retired",
+            "begin",
+            "create",
+            "idle",
+            "retired",
+            "begin",
+            "create",
+            "acquired",
+            "bound",
+            "store",
+            "damage"
+          ],
+          "info_lines": 155,
+          "intervals": 0,
+          "output_ticks": 5298,
+          "presented_outputs": 0,
+          "raster_restarts": 0,
+          "render_requests": 85,
+          "scheduler_unavailable_ticks": 0,
+          "target_blocked_exhausted": 1,
+          "target_blocked_ready": 0,
+          "target_unavailable_ticks": 5213,
+          "truncated": false,
+          "watchdog_ids": 12
+        },
+        "black_frames": 8,
+        "ppm_sha256": "d4e96a65fd4f8e97bc1d762fc90cf2593bc2efb53a3125a72502fdae0f09395c",
+        "delivery": {
+          "total_published": 0,
+          "presented": 0
+        }
+      },
+      "software-locked": {
+        "mode": [
+          1280,
+          800
+        ],
+        "captures": 8,
+        "passed": 0,
+        "last_stats": {
+          "Permission denied": 9,
+          "acquired_tx": 2,
+          "audit_lines": 227,
+          "broker": {
+            "active": 0,
+            "auth": 0,
+            "free": 2,
+            "held": 1,
+            "pending": 0,
+            "ready": 0,
+            "rendering": 1,
+            "replaying": 0,
+            "sample": 5376,
+            "tagged": 0,
+            "transferring": 0,
+            "tx": 2
+          },
+          "dirty_output_ticks": 5263,
+          "gl_events": 9,
+          "gl_tail": [
+            "begin",
+            "idle",
+            "retired",
+            "begin",
+            "create",
+            "acquired",
+            "bound",
+            "store",
+            "damage"
+          ],
+          "info_lines": 146,
+          "intervals": 0,
+          "output_ticks": 5263,
+          "render_requests": 136,
+          "scheduler_unavailable_ticks": 0,
+          "target_unavailable_ticks": 5127,
+          "truncated": false,
+          "watchdog_ids": 10
+        },
+        "black_frames": 8,
+        "ppm_sha256": "d4e96a65fd4f8e97bc1d762fc90cf2593bc2efb53a3125a72502fdae0f09395c",
+        "delivery": {
+          "total_published": 0,
+          "presented": 0
+        }
+      }
+    }
+  }
+]
