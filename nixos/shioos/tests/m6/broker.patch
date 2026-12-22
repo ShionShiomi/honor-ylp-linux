@@ -1,0 +1,42 @@
+diff --git a/compositor/src/bin/deniald/flutter_runtime/output_pipeline.rs b/compositor/src/bin/deniald/flutter_runtime/output_pipeline.rs
+index b79a8ec..e6d2fba 100644
+--- a/compositor/src/bin/deniald/flutter_runtime/output_pipeline.rs
++++ b/compositor/src/bin/deniald/flutter_runtime/output_pipeline.rs
+@@ -242,6 +242,12 @@ impl OutputBufferBroker {
+     }
+
+     pub(super) fn target_available(&self, output: OutputId) -> bool {
++        // ShioOS QEMU probe only. Preserve the original decision and all leases.
++        static SAMPLES: AtomicU64 = AtomicU64::new(0);
++        let n = SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
++        if n.is_power_of_two() || n % 128 == 0 {
++            self.shio_snapshot(output, n);
++        }
+         self.pools
+             .iter()
+             .find(|pool| pool.output_id == output)
+@@ -258,6 +264,24 @@ impl OutputBufferBroker {
+             })
+     }
+
++    fn shio_snapshot(&self, output: OutputId, sample: u64) {
++        let Some(pool) = self.pools.iter().find(|pool| pool.output_id == output) else {
++            eprintln!("SHIO_POOL sample={sample} missing=1");
++            return;
++        };
++        let count = |state| pool.slots.iter().filter(|slot| slot.state == state).count();
++        let held = pool.slots.iter().filter(|s| s.output_refs != 0).count();
++        let tagged = pool.authorized_request.and_then(|a| a.completion_id);
++        let active = tagged.is_some_and(|id| self.active_completion_ids.contains(&id));
++        eprintln!(
++            "SHIO_POOL sample={sample} auth={} tagged={} active={} free={} held={} rendering={} replaying={} transferring={} ready={} pending={} tx={}",
++            pool.authorized_request.is_some() as u8, tagged.is_some() as u8, active as u8,
++            count(BufferState::Free), held, count(BufferState::Rendering),
++            count(BufferState::Replaying), count(BufferState::Transferring),
++            count(BufferState::Ready), count(BufferState::Pending), self.transaction
++        );
++    }
++
+     pub(super) fn authorize(
+         &mut self,
+         request: OutputFrameRequest,

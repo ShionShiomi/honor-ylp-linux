@@ -134,6 +134,11 @@ while [ "$i" -lt 130 ]; do
     i=$((i + 1))
     sleep 1
 done
+if [ -f "/run/user/$uid/shio-m6-denial.log" ]; then
+    systemd-run --quiet --wait --pipe --uid="$U" --gid="$U" \
+        --property=NoNewPrivileges=yes --property=RuntimeMaxSec=5s \
+        "$interp" -IB "$B/render_stats.py" "/run/user/$uid/shio-m6-denial.log" || :
+fi
 journalctl --no-pager -b -u shio-m6-session.service -n 18 --output cat || :
 journalctl --no-pager -b -u seatd.service -n 14 --output cat || :
 for f in "/run/user/$uid"/shio-m6-*.log; do
