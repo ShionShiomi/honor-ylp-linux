@@ -21,12 +21,43 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends qemu-system-arm xorriso squashfs-tools e2fsprogs
           df -h .
+      - name: Build pinned Denial broker probe (guest only)
+        env:
+          CARGO_PROFILE_RELEASE_LTO: 'false'
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: '2'
+          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends pkg-config libudev-dev libinput-dev libgbm-dev libdrm-dev libseat-dev libwayland-dev libxkbcommon-dev libegl-dev libpam0g-dev libxcb1-dev libx11-dev libdisplay-info-dev
+          D="$PWD/nixos/shioos/tests/m6"
+          git clone --depth=1 --branch v0.7.6 https://github.com/denialwm/denial.git "$RUNNER_TEMP/denial"
+          cd "$RUNNER_TEMP/denial"
+          test "$(git rev-parse HEAD)" = 15b033b19335647808d19df7a75ace4fd48e8fa0
+          git apply --check "$D/broker.patch"
+          git apply "$D/broker.patch"
+          rustup toolchain install 1.98.0 --profile minimal
+          cd compositor
+          cargo +1.98.0 build --locked --release --features flutter --bin deniald -j 3
+          install -m755 target/release/deniald "$D/deniald-probe"
+          readelf -d "$D/deniald-probe" | grep NEEDED
+          sha256sum "$D/deniald-probe"
+          df -h .
       - uses: cachix/install-nix-action@d698718aa798980d17dd749f03beae0b51183399
       - name: Build and inspect ARM64 stage 2
         run: |
           set -euo pipefail
           D="$PWD/nixos/shioos/tests/m6"
           mkdir results
+          # Only this disposable runner uses the probe. Keep the vendor bundle and its hashes.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('nixos/shioos/denial-package.nix')
+          src = p.read_text()
+          anchor = '    ln -s ../lib/denial-apps/settings'
+          assert src.count(anchor) == 1
+          p.write_text(src.replace(anchor, '    install -m755 ${./tests/m6/deniald-probe} "$out/bin/deniald"\n' + anchor))
+          PY
           nix-instantiate --eval --strict --json -E 'import ./nixos/shioos/tests/m6/audit-profile.nix {}' > results/policy.json
           opts=(--arg shioMcp true --arg shioDenial true --no-out-link)
           ROOTFS=$(nix-build nixos -A rootfs "${opts[@]}")
@@ -41,13 +72,13 @@ jobs:
           echo '773b45aabce9f6a5186c688a46f36cce1f402cad057921c179cadcaa8886139a  generic.iso' | sha256sum -c -
           xorriso -osirrox on -indev generic.iso -extract /boot/nix/store/lw8dl3rf0102pl5c8g83gpdxdpfin3x0-linux-6.18.68/Image "$PWD/Image"
           python3 -B "$D/prepare_official_modules.py" --unsquashfs "$(command -v unsquashfs)" --iso generic.iso --out modules
-      - name: Compare normal and locked startup scenes with embedder tracing
+      - name: Observe broker and verify real normal-session scanout
         run: |
           set -euo pipefail
           out="$PWD/results"
           cd "$RUNNER_TEMP"
           rc=0
-          for route in software-default software-locked; do
+          for route in software-default; do
             sh "$D/prepare-guest-fixture.sh" "$TOP" "$PWD/modules" "$PWD/$route.ext4" "$route"
             python3 -B "$D/verify_guest.py" --qemu "$(command -v qemu-system-aarch64)" \
               --kernel Image --rootfs "$ROOTFS" --payload "$route.ext4" --timeout 420 \

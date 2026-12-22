@@ -13,6 +13,12 @@ from render_stats import summarize
 
 
 class RenderAudit(unittest.TestCase):
+    def test_broker_samples_are_gauges_not_counters(self):
+        stats = summarize('SHIO_POOL sample=1 rendering=0 tx=1\n'
+                          'SHIO_POOL sample=128 rendering=1 tx=23 held=1 extra=5\n')
+        self.assertEqual(stats['broker'],dict(sample=128,rendering=1,tx=23,held=1))
+        self.assertNotIn('broker',summarize('no instrumented compositor'))
+
     def test_upstream_stages_and_privacy(self):
         events = ('render_audit source="frame_scheduler" output_ticks=50 render_requests=4\n'
                   'render_audit source="embedder" empty_transactions=3 presented_outputs=0\n'
