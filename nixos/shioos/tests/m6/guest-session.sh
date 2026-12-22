@@ -43,6 +43,7 @@ printf 'M6_SESSION_STAGE=preflight\n'
 route=$(cat "$B/render-route")
 case "$route" in
     software-default) set -- --software-rendering ;;
+    software-locked) set -- --software-rendering --start-locked ;;
     software-single) export LP_NUM_THREADS=1; set -- --software-rendering ;;
     software-offscreen) set -- --software-rendering --flutter-offscreen-blit ;;
     *) exit 32 ;;

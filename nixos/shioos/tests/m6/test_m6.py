@@ -13,6 +13,18 @@ from render_stats import summarize
 
 
 class RenderAudit(unittest.TestCase):
+    def test_upstream_stages_and_privacy(self):
+        events = ('render_audit source="frame_scheduler" output_ticks=50 render_requests=4\n'
+                  'render_audit source="embedder" empty_transactions=3 presented_outputs=0\n'
+                  'Unhandled Exception: private-test-path\n')
+        obs = summarize(events * 2)
+        self.assertEqual(obs['render_requests'], 8)
+        self.assertEqual(obs['empty_transactions'], 6)
+        self.assertEqual(obs['presented_outputs'], 0)
+        self.assertNotIn('real_submissions', obs)
+        self.assertEqual(obs['Unhandled Exception'], 2)
+        self.assertNotIn('private-test-path', str(obs))
+
     def test_no_audit_is_not_zero_submissions(self):
         line='expired completion-tagged output authorization after watchdog timeout completion_id=202\n'
         self.assertEqual(summarize(line*4), {'watchdog_ids':1,'intervals':0,'info_lines':0,'audit_lines':0})
