@@ -72,13 +72,13 @@ jobs:
           echo '773b45aabce9f6a5186c688a46f36cce1f402cad057921c179cadcaa8886139a  generic.iso' | sha256sum -c -
           xorriso -osirrox on -indev generic.iso -extract /boot/nix/store/lw8dl3rf0102pl5c8g83gpdxdpfin3x0-linux-6.18.68/Image "$PWD/Image"
           python3 -B "$D/prepare_official_modules.py" --unsquashfs "$(command -v unsquashfs)" --iso generic.iso --out modules
-      - name: Observe broker and verify real normal-session scanout
+      - name: Trace normal and locked raster callbacks and verify scanout
         run: |
           set -euo pipefail
           out="$PWD/results"
           cd "$RUNNER_TEMP"
           rc=0
-          for route in software-default; do
+          for route in software-default software-locked; do
             sh "$D/prepare-guest-fixture.sh" "$TOP" "$PWD/modules" "$PWD/$route.ext4" "$route"
             python3 -B "$D/verify_guest.py" --qemu "$(command -v qemu-system-aarch64)" \
               --kernel Image --rootfs "$ROOTFS" --payload "$route.ext4" --timeout 420 \

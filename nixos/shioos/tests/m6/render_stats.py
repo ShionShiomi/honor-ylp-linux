@@ -16,7 +16,9 @@ UPSTREAM = {
 }
 SIGNALS = ('Unhandled Exception', 'Dart Error', 'Failed to load', 'EGL_BAD_',
            'GL_INVALID_', 'panicked at', 'No such file', 'Permission denied',
-           'ERROR', 'Exception caught', 'Unable to load asset', 'Failed to initialize')
+           'ERROR', 'Exception caught', 'Unable to load asset', 'Failed to initialize',
+           'TimeoutException', 'PlatformException', 'FileSystemException', 'SocketException',
+           'PathNotFoundException', 'LateInitializationError', 'Bad state:', 'Null check operator')
 
 
 def summarize(data):
