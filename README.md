@@ -2,6 +2,9 @@
 
 **YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · [v0.1.2 source release](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.2)**
 
+> **ShioOS fork:** [ARM64 stage 2, local read-only MCP and experimental Denial](nixos/shioos/README.md).
+> Opt-in only. Both tested QEMU render paths produced black frames.
+
 [中文导览](docs/zh-CN.md) · [Getting started](docs/getting-started.md) · [Agent guide](docs/agent-guide.md) · [Hardware status](docs/hardware.md) · [Build](docs/build.md) · [Full-system input checklist](docs/full-build.md) · [Boot layout](docs/boot-layout.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
 This independent port contains Linux patches, device trees, a U-Boot port,
