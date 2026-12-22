@@ -270,7 +270,7 @@ def run(a):
         verified['compact_observed']=(verified['mode_width'],verified['mode_height'])==(800,600)
         # Cumulative snapshots, never sum repeated observations.
         verified['render_snapshots'] = [json.loads(row) for row in
-            re.findall(r'M7_STATS=(\{[^\r\n]{1,768}\})', serial)[:4]]
+            re.findall(r'M7_STATS=(\{[^\r\n]{1,2048}\})', serial)[:4]]
     need(hash_of(a.rootfs)==root_digest,"the original rootfs changed")
     verified.update({"readonly_scanout_samples":frames,"scanout_observations":observations,
                      "virtual_scanout_verified":len(frames)==2,

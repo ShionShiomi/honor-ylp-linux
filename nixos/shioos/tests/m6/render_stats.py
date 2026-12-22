@@ -8,6 +8,15 @@ import sys
 KEYS = ('ready_published', 'ready_with_fence', 'fence_signals', 'real_submissions',
         'presentations', 'physical_presentations', 'estimated_presentations')
 LIMIT = 16 * 1024 * 1024
+UPSTREAM = {
+    'frame_scheduler': ('output_ticks', 'dirty_output_ticks', 'render_requests',
+                        'scheduler_unavailable_ticks', 'target_unavailable_ticks'),
+    'embedder': ('presented_outputs', 'empty_transactions', 'raster_restarts',
+                 'target_blocked_ready', 'target_blocked_exhausted'),
+}
+SIGNALS = ('Unhandled Exception', 'Dart Error', 'Failed to load', 'EGL_BAD_',
+           'GL_INVALID_', 'panicked at', 'No such file', 'Permission denied',
+           'ERROR', 'Exception caught', 'Unable to load asset', 'Failed to initialize')
 
 
 def summarize(data):
@@ -18,14 +27,22 @@ def summarize(data):
     info_lines = 0
     for line in data.splitlines():
         line = re.sub(r'\x1b\[[0-9;]*m', '', line)
+        for signal in SIGNALS:
+            if signal in line:
+                totals[signal] = totals.get(signal, 0) + 1
         if 'expired completion-tagged output authorization' in line:
             ids.update(re.findall(r'\bcompletion_id=(\d+)\b', line))
         info_lines += int('INFO' in line)
         audit_lines += int('render_audit' in line)
-        if 'render_audit' not in line or 'output_scheduler' not in line:
+        if 'render_audit' not in line:
             continue
         fields = dict(re.findall(r'\b([a-z_]+)=(\d{1,15})(?=\s|$|,)', line))
-        if 'ready_published' not in fields:
+        for source, keys in UPSTREAM.items():
+            if source in line:
+                for key in keys:
+                    if key in fields:
+                        totals[key] = totals.get(key, 0) + int(fields[key])
+        if 'output_scheduler' not in line or 'ready_published' not in fields:
             continue
         intervals += 1
         for key in KEYS:

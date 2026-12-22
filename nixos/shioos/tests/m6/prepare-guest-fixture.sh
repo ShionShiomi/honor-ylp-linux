@@ -3,7 +3,7 @@
 set -eu
 { [ "$#" = 3 ] || [ "$#" = 4 ]; } || exit 2
 route=${4:-software-default}
-case "$route" in software-default|software-offscreen|software-single) ;; *) exit 2;; esac
+case "$route" in software-default|software-offscreen|software-single|software-locked) ;; *) exit 2;; esac
 top=$1
 kmods=$2
 out=$3

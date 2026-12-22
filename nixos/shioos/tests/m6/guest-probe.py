@@ -175,7 +175,7 @@ def main():
     need(path is not None,"Denial did not become live: "+last)
 
     route=Path("/mnt/shio-m6/render-route").read_text().strip()
-    need(route in {"software-default","software-offscreen","software-single"},"unknown fixture renderer route")
+    need(route in {"software-default","software-offscreen","software-single","software-locked"},"unknown fixture renderer route")
     start=time.monotonic()
     summary,desktop,system=mcp(json.loads(Path("/etc/shio/mcp.json").read_text())["mcpServers"]["shio"])
     need(summary["os"]["id"]=="nixos" and summary["architecture"]=="aarch64" and
