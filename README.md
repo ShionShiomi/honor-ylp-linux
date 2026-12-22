@@ -1,5 +1,8 @@
 # Mainline Linux on HONOR MagicPad 3 Pro (YLP-W00)
 
+> **ShioOS fork:** [ARM64 stage 2, local read-only MCP and experimental Denial](nixos/shioos/README.md).
+> Opt-in only. Both tested QEMU render paths produced black frames.
+
 **Unofficial Developer Preview · source only** for the YLP-W00 VB (SM8850P).
 This independent port builds on mainline Linux v7.4-rc6. It carries local
 drivers, board changes and third-party patches that have not all landed

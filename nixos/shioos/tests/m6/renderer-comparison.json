@@ -1,0 +1,20 @@
+{
+  "chosen_evidence_run": "v6",
+  "compared_renderer_routes": [
+    {
+      "all_rgb_bytes_zero_samples": 8,
+      "fixture_renderer": "software-default",
+      "lit_samples": 0,
+      "samples": 8,
+      "virtual_scanout_verified": false
+    },
+    {
+      "all_rgb_bytes_zero_samples": 8,
+      "fixture_renderer": "software-offscreen",
+      "lit_samples": 0,
+      "samples": 8,
+      "virtual_scanout_verified": false
+    }
+  ],
+  "same_stage2_rootfs_on_each_run": true
+}
