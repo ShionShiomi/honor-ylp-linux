@@ -4,6 +4,9 @@
 
 > **ShioOS fork:** [ARM64 stage 2, local read-only MCP and experimental Denial](nixos/shioos/README.md).
 > Opt-in only. Both tested QEMU render paths produced black frames.
+>
+> **Stock APK review:** [user-space sysfs/HAL hints for the port](docs/stock-apk-reverse-engineering/README.md)
+> (strings-level; no boot chain, firmware or kernel modules found in the APKs).
 
 [中文导览](docs/zh-CN.md) · [Getting started](docs/getting-started.md) · [Agent guide](docs/agent-guide.md) · [Hardware status](docs/hardware.md) · [Build](docs/build.md) · [Full-system input checklist](docs/full-build.md) · [Boot layout](docs/boot-layout.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
