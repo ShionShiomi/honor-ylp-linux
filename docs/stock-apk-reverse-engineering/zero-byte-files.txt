@@ -1,0 +1,23 @@
+com.android.credentialmanager_v16.apk (2)
+com.android.internal.systemui.navbar.threebutton_v1.0.apk
+com.android.printspooler_v16.apk
+com.android.server.deviceconfig.resources_vV.apk (1)
+com.android.virtualmachine.res_v16.apk
+com.hihonor.HnMultiScreenShot_v19.0.1.009.apk
+com.hihonor.android.instantonline_v17.0.0.106.apk
+com.hihonor.android.wfdft_v17.0.0.108.apk
+com.hihonor.controlcenter_v10.0.0.102.apk
+com.hihonor.devicegroupmanage_v14.0.0.1.apk
+com.hihonor.dmsdp_v10.0.0.049.apk
+com.hihonor.handoff_v10.0.0.001.apk
+com.hihonor.hnmusicplayer_v100.0.0.200.apk
+com.hihonor.powergenie_v17.25.61.2.apk
+com.hihonor.privatespace_v14.0.0.1.apk
+com.hihonor.searchservice_v140.20.20.025.apk
+com.honor.gpudrivers_v1.4.842.33.apk
+com.qualcomm.qti.cne_v16.6.apk
+com.qualcomm.qti.telephonyservice_v16.apk
+com.qualcomm.timeservice_v14.apk
+vendor.qti.data.txpwradmin_v16.31.apk
+vendor.qti.hardware.cacert.server_v16.3.apk
+vendor.qti.iwlan_v16.6.apk

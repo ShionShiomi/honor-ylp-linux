@@ -2,6 +2,9 @@
 
 > **ShioOS fork:** [ARM64 stage 2, local read-only MCP and experimental Denial](nixos/shioos/README.md).
 > Opt-in only. Both tested QEMU render paths produced black frames.
+>
+> **Stock APK review:** [user-space sysfs/HAL hints for the port](docs/stock-apk-reverse-engineering/README.md)
+> (strings-level; no boot chain, firmware or kernel modules found in the APKs).
 
 **Unofficial Developer Preview · source only** for the YLP-W00 VB (SM8850P).
 This independent port builds on mainline Linux v7.4-rc6. It carries local
