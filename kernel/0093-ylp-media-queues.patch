@@ -1,0 +1,182 @@
+diff --git a/drivers/i2c/busses/i2c-qcom-cci.c b/drivers/i2c/busses/i2c-qcom-cci.c
+index cd05913288e4032b5d81997690c469e3f9b2ec78..9cedc56e3775e4192ff369b21af81d54ad95f9bc 100644
+--- a/drivers/i2c/busses/i2c-qcom-cci.c
++++ b/drivers/i2c/busses/i2c-qcom-cci.c
+@@ -160,22 +160,6 @@ static irqreturn_t cci_isr(int irq, void *dev)
+ 		ret = IRQ_HANDLED;
+ 	}
+ 
+-	if (val & CCI_IRQ_STATUS_0_I2C_M0_RD_DONE ||
+-			val & CCI_IRQ_STATUS_0_I2C_M0_Q0_REPORT ||
+-			val & CCI_IRQ_STATUS_0_I2C_M0_Q1_REPORT) {
+-		cci->master[0].status = 0;
+-		complete(&cci->master[0].irq_complete);
+-		ret = IRQ_HANDLED;
+-	}
+-
+-	if (val & CCI_IRQ_STATUS_0_I2C_M1_RD_DONE ||
+-			val & CCI_IRQ_STATUS_0_I2C_M1_Q0_REPORT ||
+-			val & CCI_IRQ_STATUS_0_I2C_M1_Q1_REPORT) {
+-		cci->master[1].status = 0;
+-		complete(&cci->master[1].irq_complete);
+-		ret = IRQ_HANDLED;
+-	}
+-
+ 	if (unlikely(val & CCI_IRQ_STATUS_0_I2C_M0_Q0Q1_HALT_ACK)) {
+ 		reset |= CCI_RESET_CMD_M0_MASK;
+ 		ret = IRQ_HANDLED;
+@@ -189,26 +173,42 @@ static irqreturn_t cci_isr(int irq, void *dev)
+ 	if (unlikely(reset))
+ 		writel(reset, cci->base + CCI_RESET_CMD);
+ 
++	/*
++	 * An error wins over REPORT or RD_DONE in the same snapshot.
++	 * Ignore subsequent reports until the halt/reset sequence finishes.
++	 */
+ 	if (unlikely(val & CCI_IRQ_STATUS_0_I2C_M0_ERROR)) {
+-		if (val & CCI_IRQ_STATUS_0_I2C_M0_Q0_NACK_ERR ||
+-			val & CCI_IRQ_STATUS_0_I2C_M0_Q1_NACK_ERR)
++		if (val & (CCI_IRQ_STATUS_0_I2C_M0_Q0_NACK_ERR |
++			   CCI_IRQ_STATUS_0_I2C_M0_Q1_NACK_ERR))
+ 			cci->master[0].status = -ENXIO;
+ 		else
+ 			cci->master[0].status = -EIO;
+ 
+ 		writel(CCI_HALT_REQ_I2C_M0_Q0Q1, cci->base + CCI_HALT_REQ);
+ 		ret = IRQ_HANDLED;
++	} else if (val & (CCI_IRQ_STATUS_0_I2C_M0_RD_DONE |
++			  CCI_IRQ_STATUS_0_I2C_M0_Q0_REPORT |
++			  CCI_IRQ_STATUS_0_I2C_M0_Q1_REPORT)) {
++		if (!cci->master[0].status)
++			complete(&cci->master[0].irq_complete);
++		ret = IRQ_HANDLED;
+ 	}
+ 
+ 	if (unlikely(val & CCI_IRQ_STATUS_0_I2C_M1_ERROR)) {
+-		if (val & CCI_IRQ_STATUS_0_I2C_M1_Q0_NACK_ERR ||
+-			val & CCI_IRQ_STATUS_0_I2C_M1_Q1_NACK_ERR)
++		if (val & (CCI_IRQ_STATUS_0_I2C_M1_Q0_NACK_ERR |
++			   CCI_IRQ_STATUS_0_I2C_M1_Q1_NACK_ERR))
+ 			cci->master[1].status = -ENXIO;
+ 		else
+ 			cci->master[1].status = -EIO;
+ 
+ 		writel(CCI_HALT_REQ_I2C_M1_Q0Q1, cci->base + CCI_HALT_REQ);
+ 		ret = IRQ_HANDLED;
++	} else if (val & (CCI_IRQ_STATUS_0_I2C_M1_RD_DONE |
++			  CCI_IRQ_STATUS_0_I2C_M1_Q0_REPORT |
++			  CCI_IRQ_STATUS_0_I2C_M1_Q1_REPORT)) {
++		if (!cci->master[1].status)
++			complete(&cci->master[1].irq_complete);
++		ret = IRQ_HANDLED;
+ 	}
+ 
+ 	return ret;
+@@ -398,6 +398,7 @@ static int cci_run_queue(struct cci *cci, u8 master, u8 queue)
+ 	val = readl(cci->base + CCI_I2C_Mm_Qn_CUR_WORD_CNT(master, queue));
+ 	writel(val, cci->base + CCI_I2C_Mm_Qn_EXEC_WORD_CNT(master, queue));
+ 
++	cci->master[master].status = 0;
+ 	reinit_completion(&cci->master[master].irq_complete);
+ 	val = BIT(master * 2 + queue);
+ 	writel(val, cci->base + CCI_QUEUE_START);
+diff --git a/drivers/media/platform/qcom/camss/camss-video.c b/drivers/media/platform/qcom/camss/camss-video.c
+index 641f3cdbe7b1052c72e41839334a937c5361f841..7573c4905f84c7be62c7c56db11a259d8de5b3f7 100644
+--- a/drivers/media/platform/qcom/camss/camss-video.c
++++ b/drivers/media/platform/qcom/camss/camss-video.c
+@@ -227,7 +227,9 @@ static void video_buf_finish(struct vb2_buffer *vb)
+ 	struct dma_buf *dbuf = vb->planes[0].dbuf;
+ 	void *dst;
+ 
+-	if (!buf->capture || vb->state != VB2_BUF_STATE_DONE)
++	/* Queue cancellation finishes discarded DONE buffers after streamoff. */
++	if (!buf->capture || vb->state != VB2_BUF_STATE_DONE ||
++	    !vb2_is_streaming(vb->vb2_queue))
+ 		return;
+ 
+ 	dst = vb2_plane_vaddr(vb, 0);
+diff --git a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qcom/camss/camss.c
+index 79cd895449f3388733b0a3c8b130b4ecc02ab437..81101876858954c4188e02e502249b2c41cc3365 100644
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -5046,11 +5046,9 @@ static int camss_init_subdevices(struct camss *camss)
+ 							    res->csiphy_res[i].csiphy.id);
+ 		}
+ 
+-		if (ret < 0) {
+-			dev_err(camss->dev, "csiphy %d init fail\n",
+-				res->csiphy_res ? res->csiphy_res[i].csiphy.id : i);
+-			return ret;
+-		}
++		if (ret < 0)
++			return dev_err_probe(camss->dev, ret, "failed to initialize CSIPHY %u\n",
++					     res->csiphy_res ? res->csiphy_res[i].csiphy.id : i);
+ 	}
+ 
+ 	if (camss->tpg) {
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen2_packet.c b/drivers/media/platform/qcom/iris/iris_hfi_gen2_packet.c
+index e9f0fcaac0000611f15756db633f6e968c5b530e..8f0c119f54fc81ca12033796fb11adc88350fe58 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2_packet.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2_packet.c
+@@ -113,7 +113,8 @@ static void iris_hfi_gen2_create_packet(struct iris_hfi_header *hdr, u32 pkt_typ
+ 	struct iris_hfi_packet *pkt = (struct iris_hfi_packet *)((u8 *)hdr + hdr->size);
+ 	u32 pkt_size = sizeof(*pkt) + payload_size;
+ 
+-	memset(pkt, 0, pkt_size);
++	/* The payload is fully overwritten below, even on packet reuse. */
++	memset(pkt, 0, sizeof(*pkt));
+ 	pkt->size = pkt_size;
+ 	pkt->type = pkt_type;
+ 	pkt->flags = pkt_flags;
+diff --git a/drivers/media/platform/qcom/iris/iris_vb2.c b/drivers/media/platform/qcom/iris/iris_vb2.c
+index a576746851a81758ea18e7ca5d3320feedf170a1..f1a5ba659a5449b5bc54afa418fc1e030c7e8add 100644
+--- a/drivers/media/platform/qcom/iris/iris_vb2.c
++++ b/drivers/media/platform/qcom/iris/iris_vb2.c
+@@ -189,6 +189,29 @@ int iris_vdec_setup_pending_capture(struct iris_inst *inst)
+ 	return ret;
+ }
+ 
++/*
++ * A fatal local submission error also strands waiters on the other port.
++ * Do not poison a queue before STREAMON or reclaim buffers still in DMA.
++ */
++static void iris_vb2_local_error(struct iris_inst *inst)
++{
++	struct vb2_queue *q;
++
++	if (inst->state == IRIS_INST_ERROR)
++		return;
++
++	iris_inst_change_state(inst, IRIS_INST_ERROR);
++	if (READ_ONCE(inst->core_error))
++		return;
++
++	q = v4l2_m2m_get_src_vq(inst->m2m_ctx);
++	if (vb2_is_streaming(q))
++		vb2_queue_error(q);
++	q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
++	if (vb2_is_streaming(q))
++		vb2_queue_error(q);
++}
++
+ int iris_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
+ {
+ 	enum iris_buffer_type buf_type;
+@@ -272,7 +295,7 @@ int iris_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
+ 	return ret;
+ 
+ error:
+-	iris_inst_change_state(inst, IRIS_INST_ERROR);
++	iris_vb2_local_error(inst);
+ 	if (iris_session_streamoff(inst, q->type) && !READ_ONCE(inst->remote_stopped) &&
+ 	    (inst->active_ports & BIT(iris_v4l2_type_to_driver(q->type)))) {
+ 		/* An error return here would force VB2 to recycle active buffers.
+@@ -407,7 +430,7 @@ void iris_vb2_buf_queue(struct vb2_buffer *vb2)
+ 	}
+ exit:
+ 	if (ret) {
+-		iris_inst_change_state(inst, IRIS_INST_ERROR);
++		iris_vb2_local_error(inst);
+ 		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
+ 	}
+ 	mutex_unlock(&inst->lock);

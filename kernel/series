@@ -84,3 +84,10 @@
 0085-ylp-audio-routes.patch
 0086-ylp-active-power.patch
 0087-ylp-dp-altmode.patch
+0088-ylp-power-votes.patch
+0089-ylp-wake-thermal.patch
+0090-ylp-bus-lifetimes.patch
+0091-ylp-input-bluetooth.patch
+0092-ylp-display-gpu.patch
+0093-ylp-media-queues.patch
+0094-ylp-tx-macro.patch

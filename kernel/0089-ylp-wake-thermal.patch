@@ -1,0 +1,283 @@
+diff --git a/drivers/irqchip/qcom-pdc.c b/drivers/irqchip/qcom-pdc.c
+index d2aa16b38560686ddefc25ff8b1c18b25a197f3d..ffae908f53d212307299f2351b7536f3b57c1f37 100644
+--- a/drivers/irqchip/qcom-pdc.c
++++ b/drivers/irqchip/qcom-pdc.c
+@@ -366,7 +366,7 @@ enum pdc_irq_config_bits {
+ };
+ 
+ /* Unlike GICD_ICFGR, a set bit here selects level triggering. */
+-static bool pdc_set_spi_type(irq_hw_number_t spi, unsigned int type)
++static void pdc_set_spi_type(irq_hw_number_t spi, unsigned int type)
+ {
+ 	void __iomem *reg = pdc->spi_cfg + (spi / 32) * sizeof(u32);
+ 	u32 mask = BIT(spi % 32);
+@@ -377,8 +377,6 @@ static bool pdc_set_spi_type(irq_hw_number_t spi, unsigned int type)
+ 	val = type & IRQ_TYPE_LEVEL_MASK ? old | mask : old & ~mask;
+ 	if (old != val)
+ 		writel(val, reg);
+-
+-	return old & mask;
+ }
+ 
+ /**
+@@ -397,7 +395,6 @@ static int qcom_pdc_gic_set_type(struct irq_data *d, unsigned int type)
+ 	enum pdc_irq_config_bits old_pdc_type;
+ 	enum pdc_irq_config_bits pdc_type;
+ 	irq_hw_number_t spi = 0;
+-	bool was_level = false;
+ 	int ret;
+ 
+ 	switch (type) {
+@@ -441,7 +438,7 @@ static int qcom_pdc_gic_set_type(struct irq_data *d, unsigned int type)
+ 	pdc_reg_write(pdc->regs->irq_cfg_reg, d->hwirq, pdc_type);
+ 
+ 	if (pdc->spi_cfg)
+-		was_level = pdc_set_spi_type(spi, type);
++		pdc_set_spi_type(spi, type);
+ 
+ 	/*
+ 	 * When we change types the PDC can give a phantom interrupt.
+@@ -455,14 +452,6 @@ static int qcom_pdc_gic_set_type(struct irq_data *d, unsigned int type)
+ 	if (old_pdc_type != pdc_type)
+ 		irq_chip_set_parent_state(d, IRQCHIP_STATE_PENDING, false);
+ 
+-	/* YLP test only. Report the first sampled bit after dropping the PDC lock. */
+-	if (spi == 746 && d->hwirq == 1)
+-		pr_info_once("YLP PDC first spi=746 old=%d want=%d\n",
+-			     was_level, type == IRQ_TYPE_LEVEL_HIGH);
+-	else if (spi == 254 && d->hwirq == 145)
+-		pr_info_once("YLP PDC first spi=254 old=%d want=%d\n",
+-			     was_level, type == IRQ_TYPE_LEVEL_HIGH);
+-
+ 	return 0;
+ }
+ 
+diff --git a/drivers/rtc/interface.c b/drivers/rtc/interface.c
+index 96626f8068f93daa912bc8b224e1b4d77d1f245f..d3e461acc75a806a56990a695e26ac7fd29a1b6d 100644
+--- a/drivers/rtc/interface.c
++++ b/drivers/rtc/interface.c
+@@ -979,10 +979,8 @@ void rtc_timer_do_work(struct work_struct *work)
+ 	mutex_lock(&rtc->ops_lock);
+ again:
+ 	err = __rtc_read_time(rtc, &tm);
+-	if (err) {
+-		mutex_unlock(&rtc->ops_lock);
+-		return;
+-	}
++	if (err)
++		goto out_relax;
+ 	now = rtc_tm_to_ktime(tm);
+ 	while ((next = timerqueue_getnext(&rtc->timerqueue))) {
+ 		if (next->expires > now)
+@@ -1034,6 +1032,7 @@ void rtc_timer_do_work(struct work_struct *work)
+ 		rtc_alarm_disable(rtc);
+ 	}
+ 
++out_relax:
+ 	pm_relax(rtc->dev.parent);
+ 	mutex_unlock(&rtc->ops_lock);
+ }
+diff --git a/drivers/rtc/rtc-pm8xxx.c b/drivers/rtc/rtc-pm8xxx.c
+index 40b6b62116dc4c2f54c59e3c232876671bd5e11d..6fd6ff5553327854b6662ef4ddca5abf01009629 100644
+--- a/drivers/rtc/rtc-pm8xxx.c
++++ b/drivers/rtc/rtc-pm8xxx.c
+@@ -616,7 +616,7 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
+ 	if (!of_property_read_bool(pdev->dev.of_node, "qcom,no-alarm")) {
+ 		rtc_dd->alarm_irq = platform_get_irq(pdev, 0);
+ 		if (rtc_dd->alarm_irq < 0)
+-			return -ENXIO;
++			return rtc_dd->alarm_irq;
+ 	}
+ 
+ 	rtc_dd->allow_set_time = of_property_read_bool(pdev->dev.of_node,
+@@ -648,11 +648,23 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
+ 		if (rc < 0)
+ 			return rc;
+ 
++		if (!device_may_wakeup(&pdev->dev)) {
++			rc = device_init_wakeup(&pdev->dev, true);
++			if (rc) {
++				if (rc != -EEXIST)
++					device_init_wakeup(&pdev->dev, false);
++				return dev_err_probe(&pdev->dev, rc, "failed to enable wakeup\n");
++			}
++
++			rc = devm_add_action_or_reset(&pdev->dev, device_disable_wakeup,
++						      &pdev->dev);
++			if (rc)
++				return rc;
++		}
++
+ 		rc = devm_pm_set_wake_irq(&pdev->dev, rtc_dd->alarm_irq);
+ 		if (rc)
+ 			return rc;
+-
+-		devm_device_init_wakeup(&pdev->dev);
+ 	} else {
+ 		clear_bit(RTC_FEATURE_ALARM, rtc_dd->rtc->features);
+ 	}
+diff --git a/drivers/thermal/qcom/tsens.c b/drivers/thermal/qcom/tsens.c
+index da0abef872e7d7d2ea19e877e39886996ca7c6d4..cbfdad1e6439dc7c72be3820753f88125895eef8 100644
+--- a/drivers/thermal/qcom/tsens.c
++++ b/drivers/thermal/qcom/tsens.c
+@@ -606,15 +606,6 @@ static int tsens_read_irq_state(struct tsens_priv *priv, u32 hw_id,
+ 	return 0;
+ }
+ 
+-static inline u32 masked_irq(u32 hw_id, u32 mask, enum tsens_ver ver)
+-{
+-	if (ver >= VER_2_X)
+-		return mask & (1 << hw_id);
+-
+-	/* v1, v0.1 don't have a irq mask register */
+-	return 0;
+-}
+-
+ /**
+  * tsens_critical_irq_thread() - Threaded handler for critical interrupts
+  * @irq: irq number
+@@ -640,18 +631,14 @@ static irqreturn_t tsens_critical_irq_thread(int irq, void *data)
+ 	if (priv->feat->has_watchdog) {
+ 		ret = regmap_field_read(priv->rf[WDOG_BARK_STATUS],
+ 					&wdog_status);
+-		if (ret)
+-			return ret;
+ 
+-		if (wdog_status) {
++		if (!ret && wdog_status) {
+ 			/* Clear WDOG interrupt */
+ 			regmap_field_write(priv->rf[WDOG_BARK_CLEAR], 1);
+ 			regmap_field_write(priv->rf[WDOG_BARK_CLEAR], 0);
+ 			ret = regmap_field_read(priv->rf[WDOG_BARK_COUNT],
+ 						&wdog_count);
+-			if (ret)
+-				return ret;
+-			if (wdog_count)
++			if (!ret && wdog_count)
+ 				dev_dbg(priv->dev, "%s: watchdog count: %d\n",
+ 					__func__, wdog_count);
+ 
+@@ -665,8 +652,10 @@ static irqreturn_t tsens_critical_irq_thread(int irq, void *data)
+ 
+ 		if (!s->tzd)
+ 			continue;
+-		if (!tsens_threshold_violated(priv, hw_id, &d))
++		ret = tsens_threshold_violated(priv, hw_id, &d);
++		if (ret <= 0 || !d.crit_viol)
+ 			continue;
++
+ 		ret = get_temp_tsens_valid(s, &temp);
+ 		if (ret) {
+ 			dev_err(priv->dev, "[%u] %s: error reading sensor\n",
+@@ -674,12 +663,10 @@ static irqreturn_t tsens_critical_irq_thread(int irq, void *data)
+ 			continue;
+ 		}
+ 
+-		tsens_read_irq_state(priv, hw_id, s, &d);
+-		if (d.crit_viol &&
+-		    !masked_irq(hw_id, d.crit_irq_mask, tsens_version(priv))) {
+-			/* Mask critical interrupts, unused on Linux */
++		/* CRIT_INT_MASK is already a single bit for this sensor. */
++		ret = tsens_read_irq_state(priv, hw_id, s, &d);
++		if (!ret && !d.crit_irq_mask)
+ 			tsens_set_interrupt(priv, hw_id, CRITICAL, false);
+-		}
+ 	}
+ 
+ 	return IRQ_HANDLED;
+@@ -756,7 +743,6 @@ static int tsens_set_trips(struct thermal_zone_device *tz, int low, int high)
+ 	struct tsens_sensor *s = thermal_zone_device_priv(tz);
+ 	struct tsens_priv *priv = s->priv;
+ 	struct device *dev = priv->dev;
+-	struct tsens_irq_data d;
+ 	unsigned long flags;
+ 	int high_val, low_val, cl_high, cl_low;
+ 	u32 hw_id = s->hw_id;
+@@ -779,8 +765,6 @@ static int tsens_set_trips(struct thermal_zone_device *tz, int low, int high)
+ 
+ 	spin_lock_irqsave(&priv->ul_lock, flags);
+ 
+-	tsens_read_irq_state(priv, hw_id, s, &d);
+-
+ 	/* Write the new thresholds and clear the status */
+ 	regmap_field_write(priv->rf[LOW_THRESH_0 + hw_id], low_val);
+ 	regmap_field_write(priv->rf[UP_THRESH_0 + hw_id], high_val);
+@@ -789,8 +773,8 @@ static int tsens_set_trips(struct thermal_zone_device *tz, int low, int high)
+ 
+ 	spin_unlock_irqrestore(&priv->ul_lock, flags);
+ 
+-	dev_dbg(dev, "[%u] %s: (%d:%d)->(%d:%d)\n",
+-		hw_id, __func__, d.low_thresh, d.up_thresh, cl_low, cl_high);
++	dev_dbg(dev, "[%u] %s: clamped thresholds: (%d:%d)\n",
++		hw_id, __func__, cl_low, cl_high);
+ 
+ 	return 0;
+ }
+@@ -1126,17 +1110,24 @@ static struct ylp_sample {
+ 	bool blocked;
+ } ylp_samples[16];
+ 
+-static void ylp_record(const char *name, int ret, int temp)
++static int ylp_sample_slot(const char *name)
+ {
+-	unsigned int dom, core, side, id;
+-	struct ylp_sample *s;
++	unsigned int dom, core, side;
++
++	if (!of_machine_is_compatible("honor,ylp-w00"))
++		return -1;
+ 
+ 	if (sscanf(name, "cpu-%u-%u-%u-thermal", &dom, &core, &side) != 3 ||
+ 	    dom > 1 || core >= (dom ? 2 : 6) || side > 1)
+-		return;
++		return -1;
++
++	return 1 + dom * 12 + core * 2 + side;
++}
++
++static void ylp_record(int slot, int ret, int temp)
++{
++	struct ylp_sample *s = &ylp_samples[slot - 1];
+ 
+-	id = dom * 12 + core * 2 + side;
+-	s = &ylp_samples[id];
+ 	guard(spinlock_irqsave)(&ylp_lock);
+ 	s->stamp = ret ? 0 : ktime_get_boottime_ns();
+ 	if (ret || temp == THERMAL_TEMP_INVALID || temp >= 112000)
+@@ -1168,11 +1159,13 @@ static int tsens_get_temp(struct thermal_zone_device *tz, int *temp)
+ {
+ 	struct tsens_sensor *s = thermal_zone_device_priv(tz);
+ 	struct tsens_priv *priv = s->priv;
+-
+ 	int ret = priv->ops->get_temp(s, temp);
+ 
+-	if (of_machine_is_compatible("honor,ylp-w00"))
+-		ylp_record(thermal_zone_device_type(tz), ret, ret ? 0 : *temp);
++	/* The zone lock serializes reads, including the registration sample. */
++	if (!s->ylp_slot)
++		s->ylp_slot = ylp_sample_slot(thermal_zone_device_type(tz));
++	if (s->ylp_slot > 0)
++		ylp_record(s->ylp_slot, ret, ret ? 0 : *temp);
+ 	return ret;
+ }
+ 
+diff --git a/drivers/thermal/qcom/tsens.h b/drivers/thermal/qcom/tsens.h
+index a35b15312961f73db88d3c1d73b0a875dc090b36..d265b5983ed908a7ff03f941118c1109d09b7c7d 100644
+--- a/drivers/thermal/qcom/tsens.h
++++ b/drivers/thermal/qcom/tsens.h
+@@ -52,6 +52,7 @@ enum tsens_irq_type {
+  * @tzd: pointer to the thermal zone that this sensor is in
+  * @offset: offset of temperature adjustment curve
+  * @hw_id: HW ID can be used in case of platform-specific IDs
++ * @ylp_slot: YLP CPU sample slot (1..16), 0 if unknown, -1 if unused
+  * @slope: slope of temperature adjustment curve
+  * @status: 8960-specific variable to track 8960 and 8660 status register offset
+  */
+@@ -60,6 +61,7 @@ struct tsens_sensor {
+ 	struct thermal_zone_device	*tzd;
+ 	int				offset;
+ 	unsigned int			hw_id;
++	int				ylp_slot;
+ 	int				slope;
+ 	u32				status;
+ 	int				p1_calib_offset;

@@ -1,0 +1,372 @@
+diff --git a/drivers/bluetooth/btqca.c b/drivers/bluetooth/btqca.c
+index d42716ff5f736a9e9f315e6cf5fb987d3b3a67bc..7f207d6d41a4e9434bf0665427755f538f2ba5b6 100644
+--- a/drivers/bluetooth/btqca.c
++++ b/drivers/bluetooth/btqca.c
+@@ -10,7 +10,8 @@
+ #include <linux/hex.h>
+ #include <linux/of.h>
+ #include <linux/nvmem-consumer.h>
+-#include <linux/vmalloc.h>
++#include <linux/slab.h>
++#include <linux/string.h>
+ 
+ #include <net/bluetooth/bluetooth.h>
+ #include <net/bluetooth/hci_core.h>
+@@ -375,6 +376,21 @@ static int qca_brahma_macbt(struct hci_dev *hdev, bdaddr_t *expected, u8 *tag)
+ 	return 0;
+ }
+ 
++static int qca_elf_check_data(struct hci_dev *hdev, struct qca_fw_config *config,
++			      const u8 *fw_data, size_t fw_size)
++{
++	if (fw_size < 7)
++		return -EINVAL;
++
++	config->dnld_mode = QCA_SKIP_EVT_VSE_CC;
++	config->dnld_type = QCA_SKIP_EVT_VSE_CC;
++
++	bt_dev_dbg(hdev, "File Class        : 0x%x", fw_data[4]);
++	bt_dev_dbg(hdev, "Data Encoding     : 0x%x", fw_data[5]);
++	bt_dev_dbg(hdev, "File version      : 0x%x", fw_data[6]);
++	return 0;
++}
++
+ static int qca_tlv_check_data(struct hci_dev *hdev,
+ 			       struct qca_fw_config *config,
+ 			       u8 *fw_data, size_t fw_size,
+@@ -395,17 +411,6 @@ static int qca_tlv_check_data(struct hci_dev *hdev,
+ 	config->dnld_type = QCA_SKIP_EVT_NONE;
+ 
+ 	switch (config->type) {
+-	case ELF_TYPE_PATCH:
+-		if (fw_size < 7)
+-			return -EINVAL;
+-
+-		config->dnld_mode = QCA_SKIP_EVT_VSE_CC;
+-		config->dnld_type = QCA_SKIP_EVT_VSE_CC;
+-
+-		bt_dev_dbg(hdev, "File Class        : 0x%x", fw_data[4]);
+-		bt_dev_dbg(hdev, "Data Encoding     : 0x%x", fw_data[5]);
+-		bt_dev_dbg(hdev, "File version      : 0x%x", fw_data[6]);
+-		break;
+ 	case TLV_TYPE_PATCH:
+ 		if (fw_size < sizeof(struct tlv_type_hdr) + sizeof(struct tlv_type_patch))
+ 			return -EINVAL;
+@@ -651,7 +656,7 @@ static int qca_inject_cmd_complete_event(struct hci_dev *hdev)
+ }
+ 
+ /* Only the VB pair generated from the same stock release is qualified.
+- * Check before the normal HCI baud / IBS edits to the private copy.
++ * Check before the normal HCI baud / IBS edits to the private NVM copy.
+  */
+ static bool qca_brahma_firmware_ok(const struct firmware *fw, bool patch)
+ {
+@@ -673,8 +678,8 @@ static int qca_download_firmware(struct hci_dev *hdev,
+ 				 u8 rom_ver)
+ {
+ 	const struct firmware *fw;
+-	u8 *data;
+-	const u8 *segment;
++	const u8 *data, *segment;
++	u8 *tlv = NULL;
+ 	int ret, size, remain, i = 0;
+ 	u32 start_tx = 0, queued = 0;
+ 	unsigned long deadline = 0;
+@@ -711,18 +716,21 @@ static int qca_download_firmware(struct hci_dev *hdev,
+ 	}
+ 
+ 	size = fw->size;
+-	data = vmalloc(fw->size);
+-	if (!data) {
+-		bt_dev_err(hdev, "QCA Failed to allocate memory for file: %s",
+-			   config->fwname);
++	if (config->type == ELF_TYPE_PATCH) {
++		/* Segments are copied into HCI commands. Keep the ELF read-only. */
++		data = fw->data;
++		ret = qca_elf_check_data(hdev, config, data, size);
++	} else {
++		/* TLV processing can change NVM tags on the private copy. */
++		tlv = kvmemdup(fw->data, fw->size, GFP_KERNEL);
+ 		release_firmware(fw);
+-		return -ENOMEM;
+-	}
++		fw = NULL;
++		if (!tlv)
++			return -ENOMEM;
+ 
+-	memcpy(data, fw->data, size);
+-	release_firmware(fw);
+-
+-	ret = qca_tlv_check_data(hdev, config, data, size, soc_type);
++		data = tlv;
++		ret = qca_tlv_check_data(hdev, config, tlv, size, soc_type);
++	}
+ 	if (ret)
+ 		goto out;
+ 
+@@ -800,7 +808,8 @@ static int qca_download_firmware(struct hci_dev *hdev,
+ 		ret = qca_inject_cmd_complete_event(hdev);
+ 
+ out:
+-	vfree(data);
++	kvfree(tlv);
++	release_firmware(fw);
+ 
+ 	return ret;
+ }
+diff --git a/drivers/bluetooth/hci_qca.c b/drivers/bluetooth/hci_qca.c
+index fba2aace808d1c1f708721ffda5b0a9fe09a9cd3..b6e6cd79f4d7a4b67d2e86c40a4bf9e44bbe5240 100644
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -198,7 +198,6 @@ struct qca_data {
+ 	int peri_pending;
+ 	int peri_notice_rc;
+ 	u16 peri_board;
+-	u8 setup_events;
+ 	wait_queue_head_t suspend_wait_q;
+ 	enum qca_memdump_states memdump_state;
+ 	struct mutex hci_memdump_lock;
+@@ -1453,18 +1452,6 @@ static int qca_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
+ 		return 0;
+ 	}
+ 
+-	if (test_bit(HCI_INIT, &hdev->flags) && qca_soc_type(hu) == QCA_WCN7861 &&
+-	    qca->setup_events < 6) {
+-		const u8 *d = skb->data;
+-
+-		qca->setup_events++;
+-		if (skb->len >= 6 && d[0] == HCI_EV_CMD_COMPLETE)
+-			bt_dev_info(hdev, "Brahma CC op=%04x len=%u status=%02x",
+-				    get_unaligned_le16(d + 3), skb->len, d[5]);
+-		else
+-			bt_dev_info(hdev, "Brahma event=%02x len=%u", d[0], skb->len);
+-	}
+-
+ 	if (test_bit(QCA_DROP_VENDOR_EVENT, &qca->flags)) {
+ 		struct hci_event_hdr *hdr = (void *)skb->data;
+ 
+@@ -1619,9 +1606,11 @@ static uint8_t qca_get_baudrate_value(int speed, enum qca_btsoc_type soc)
+ /* The YLP HAL checks the entire write before the settle time and drain.
+  * A dequeued skb can still be waiting for space in the serdev writer.
+  */
+-static int qca_brahma_wait_write(struct hci_dev *hdev, u32 start, u32 size)
++static int qca_brahma_wait_write(struct hci_uart *hu, u32 start, u32 size)
+ {
+ 	unsigned long deadline = jiffies + CMD_TRANS_TIMEOUT;
++	struct hci_dev *hdev = hu->hdev;
++	unsigned long now;
+ 	u32 written;
+ 
+ 	for (;;) {
+@@ -1630,9 +1619,19 @@ static int qca_brahma_wait_write(struct hci_dev *hdev, u32 start, u32 size)
+ 			return 0;
+ 		if (written > size)
+ 			return -EIO;
+-		if (time_after_eq(jiffies, deadline))
++		now = jiffies;
++		if (time_after_eq(now, deadline))
+ 			return -ETIMEDOUT;
+-		usleep_range(100, 200);
++
++		/*
++		 * The serdev writer wakes bit waiters after each pass. A
++		 * short write can leave bytes pending between passes.
++		 */
++		if (test_bit(HCI_UART_SENDING, &hu->tx_state))
++			wait_on_bit_timeout(&hu->tx_state, HCI_UART_SENDING,
++					    TASK_UNINTERRUPTIBLE, deadline - now);
++		else
++			usleep_range(100, 200);
+ 	}
+ }
+ 
+@@ -1790,7 +1789,7 @@ static int qca_peri_xfer(struct hci_uart *hu, int stage, const u8 *cmd, u32 size
+ 	smp_store_release(&qca->peri_stage, stage);
+ 	skb_queue_tail(&qca->txq, skb);
+ 	hci_uart_tx_wakeup(hu);
+-	ret = qca_brahma_wait_write(hdev, start, size);
++	ret = qca_brahma_wait_write(hu, start, size);
+ 	if (change) {
+ 		int err;
+ 
+diff --git a/drivers/iio/accel/ylp-qsh/client.c b/drivers/iio/accel/ylp-qsh/client.c
+index a659eb70e82d96ccbd673c2ec75b317db5249c63..ca078bd495bb358a4b14a7ab4821712735864dbe 100644
+--- a/drivers/iio/accel/ylp-qsh/client.c
++++ b/drivers/iio/accel/ylp-qsh/client.c
+@@ -148,6 +148,7 @@ static void publish(struct link *l, const struct sample *s)
+ 	struct iio_dev *d = l->indio;
+ 	struct observation *o;
+ 	struct iio_buffer *fifo;
++	s64 arrived;
+ 	int ret;
+ 
+ 	if (!d) {
+@@ -186,7 +187,8 @@ static void publish(struct link *l, const struct sample *s)
+ 		if (o->count && s->tick <= o->value.tick)
+ 			return;
+ 		o->value = *s;
+-		o->arrived = ktime_get_boottime_ns();
++		arrived = ktime_get_boottime_ns();
++		o->arrived = arrived;
+ 		o->count++;
+ 		if (l->refreshing) {
+ 			if (l->kind == ALS) {
+@@ -207,11 +209,17 @@ static void publish(struct link *l, const struct sample *s)
+ 		pr_info("%s first event, IIO registered\n", names[l->kind]);
+ 	} else if (l->kind == HALL) {
+ 		sysfs_notify(&d->dev.kobj, NULL, "observation");
+-	} else if (l->kind <= GYRO && iio_buffer_enabled(d)) {
++	} else if (l->kind <= GYRO && iio_device_try_claim_buffer_mode(d)) {
+ 		IIO_DECLARE_BUFFER_WITH_TS(s32, scan, ARRAY_SIZE(s->axis)) = {};
++		s64 timestamp = 0;
+ 
++		if (iio_scan_timestamp_enabled(d))
++			timestamp = iio_device_get_clock(d) == CLOCK_BOOTTIME ?
++				    arrived : iio_get_time_ns(d);
+ 		memcpy(scan, s->axis, sizeof(s->axis));
+-		if (iio_push_to_buffers_with_ts(d, scan, sizeof(scan), iio_get_time_ns(d)))
++		ret = iio_push_to_buffers_with_ts(d, scan, sizeof(scan), timestamp);
++		iio_device_release_buffer_mode(d);
++		if (ret)
+ 			pr_warn_ratelimited("%s buffer full\n", names[l->kind]);
+ 	}
+ 	return;
+diff --git a/drivers/input/keyboard/ylp-pogo-relay/relay.c b/drivers/input/keyboard/ylp-pogo-relay/relay.c
+index 20ca680f7c4703b4932b73a1770c559be164f1eb..9a1983e0873e34190171fa33cab60ce283a0b32f 100644
+--- a/drivers/input/keyboard/ylp-pogo-relay/relay.c
++++ b/drivers/input/keyboard/ylp-pogo-relay/relay.c
+@@ -813,6 +813,14 @@ int pogo_pm(struct pogo_port *p, int (*apply)(struct pogo_port *, bool), bool su
+ 	if (suspend && r->powered && !r->linked)
+ 		return -EBUSY;
+ 	ret = apply(p, suspend);
++	/* A failed rollback or resume already blocks UART and detect edges.
++	 * Let poll, read and counts see the same terminal fault immediately.
++	 */
++	if (p->pm_error) {
++		if (!r->fault)
++			r->fault = ret ?: p->pm_error;
++		wake_up_interruptible(&r->wait);
++	}
+ 	r->suspended = ret ? (!suspend || p->pm_error) : suspend;
+ 	if (r->sleeping && !r->suspended && r->highs &&
+ 	    !time_before(jiffies, r->first_high + 125))
+diff --git a/drivers/input/keyboard/ylp-pogo-relay/serial.c b/drivers/input/keyboard/ylp-pogo-relay/serial.c
+index f86c2936f273cd688a456c5a4d56cd751c11b133..2e3815e4556f8c3e4e61d5aa5d395c3d1419083b 100644
+--- a/drivers/input/keyboard/ylp-pogo-relay/serial.c
++++ b/drivers/input/keyboard/ylp-pogo-relay/serial.c
+@@ -307,7 +307,9 @@ static int uart_state(struct pogo_port *p, bool open)
+ 	}
+ 	close_uart(b);
+ 	idle = pinctrl_select_state(b->pins, b->idle);
+-	put_wake(b);
++	/* Shutdown needs the original IRQ if resume failed to drop wake. */
++	if (!b->wake_held)
++		put_wake(b);
+ 	dev_info(&p->uart->dev, "UART closed: idle=%d reopen_err=%d\n", idle, ret);
+ 	return ret ?: idle;
+ }
+@@ -683,7 +685,12 @@ static int board_pm(struct pogo_port *p, bool suspend)
+ 
+ static int pogo_suspend(struct device *dev)
+ {
+-	return pogo_pm(dev_get_drvdata(dev), board_pm, true);
++	struct pogo_port *p = dev_get_drvdata(dev);
++	int ret = pogo_pm(p, board_pm, true);
++
++	if (ret && p->pm_error)
++		sysfs_notify(&dev->kobj, NULL, "counts");
++	return ret;
+ }
+ 
+ static int pogo_resume(struct device *dev)
+diff --git a/drivers/input/touchscreen/ylp-t174/core.c b/drivers/input/touchscreen/ylp-t174/core.c
+index abc01b566d7531f3009e1dc0aba40fb06b63840e..623c33c1a7496997e0d09fd55914f41327c1a7f0 100644
+--- a/drivers/input/touchscreen/ylp-t174/core.c
++++ b/drivers/input/touchscreen/ylp-t174/core.c
+@@ -92,18 +92,23 @@ int t174_calibrate(u16 code, u32 gain, u16 bias, u16 *out)
+ }
+ 
+ int t174_unpack(struct t174_state *st, const u8 *body, size_t n,
+-		const struct t174_cal *cal)
++		const struct t174_cal *cal, bool reflect)
+ {
+-	unsigned int i;
++	unsigned int x, y, i = 0;
+ 
+ 	if (!st || !body || !cal || n != 2 * T174_CELLS)
+ 		return T174_ARG;
+-	for (i = 0; i < T174_CELLS; ++i) {
+-		unsigned int j = (39 - i % 40) * 60 + i / 40;
+-
+-		if (t174_calibrate(be_word(body + 2 * j), cal->gain[i],
+-				   cal->bias[i], &st->cell[i]))
+-			return T174_CAL;
++	for (y = 0; y < T174_HEIGHT; y++) {
++		for (x = 0; x < T174_WIDTH; x++, i++) {
++			unsigned int j = (T174_WIDTH - 1 - x) * T174_HEIGHT + y;
++			u16 value;
++
++			if (t174_calibrate(be_word(body + 2 * j), cal->gain[i],
++					   cal->bias[i], &value))
++				return T174_CAL;
++			/* Reflect live contacts only, after calibration and rounding. */
++			st->cell[i] = reflect ? 2 * st->base[i] - value : value;
++		}
+ 	}
+ 	return T174_OK;
+ }
+@@ -405,7 +410,7 @@ int t174_ingest(struct t174_state *st, const struct t174_sample *s,
+ 	memset(p, 0, sizeof(*p));
+ 	ret = t174_validate(s);
+ 	if (!ret)
+-		ret = t174_unpack(st, s->data + 7, 4800, cal);
++		ret = t174_unpack(st, s->data + 7, 4800, cal, false);
+ 	if (!ret)
+ 		ret = t174_analyze(st, s->sequence, idle_reference, scale, p);
+ 	if (ret)
+diff --git a/drivers/input/touchscreen/ylp-t174/report.c b/drivers/input/touchscreen/ylp-t174/report.c
+index de834bc23dc7758cbad7e795a7c20dd77062c004..170af3be3a07e73f54e1fd148009f807f1b8b7ca 100644
+--- a/drivers/input/touchscreen/ylp-t174/report.c
++++ b/drivers/input/touchscreen/ylp-t174/report.c
+@@ -195,6 +195,9 @@ static void track_contacts(struct ylp_report *r, const struct t174_point *p)
+ 		if (!r->down)
+ 			mod_delayed_work(system_percpu_wq, &r->timeout,
+ 					 msecs_to_jiffies(STALE_MS));
++	} else if (!mask && r->down) {
++		/* A running timeout will recheck the state under this lock. */
++		cancel_delayed_work(&r->timeout);
+ 	}
+ 	publish(r, mask);
+ }
+@@ -306,7 +309,7 @@ int ylp_sample(struct ylp_report *r, const struct t174_sample *s)
+ 			r->cache_drops++;
+ 		return 0;
+ 	}
+-	ret = t174_unpack(f, s->data + 7, 4800, &r->cal);
++	ret = t174_unpack(f, s->data + 7, 4800, &r->cal, r->primed == PRIME);
+ 	if (ret)
+ 		goto invalid;
+ 	if (r->primed < PRIME) {
+@@ -325,9 +328,6 @@ int ylp_sample(struct ylp_report *r, const struct t174_sample *s)
+ 		return 0;
+ 	}
+ 
+-	/* Reflect negative contacts about the measured idle reference. */
+-	for (i = 0; i < T174_CELLS; i++)
+-		f->cell[i] = (u16)(2 * (int)f->base[i] - f->cell[i]);
+ 	ret = t174_contacts(f, s->sequence, 10, point);
+ 	if (ret == T174_AMBIGUOUS)
+ 		r->ambiguous++;
+diff --git a/drivers/input/touchscreen/ylp-t174/t174.h b/drivers/input/touchscreen/ylp-t174/t174.h
+index 936ba2e79004a324b8e3acf7688d4e822d85188d..71a0d8d632510fc453523a84223e8bc689e27a6e 100644
+--- a/drivers/input/touchscreen/ylp-t174/t174.h
++++ b/drivers/input/touchscreen/ylp-t174/t174.h
+@@ -62,7 +62,7 @@ int t174_normal_tx(u8 *buf, size_t n);
+ int t174_validate(const struct t174_sample *s);
+ int t174_calibrate(u16 code, u32 gain, u16 bias, u16 *out);
+ int t174_unpack(struct t174_state *st, const u8 *body, size_t n,
+-		const struct t174_cal *cal);
++		const struct t174_cal *cal, bool reflect);
+ s16 t174_filter(s16 value, s16 last);
+ unsigned int t174_axis(unsigned int q, bool y, unsigned int r);
+ int t174_analyze(struct t174_state *st, u64 seq, bool idle_reference,

@@ -1,0 +1,310 @@
+diff --git a/sound/soc/codecs/lpass-tx-macro.c b/sound/soc/codecs/lpass-tx-macro.c
+index 32d8e501e806e09a40990834244e65c0e419eb12..e33e3f042bfa25c2651839617556c031d4e5fb28 100644
+--- a/sound/soc/codecs/lpass-tx-macro.c
++++ b/sound/soc/codecs/lpass-tx-macro.c
+@@ -2,6 +2,7 @@
+ // Copyright (c) 2018-2020, The Linux Foundation. All rights reserved.
+ 
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/init.h>
+ #include <linux/clk.h>
+ #include <linux/io.h>
+@@ -19,15 +20,11 @@
+ 
+ #define CDC_TX_CLK_RST_CTRL_MCLK_CONTROL (0x0000)
+ #define CDC_TX_MCLK_EN_MASK		BIT(0)
+-#define CDC_TX_MCLK_ENABLE		BIT(0)
+ #define CDC_TX_CLK_RST_CTRL_FS_CNT_CONTROL (0x0004)
+ #define CDC_TX_FS_CNT_EN_MASK		BIT(0)
+-#define CDC_TX_FS_CNT_ENABLE		BIT(0)
+ #define CDC_TX_CLK_RST_CTRL_SWR_CONTROL	(0x0008)
+ #define CDC_TX_SWR_RESET_MASK		BIT(1)
+-#define CDC_TX_SWR_RESET_ENABLE		BIT(1)
+ #define CDC_TX_SWR_CLK_EN_MASK		BIT(0)
+-#define CDC_TX_SWR_CLK_ENABLE		BIT(0)
+ #define CDC_TX_TOP_CSR_TOP_CFG0		(0x0080)
+ #define CDC_TX_TOP_CSR_ANC_CFG		(0x0084)
+ #define CDC_TX_TOP_CSR_SWR_CTRL		(0x0088)
+@@ -210,6 +207,8 @@
+ #define TX_MACRO_AMIC_UNMUTE_DELAY_MS	100
+ #define TX_MACRO_DMIC_HPF_DELAY_MS	300
+ #define TX_MACRO_AMIC_HPF_DELAY_MS	300
++#define TX_MCLK_DAPM		BIT(0)
++#define TX_MCLK_SWR		BIT(1)
+ #define MCLK_FREQ		19200000
+ 
+ enum {
+@@ -285,7 +284,8 @@ struct tx_macro {
+ 	struct clk_hw hw;
+ 	bool ylp_amic;
+ 	unsigned int ylp_active;
+-	int tx_mclk_users;
++	struct mutex mclk_lock; /* Serialize MCLK ownership and first/last gate changes. */
++	unsigned int tx_mclk_users;
+ 	bool bcs_enable;
+ 	int dec_mode[NUM_DECIMATORS];
+ 	struct lpass_macro *pds;
+@@ -664,44 +664,65 @@ static const struct regmap_config tx_regmap_config = {
+ 	.readable_reg = tx_is_rw_register,
+ };
+ 
+-static int tx_macro_mclk_enable(struct tx_macro *tx,
+-				bool mclk_enable)
++static int tx_macro_mclk_off(struct tx_macro *tx)
++{
++	int ret, err;
++
++	ret = regmap_clear_bits(tx->regmap, CDC_TX_CLK_RST_CTRL_FS_CNT_CONTROL,
++				CDC_TX_FS_CNT_EN_MASK);
++	err = regmap_clear_bits(tx->regmap, CDC_TX_CLK_RST_CTRL_MCLK_CONTROL,
++				CDC_TX_MCLK_EN_MASK);
++
++	return ret ?: err;
++}
++
++/*
++ * DAPM and the SoundWire clock provider each have a single gate, but
++ * different locks. A failed DAPM power-up may still get a power-down
++ * event. Never drop the other owner's vote in that case.
++ */
++static int tx_macro_mclk_enable(struct tx_macro *tx, unsigned int user, bool enable)
+ {
+ 	struct regmap *regmap = tx->regmap;
+ 	int ret;
+ 
+-	if (mclk_enable) {
+-		if (tx->tx_mclk_users == 0) {
+-			/* 9.6MHz MCLK, set value 0x00 if other frequency */
+-			regmap_update_bits(regmap, CDC_TX_TOP_CSR_FREQ_MCLK, 0x01, 0x01);
+-			regmap_update_bits(regmap, CDC_TX_CLK_RST_CTRL_MCLK_CONTROL,
+-					   CDC_TX_MCLK_EN_MASK,
+-					   CDC_TX_MCLK_ENABLE);
+-			regmap_update_bits(regmap, CDC_TX_CLK_RST_CTRL_FS_CNT_CONTROL,
+-					   CDC_TX_FS_CNT_EN_MASK,
+-					   CDC_TX_FS_CNT_ENABLE);
+-			regcache_mark_dirty(regmap);
+-			ret = regcache_sync(regmap);
+-			if (ret)
+-				return ret;
+-		}
+-		tx->tx_mclk_users++;
+-	} else {
+-		if (tx->tx_mclk_users <= 0) {
+-			dev_err(tx->dev, "clock already disabled\n");
+-			tx->tx_mclk_users = 0;
+-			goto exit;
+-		}
+-		tx->tx_mclk_users--;
+-		if (tx->tx_mclk_users == 0) {
+-			regmap_update_bits(regmap, CDC_TX_CLK_RST_CTRL_FS_CNT_CONTROL,
+-					   CDC_TX_FS_CNT_EN_MASK, 0x0);
+-			regmap_update_bits(regmap, CDC_TX_CLK_RST_CTRL_MCLK_CONTROL,
+-					   CDC_TX_MCLK_EN_MASK, 0x0);
+-		}
++	guard(mutex)(&tx->mclk_lock);
++
++	if (!enable) {
++		if (!(tx->tx_mclk_users & user))
++			return 0;
++		tx->tx_mclk_users &= ~user;
++		return tx->tx_mclk_users ? 0 : tx_macro_mclk_off(tx);
++	}
++
++	if (!tx->tx_mclk_users) {
++		/* 9.6 MHz MCLK */
++		ret = regmap_set_bits(regmap, CDC_TX_TOP_CSR_FREQ_MCLK, 0x01);
++		if (ret)
++			return ret;
++		ret = regmap_set_bits(regmap, CDC_TX_CLK_RST_CTRL_MCLK_CONTROL,
++				      CDC_TX_MCLK_EN_MASK);
++		if (ret)
++			goto err_off;
++		ret = regmap_set_bits(regmap, CDC_TX_CLK_RST_CTRL_FS_CNT_CONTROL,
++				      CDC_TX_FS_CNT_EN_MASK);
++		if (ret)
++			goto err_off;
++
++		regcache_mark_dirty(regmap);
++		ret = regcache_sync(regmap);
++		if (ret)
++			goto err_off;
+ 	}
+-exit:
++
++	tx->tx_mclk_users |= user;
+ 	return 0;
++
++err_off:
++	if (tx_macro_mclk_off(tx))
++		dev_err(tx->dev, "failed to roll back TX MCLK\n");
++
++	return ret;
+ }
+ 
+ static bool is_amic_enabled(struct snd_soc_component *component,
+@@ -796,9 +817,9 @@ static int tx_macro_mclk_event(struct snd_soc_dapm_widget *w,
+ 
+ 	switch (event) {
+ 	case SND_SOC_DAPM_PRE_PMU:
+-		return tx_macro_mclk_enable(tx, true);
++		return tx_macro_mclk_enable(tx, TX_MCLK_DAPM, true);
+ 	case SND_SOC_DAPM_POST_PMD:
+-		return tx_macro_mclk_enable(tx, false);
++		return tx_macro_mclk_enable(tx, TX_MCLK_DAPM, false);
+ 	default:
+ 		break;
+ 	}
+@@ -1014,6 +1035,7 @@ static int tx_macro_enable_dec(struct snd_soc_dapm_widget *w,
+ 	int unmute_delay = TX_MACRO_DMIC_UNMUTE_DELAY_MS;
+ 	u16 adc_mux_reg, adc_reg, adc_n, dmic;
+ 	u16 dmic_clk_reg;
++	bool amic;
+ 	int ret;
+ 	struct tx_macro *tx = snd_soc_component_get_drvdata(component);
+ 
+@@ -1066,7 +1088,9 @@ static int tx_macro_enable_dec(struct snd_soc_dapm_widget *w,
+ 						    CDC_TXn_CLK_EN_MASK, 1);
+ 		if (ret < 0)
+ 			return ret;
+-		if (!is_amic_enabled(component, tx, decimator)) {
++		/* DAPM keeps the input route stable throughout this event. */
++		amic = is_amic_enabled(component, tx, decimator);
++		if (!amic) {
+ 			snd_soc_component_update_bits(component, hpf_gate_reg, 0x01, 0x00);
+ 			/* Minimum 1 clk cycle delay is required as per HW spec */
+ 			usleep_range(1000, 1010);
+@@ -1082,7 +1106,7 @@ static int tx_macro_enable_dec(struct snd_soc_dapm_widget *w,
+ 						      CDC_TXn_HPF_CUT_FREQ_MASK,
+ 						      CF_MIN_3DB_150HZ);
+ 
+-		if (is_amic_enabled(component, tx, decimator)) {
++		if (amic) {
+ 			hpf_delay = TX_MACRO_AMIC_HPF_DELAY_MS;
+ 			unmute_delay = TX_MACRO_AMIC_UNMUTE_DELAY_MS;
+ 		}
+@@ -1098,7 +1122,7 @@ static int tx_macro_enable_dec(struct snd_soc_dapm_widget *w,
+ 					      CDC_TXn_HPF_F_CHANGE_MASK |
+ 					      CDC_TXn_HPF_ZERO_GATE_MASK,
+ 					      0x02);
+-			if (!is_amic_enabled(component, tx, decimator))
++			if (!amic)
+ 				snd_soc_component_update_bits(component, hpf_gate_reg,
+ 						      CDC_TXn_HPF_F_CHANGE_MASK |
+ 						      CDC_TXn_HPF_ZERO_GATE_MASK,
+@@ -1614,7 +1638,8 @@ static const struct snd_soc_dapm_widget tx_macro_dapm_widgets[] = {
+ 			   SND_SOC_DAPM_PRE_PMD | SND_SOC_DAPM_POST_PMD),
+ 
+ 	SND_SOC_DAPM_SUPPLY_S("TX_MCLK", 0, SND_SOC_NOPM, 0, 0,
+-	tx_macro_mclk_event, SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
++			      tx_macro_mclk_event, SND_SOC_DAPM_PRE_PMU |
++			      SND_SOC_DAPM_POST_PMD | SND_SOC_DAPM_CHECK_CAPTURE),
+ 
+ 	SND_SOC_DAPM_SUPPLY_S("TX_SWR_CLK", 0, SND_SOC_NOPM, 0, 0, NULL, 0),
+ 
+@@ -2264,40 +2289,43 @@ static int swclk_gate_enable(struct clk_hw *hw)
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	ret = tx_macro_mclk_enable(tx, true);
+-	if (ret) {
+-		pm_runtime_put_autosuspend(tx->dev);
+-		return ret;
+-	}
++	ret = tx_macro_mclk_enable(tx, TX_MCLK_SWR, true);
++	if (ret)
++		goto err_put;
+ 
+-	regmap_update_bits(regmap, CDC_TX_CLK_RST_CTRL_SWR_CONTROL,
+-			   CDC_TX_SWR_CLK_EN_MASK,
+-			   CDC_TX_SWR_CLK_ENABLE);
++	ret = regmap_set_bits(regmap, CDC_TX_CLK_RST_CTRL_SWR_CONTROL,
++			      CDC_TX_SWR_CLK_EN_MASK);
++	if (!ret)
++		return 0;
+ 
+-	return 0;
++	if (tx_macro_mclk_enable(tx, TX_MCLK_SWR, false))
++		dev_err(tx->dev, "failed to release TX MCLK after SWR gate failure\n");
++err_put:
++	pm_runtime_put_autosuspend(tx->dev);
++	return ret;
+ }
+ 
+ static void swclk_gate_disable(struct clk_hw *hw)
+ {
+ 	struct tx_macro *tx = to_tx_macro(hw);
+-	struct regmap *regmap = tx->regmap;
+-
+-	regmap_update_bits(regmap, CDC_TX_CLK_RST_CTRL_SWR_CONTROL,
+-			   CDC_TX_SWR_CLK_EN_MASK, 0x0);
+ 
+-	tx_macro_mclk_enable(tx, false);
++	if (regmap_clear_bits(tx->regmap, CDC_TX_CLK_RST_CTRL_SWR_CONTROL,
++			      CDC_TX_SWR_CLK_EN_MASK))
++		dev_err(tx->dev, "failed to disable TX SWR clock\n");
++	if (tx_macro_mclk_enable(tx, TX_MCLK_SWR, false))
++		dev_err(tx->dev, "failed to disable TX MCLK\n");
+ 	pm_runtime_put_autosuspend(tx->dev);
+ }
+ 
+ static int swclk_gate_is_enabled(struct clk_hw *hw)
+ {
+ 	struct tx_macro *tx = to_tx_macro(hw);
+-	int ret, val;
++	unsigned int val;
+ 
+-	regmap_read(tx->regmap, CDC_TX_CLK_RST_CTRL_SWR_CONTROL, &val);
+-	ret = val & BIT(0);
++	if (regmap_read(tx->regmap, CDC_TX_CLK_RST_CTRL_SWR_CONTROL, &val))
++		return 0;
+ 
+-	return ret;
++	return val & CDC_TX_SWR_CLK_EN_MASK;
+ }
+ 
+ static unsigned long swclk_recalc_rate(struct clk_hw *hw,
+@@ -2366,6 +2394,7 @@ static int tx_macro_probe(struct platform_device *pdev)
+ 	if (!tx)
+ 		return -ENOMEM;
+ 
++	mutex_init(&tx->mclk_lock);
+ 	tx->data = device_get_match_data(dev);
+ 
+ 	tx->macro = devm_clk_get_optional(dev, "macro");
+@@ -2458,18 +2487,25 @@ static int tx_macro_probe(struct platform_device *pdev)
+ 		goto err;
+ 
+ 
+-	/* reset soundwire block */
+-	if (tx->data->flags & LPASS_MACRO_FLAG_RESET_SWR)
+-		regmap_update_bits(tx->regmap, CDC_TX_CLK_RST_CTRL_SWR_CONTROL,
+-				   CDC_TX_SWR_RESET_MASK, CDC_TX_SWR_RESET_ENABLE);
++	/* Reset the SoundWire block before publishing the codec or clock. */
++	if (tx->data->flags & LPASS_MACRO_FLAG_RESET_SWR) {
++		ret = regmap_set_bits(tx->regmap, CDC_TX_CLK_RST_CTRL_SWR_CONTROL,
++				      CDC_TX_SWR_RESET_MASK);
++		if (ret)
++			goto err_rpm_put;
++	}
+ 
+-	regmap_update_bits(tx->regmap, CDC_TX_CLK_RST_CTRL_SWR_CONTROL,
+-			   CDC_TX_SWR_CLK_EN_MASK,
+-			   CDC_TX_SWR_CLK_ENABLE);
++	ret = regmap_set_bits(tx->regmap, CDC_TX_CLK_RST_CTRL_SWR_CONTROL,
++			      CDC_TX_SWR_CLK_EN_MASK);
++	if (tx->data->flags & LPASS_MACRO_FLAG_RESET_SWR) {
++		int err = regmap_clear_bits(tx->regmap, CDC_TX_CLK_RST_CTRL_SWR_CONTROL,
++					    CDC_TX_SWR_RESET_MASK);
+ 
+-	if (tx->data->flags & LPASS_MACRO_FLAG_RESET_SWR)
+-		regmap_update_bits(tx->regmap, CDC_TX_CLK_RST_CTRL_SWR_CONTROL,
+-				   CDC_TX_SWR_RESET_MASK, 0x0);
++		if (!ret)
++			ret = err;
++	}
++	if (ret)
++		goto err_rpm_put;
+ 
+ 	ret = devm_snd_soc_register_component(dev, &tx_macro_component_drv,
+ 					      tx_macro_dai,

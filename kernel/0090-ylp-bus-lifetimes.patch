@@ -1,0 +1,531 @@
+diff --git a/drivers/dma/qcom/gpi.c b/drivers/dma/qcom/gpi.c
+index 2b7c57887abd2b233a73223344f91be8ad9dd69b..760328a56cc244544957af2cdab36fb0704e3086 100644
+--- a/drivers/dma/qcom/gpi.c
++++ b/drivers/dma/qcom/gpi.c
+@@ -1694,15 +1694,18 @@ gpi_peripheral_config(struct dma_chan *chan, struct dma_slave_config *config)
+ 
+ 	if (READ_ONCE(gchan->pm_state) != ACTIVE_STATE)
+ 		return -EBUSY;
+-	if (!config->peripheral_config)
++	if (!config->peripheral_config || !config->peripheral_size)
+ 		return -EINVAL;
+ 
+-	new_config = krealloc(gchan->config, config->peripheral_size, GFP_NOWAIT);
+-	if (!new_config)
+-		return -ENOMEM;
++	/* Same-size requests still carry fresh transfer parameters. */
++	if (gchan->config_size != config->peripheral_size) {
++		new_config = krealloc(gchan->config, config->peripheral_size, GFP_NOWAIT);
++		if (!new_config)
++			return -ENOMEM;
+ 
+-	gchan->config = new_config;
+-	gchan->config_size = config->peripheral_size;
++		gchan->config = new_config;
++		gchan->config_size = config->peripheral_size;
++	}
+ 	memcpy(gchan->config, config->peripheral_config, config->peripheral_size);
+ 
+ 	return 0;
+diff --git a/drivers/rpmsg/qcom_glink_native.c b/drivers/rpmsg/qcom_glink_native.c
+index 9317763340add91fd33e82036c1059991cc1771d..ed0bab67d59df471a766ca9a6b225e4486369367 100644
+--- a/drivers/rpmsg/qcom_glink_native.c
++++ b/drivers/rpmsg/qcom_glink_native.c
+@@ -610,15 +610,10 @@ static void qcom_glink_rx_done(struct qcom_glink *glink,
+ 		return;
+ 	}
+ 
+-	/* Take it off the tree of receive intents */
+-	if (!intent->reuse) {
+-		spin_lock(&channel->intent_lock);
+-		idr_remove(&channel->liids, intent->id);
+-		spin_unlock(&channel->intent_lock);
+-	}
+-
+-	/* Schedule the sending of a rx_done indication */
++	/* Transfer non-reusable intents to the RX_DONE worker. */
+ 	spin_lock(&channel->intent_lock);
++	if (!intent->reuse)
++		idr_remove(&channel->liids, intent->id);
+ 	list_add_tail(&intent->node, &channel->done_intents);
+ 	spin_unlock(&channel->intent_lock);
+ 
+@@ -914,15 +909,16 @@ static int qcom_glink_rx_defer(struct qcom_glink *glink, size_t extra)
+ 	return 0;
+ }
+ 
+-static int qcom_glink_rx_data(struct qcom_glink *glink, size_t avail)
++static int qcom_glink_rx_data(struct qcom_glink *glink, size_t avail,
++			      const struct glink_msg_hdr *msg)
+ {
+ 	struct glink_core_rx_intent *intent;
+ 	struct glink_channel *channel;
+ 	struct {
+-		struct glink_msg_hdr msg;
+ 		__le32 chunk_size;
+ 		__le32 left_size;
+-	} __packed hdr;
++	} hdr;
++	const size_t hlen = sizeof(*msg) + sizeof(hdr);
+ 	unsigned int chunk_size;
+ 	unsigned int left_size;
+ 	unsigned int rcid;
+@@ -930,22 +926,22 @@ static int qcom_glink_rx_data(struct qcom_glink *glink, size_t avail)
+ 	int ret = 0;
+ 	unsigned long flags;
+ 
+-	if (avail < sizeof(hdr)) {
++	if (avail < hlen) {
+ 		dev_dbg(glink->dev, "Not enough data in fifo\n");
+ 		return -EAGAIN;
+ 	}
+ 
+-	qcom_glink_rx_peek(glink, &hdr, 0, sizeof(hdr));
++	qcom_glink_rx_peek(glink, &hdr, sizeof(*msg), sizeof(hdr));
+ 	chunk_size = le32_to_cpu(hdr.chunk_size);
+ 	left_size = le32_to_cpu(hdr.left_size);
+ 
+-	if (avail < sizeof(hdr) + chunk_size) {
++	if (avail - hlen < chunk_size) {
+ 		dev_dbg(glink->dev, "Payload not yet in fifo\n");
+ 		return -EAGAIN;
+ 	}
+ 
+-	rcid = le16_to_cpu(hdr.msg.param1);
+-	liid = le32_to_cpu(hdr.msg.param2);
++	rcid = le16_to_cpu(msg->param1);
++	liid = le32_to_cpu(msg->param2);
+ 	spin_lock_irqsave(&glink->idr_lock, flags);
+ 	channel = idr_find(&glink->rcids, rcid);
+ 	spin_unlock_irqrestore(&glink->idr_lock, flags);
+@@ -966,7 +962,7 @@ static int qcom_glink_rx_data(struct qcom_glink *glink, size_t avail)
+ 	trace_qcom_glink_cmd_tx_data_rx(glink->label, channel ? channel->name : NULL,
+ 					channel ? channel->lcid : 0, rcid,
+ 					liid, chunk_size, left_size,
+-					hdr.msg.cmd == GLINK_CMD_TX_DATA_CONT);
++					le16_to_cpu(msg->cmd) == GLINK_CMD_TX_DATA_CONT);
+ 	if (!channel) {
+ 		dev_dbg(glink->dev, "Data on non-existing channel\n");
+ 
+@@ -1018,7 +1014,7 @@ static int qcom_glink_rx_data(struct qcom_glink *glink, size_t avail)
+ 	}
+ 
+ 	qcom_glink_rx_peek(glink, intent->data + intent->offset,
+-			   sizeof(hdr), chunk_size);
++			   hlen, chunk_size);
+ 	intent->offset += chunk_size;
+ 
+ 	/* Handle message when no fragments remain to be received */
+@@ -1040,7 +1036,7 @@ static int qcom_glink_rx_data(struct qcom_glink *glink, size_t avail)
+ 	}
+ 
+ advance_rx:
+-	qcom_glink_rx_advance(glink, ALIGN(sizeof(hdr) + chunk_size, 8));
++	qcom_glink_rx_advance(glink, ALIGN(hlen + chunk_size, 8));
+ 
+ 	return ret;
+ }
+@@ -1053,10 +1049,10 @@ static void qcom_glink_rx_read_notif(struct qcom_glink *glink)
+ 	qcom_glink_tx_kick(glink);
+ }
+ 
+-static void qcom_glink_handle_intent(struct qcom_glink *glink,
+-				     unsigned int cid,
+-				     unsigned int count,
+-				     size_t avail)
++static int qcom_glink_handle_intent(struct qcom_glink *glink,
++				    unsigned int cid,
++				    unsigned int count,
++				    size_t avail)
+ {
+ 	struct glink_core_rx_intent *intent;
+ 	struct glink_channel *channel;
+@@ -1071,13 +1067,14 @@ static void qcom_glink_handle_intent(struct qcom_glink *glink,
+ 	} __packed * msg;
+ 
+ 	const size_t msglen = struct_size(msg, intents, count);
++	bool added = false;
+ 	int ret;
+ 	int i;
+ 	unsigned long flags;
+ 
+ 	if (avail < msglen) {
+ 		dev_dbg(glink->dev, "Not enough data in fifo\n");
+-		return;
++		return -EAGAIN;
+ 	}
+ 
+ 	spin_lock_irqsave(&glink->idr_lock, flags);
+@@ -1087,12 +1084,12 @@ static void qcom_glink_handle_intent(struct qcom_glink *glink,
+ 		trace_qcom_glink_cmd_intent_rx(glink->label, NULL, 0, cid, count, 0, 0);
+ 		dev_err(glink->dev, "intents for non-existing channel\n");
+ 		qcom_glink_rx_advance(glink, ALIGN(msglen, 8));
+-		return;
++		return 0;
+ 	}
+ 
+ 	msg = kmalloc(msglen, GFP_ATOMIC);
+ 	if (!msg)
+-		return;
++		return -ENOMEM;
+ 
+ 	qcom_glink_rx_peek(glink, msg, 0, msglen);
+ 
+@@ -1114,15 +1111,22 @@ static void qcom_glink_handle_intent(struct qcom_glink *glink,
+ 				intent->id, intent->id + 1, GFP_ATOMIC);
+ 		spin_unlock_irqrestore(&channel->intent_lock, flags);
+ 
+-		if (ret < 0)
+-			dev_err(glink->dev, "failed to store remote intent\n");
++		if (ret < 0) {
++			kfree(intent);
++			dev_err(glink->dev, "failed to store remote intent: %d\n", ret);
++			continue;
++		}
++		added = true;
+ 	}
+ 
+-	WRITE_ONCE(channel->intent_received, true);
+-	wake_up_all(&channel->intent_req_wq);
++	if (added) {
++		WRITE_ONCE(channel->intent_received, true);
++		wake_up_all(&channel->intent_req_wq);
++	}
+ 
+ 	kfree(msg);
+ 	qcom_glink_rx_advance(glink, ALIGN(msglen, 8));
++	return 0;
+ }
+ 
+ static int qcom_glink_rx_open_ack(struct qcom_glink *glink, unsigned int lcid)
+@@ -1243,13 +1247,13 @@ void qcom_glink_native_rx(struct qcom_glink *glink)
+ 			break;
+ 		case GLINK_CMD_TX_DATA:
+ 		case GLINK_CMD_TX_DATA_CONT:
+-			ret = qcom_glink_rx_data(glink, avail);
++			ret = qcom_glink_rx_data(glink, avail, &msg.hdr);
+ 			break;
+ 		case GLINK_CMD_READ_NOTIF:
+ 			qcom_glink_rx_read_notif(glink);
+ 			break;
+ 		case GLINK_CMD_INTENT:
+-			qcom_glink_handle_intent(glink, param1, param2, avail);
++			ret = qcom_glink_handle_intent(glink, param1, param2, avail);
+ 			break;
+ 		case GLINK_CMD_RX_DONE:
+ 			qcom_glink_handle_rx_done(glink, param1, param2, false);
+diff --git a/drivers/spi/spi-geni-qcom.c b/drivers/spi/spi-geni-qcom.c
+index dbe3daa0551611fe09761c291b2ac5e604a52708..6f5abc030327d8fb6f616c692601d9a85fbbc9e0 100644
+--- a/drivers/spi/spi-geni-qcom.c
++++ b/drivers/spi/spi-geni-qcom.c
+@@ -99,6 +99,8 @@ struct spi_geni_master {
+ 	u8 last_cs;
+ 	unsigned long cur_speed_hz;
+ 	unsigned long cur_sclk_hz;
++	u32 gpi_clk_src;
++	u32 gpi_clk_div;
+ 	unsigned int cur_bits_per_word;
+ 	unsigned int tx_rem_bytes;
+ 	unsigned int rx_rem_bytes;
+@@ -477,12 +479,6 @@ static int setup_gsi_xfer(struct spi_transfer *xfer, struct spi_geni_master *mas
+ 	config.peripheral_size = sizeof(peripheral);
+ 	peripheral.set_config = true;
+ 
+-	if (xfer->bits_per_word != mas->cur_bits_per_word ||
+-	    xfer->speed_hz != mas->cur_speed_hz) {
+-		mas->cur_bits_per_word = xfer->bits_per_word;
+-		mas->cur_speed_hz = xfer->speed_hz;
+-	}
+-
+ 	if (xfer->rx_buf) {
+ 		peripheral.cmd = SPI_DUPLEX;
+ 		if (mas->split_tx)
+@@ -499,11 +495,25 @@ static int setup_gsi_xfer(struct spi_transfer *xfer, struct spi_geni_master *mas
+ 	peripheral.pack_en = true;
+ 	peripheral.word_len = xfer->bits_per_word - MIN_WORD_LEN;
+ 
+-	ret = get_spi_clk_cfg(mas->cur_speed_hz, mas,
+-			      &peripheral.clk_src, &peripheral.clk_div);
+-	if (ret) {
+-		dev_err(mas->dev, "Err in get_spi_clk_cfg() :%d\n", ret);
+-		return ret;
++	/*
++	 * A clock-only SE can reuse a successful selection while powered.
++	 * Recheck the source rate, and still emit CONFIG for every GO.
++	 */
++	if (!mas->gpi_clk_div || xfer->speed_hz != mas->cur_speed_hz ||
++	    mas->se.has_opp || IS_ERR_OR_NULL(mas->se.clk) ||
++	    clk_get_rate(mas->se.clk) != mas->cur_sclk_hz) {
++		mas->gpi_clk_div = 0;
++		ret = get_spi_clk_cfg(xfer->speed_hz, mas,
++				      &peripheral.clk_src, &peripheral.clk_div);
++		if (ret)
++			return ret;
++
++		mas->cur_speed_hz = xfer->speed_hz;
++		mas->gpi_clk_src = peripheral.clk_src;
++		mas->gpi_clk_div = peripheral.clk_div;
++	} else {
++		peripheral.clk_src = mas->gpi_clk_src;
++		peripheral.clk_div = mas->gpi_clk_div;
+ 	}
+ 
+ 	/*
+@@ -1343,6 +1353,7 @@ static int spi_geni_runtime_suspend(struct device *dev)
+ 	struct spi_geni_master *mas = spi_controller_get_devdata(spi);
+ 	int ret;
+ 
++	mas->gpi_clk_div = 0;
+ 	if (!mas->dev_data->power_off)
+ 		return 0;
+ 	if (mas->se.rollback_failed)
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index ce557f4adc3e05aad1261d9d0b6a6598cffa1178..4c8258163bbea19331fead9c7a693b5e080824a9 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -2349,8 +2349,9 @@ static void ufshcd_clk_scaling_start_busy(struct ufs_hba *hba)
+ 
+ 	guard(spinlock_irqsave)(&hba->clk_scaling.lock);
+ 
++	/* A pending suspend rechecks active_reqs under this same lock. */
+ 	if (!hba->clk_scaling.active_reqs++)
+-		queue_resume_work = true;
++		queue_resume_work = hba->clk_scaling.is_suspended;
+ 
+ 	if (!hba->clk_scaling.is_enabled || hba->pm_op_in_progress)
+ 		return;
+@@ -11747,7 +11748,7 @@ static int ufshcd_wl_runtime_suspend(struct device *dev)
+ 	struct scsi_device *sdev = to_scsi_device(dev);
+ 	struct ufs_hba *hba;
+ 	int ret;
+-	ktime_t start = ktime_get();
++	ktime_t start;
+ 
+ 	hba = shost_priv(sdev->host);
+ 
+@@ -11758,6 +11759,7 @@ static int ufshcd_wl_runtime_suspend(struct device *dev)
+ 		return IS_ENABLED(CONFIG_YLP_UFS_S2IDLE_H8) &&
+ 		       hba->luns_avail == 1 && !ylp_scale_blocked(hba) ? 0 : -EBUSY;
+ 
++	start = ktime_get();
+ 	ret = __ufshcd_wl_suspend(hba, UFS_RUNTIME_PM);
+ 	if (ret)
+ 		dev_err(&sdev->sdev_gendev, "%s failed: %d\n", __func__, ret);
+@@ -11774,13 +11776,14 @@ static int ufshcd_wl_runtime_resume(struct device *dev)
+ 	struct scsi_device *sdev = to_scsi_device(dev);
+ 	struct ufs_hba *hba;
+ 	int ret = 0;
+-	ktime_t start = ktime_get();
++	ktime_t start;
+ 
+ 	hba = shost_priv(sdev->host);
+ 
+ 	if (bp_owner(hba))
+ 		return atomic_read(&bp.fault) ?: (READ_ONCE(bp.sleep_h8) ? -EIO : 0);
+ 
++	start = ktime_get();
+ 	ret = __ufshcd_wl_resume(hba, UFS_RUNTIME_PM);
+ 	if (ret)
+ 		dev_err(&sdev->sdev_gendev, "%s failed: %d\n", __func__, ret);
+@@ -12291,12 +12294,13 @@ int ufshcd_runtime_suspend(struct device *dev)
+ {
+ 	struct ufs_hba *hba = dev_get_drvdata(dev);
+ 	int ret;
+-	ktime_t start = ktime_get();
++	ktime_t start;
+ 
+ #ifdef CONFIG_YLP_UFS_S2IDLE_H8
+ 	if (bp_owner(hba))
+ 		return ylp_runtime_park(hba);
+ #endif
++	start = ktime_get();
+ 	ret = ufshcd_suspend(hba);
+ 
+ 	trace_ufshcd_runtime_suspend(hba, ret,
+@@ -12322,12 +12326,13 @@ int ufshcd_runtime_resume(struct device *dev)
+ {
+ 	struct ufs_hba *hba = dev_get_drvdata(dev);
+ 	int ret;
+-	ktime_t start = ktime_get();
++	ktime_t start;
+ 
+ #ifdef CONFIG_YLP_UFS_S2IDLE_H8
+ 	if (bp_owner(hba))
+ 		return ylp_runtime_restore(hba);
+ #endif
++	start = ktime_get();
+ 	ret = ufshcd_resume(hba);
+ 
+ 	trace_ufshcd_runtime_resume(hba, ret,
+diff --git a/drivers/usb/typec/ucsi/ucsi_glink.c b/drivers/usb/typec/ucsi/ucsi_glink.c
+index e715fc53fd5484223be8c0a16ca07138440d8f25..8349da562e0127331b771be349f450389f34923b 100644
+--- a/drivers/usb/typec/ucsi/ucsi_glink.c
++++ b/drivers/usb/typec/ucsi/ucsi_glink.c
+@@ -8,6 +8,7 @@
+ #include <linux/mutex.h>
+ #include <linux/of_device.h>
+ #include <linux/property.h>
++#include <linux/unaligned.h>
+ #include <linux/soc/qcom/pdr.h>
+ #include <linux/usb/typec_altmode.h>
+ #include <linux/usb/typec_mux.h>
+@@ -32,12 +33,8 @@ struct ucsi_read_buf_req_msg {
+ };
+ 
+ struct __packed ucsi_read_buf_resp_msg {
+-	struct pmic_glink_hdr   hdr;
+-	union {
+-		u8 v2_buf[UCSI_BUF_V2_SIZE];
+-		u8 v1_buf[UCSI_BUF_V1_SIZE];
+-	} buf;
+-	u32                     ret_code;
++	struct pmic_glink_hdr	hdr;
++	u8			buf[]; /* UCSI registers followed by a 32-bit return code */
+ };
+ 
+ struct __packed ucsi_write_buf_req_msg {
+@@ -80,7 +77,10 @@ struct pmic_glink_ucsi {
+ 	bool ucsi_registered;
+ 	bool pd_running;
+ 
+-	u8 read_buf[UCSI_BUF_V2_SIZE];
++	int read_result;	/* received register bytes or a negative errno */
++	int write_result;
++	/* Only VERSION, CCI and MESSAGE_IN are read by the UCSI core. */
++	u8 read_buf[UCSIv2_MESSAGE_OUT];
+ };
+ 
+ static int pmic_glink_ucsi_read(struct ucsi *__ucsi, unsigned int offset,
+@@ -96,7 +96,6 @@ static int pmic_glink_ucsi_read(struct ucsi *__ucsi, unsigned int offset,
+ 	req.hdr.opcode = UC_UCSI_READ_BUF_REQ;
+ 
+ 	mutex_lock(&ucsi->lock);
+-	memset(ucsi->read_buf, 0, sizeof(ucsi->read_buf));
+ 	reinit_completion(&ucsi->read_ack);
+ 
+ 	ret = pmic_glink_send(ucsi->client, &req, sizeof(req));
+@@ -112,6 +111,14 @@ static int pmic_glink_ucsi_read(struct ucsi *__ucsi, unsigned int offset,
+ 		goto out_unlock;
+ 	}
+ 
++	ret = ucsi->read_result;
++	if (ret < 0)
++		goto out_unlock;
++	if (offset > ret || val_len > ret - offset) {
++		ret = -EPROTO;
++		goto out_unlock;
++	}
++
+ 	memcpy(val, &ucsi->read_buf[offset], val_len);
+ 	ret = 0;
+ 
+@@ -180,7 +187,7 @@ static int pmic_glink_ucsi_locked_write(struct pmic_glink_ucsi *ucsi, unsigned i
+ 		return -ETIMEDOUT;
+ 	}
+ 
+-	return 0;
++	return ucsi->write_result;
+ }
+ 
+ static int pmic_glink_ucsi_async_control(struct ucsi *__ucsi, u64 command)
+@@ -299,61 +306,37 @@ static const struct ucsi_operations pmic_glink_ucsi_ops = {
+ 	.connector_status = pmic_glink_ucsi_connector_status,
+ };
+ 
+-static void pmic_glink_ucsi_read_ack(struct pmic_glink_ucsi *ucsi, const void *data, int len)
++static int pmic_glink_ucsi_read_response(struct pmic_glink_ucsi *ucsi,
++					 const void *data, size_t len)
+ {
+-	u32 ret_code, resp_len, buf_len = 0;
+-	u8 *buf;
+-
+-	if (ucsi->ucsi->version) {
+-		if (ucsi->ucsi->version >= UCSI_VERSION_2_0) {
+-			buf = ((struct ucsi_read_buf_resp_msg *)data)->buf.v2_buf;
+-			buf_len = UCSI_BUF_V2_SIZE;
+-		} else {
+-			buf = ((struct ucsi_read_buf_resp_msg *)data)->buf.v1_buf;
+-			buf_len = UCSI_BUF_V1_SIZE;
+-		}
+-	} else if (!ucsi->ucsi_registered) {
+-		/*
+-		 * If UCSI version is not known yet because device is not registered, choose buffer
+-		 * size which best fits incoming data
+-		 */
+-		if (len > sizeof(struct pmic_glink_hdr) + UCSI_BUF_V2_SIZE) {
+-			buf = ((struct ucsi_read_buf_resp_msg *)data)->buf.v2_buf;
+-			buf_len = UCSI_BUF_V2_SIZE;
+-		} else {
+-			buf = ((struct ucsi_read_buf_resp_msg *)data)->buf.v1_buf;
+-			buf_len = UCSI_BUF_V1_SIZE;
+-		}
+-	} else {
+-		dev_err(ucsi->dev, "Device has been registered but UCSI version is still unknown\n");
+-		return;
+-	}
+-
+-	resp_len = sizeof(struct pmic_glink_hdr) + buf_len + sizeof(u32);
+-
+-	if (len > resp_len)
+-		return;
+-
+-	/* Ensure that buffer_len leaves space for ret_code to be read back from memory */
+-	if (buf_len > len - sizeof(struct pmic_glink_hdr) - sizeof(u32))
+-		buf_len = len - sizeof(struct pmic_glink_hdr) - sizeof(u32);
+-
+-	memcpy(&ret_code, buf + buf_len, sizeof(u32));
+-	if (ret_code)
+-		return;
+-
+-	memcpy(ucsi->read_buf, buf, buf_len);
+-	complete(&ucsi->read_ack);
++	const struct ucsi_read_buf_resp_msg *resp = data;
++	const size_t overhead = sizeof(*resp) + sizeof(__le32);
++	u16 version = READ_ONCE(ucsi->ucsi->version);
++
++	/* A PPM may send a shorter register window. The return code is last. */
++	if (len < overhead)
++		return -EPROTO;
++	len -= overhead;
++	if (len > UCSI_BUF_V2_SIZE ||
++	    (version && version < UCSI_VERSION_2_0 && len > UCSI_BUF_V1_SIZE))
++		return -EPROTO;
++	if (get_unaligned_le32(resp->buf + len))
++		return -EREMOTEIO;
++
++	/* No reader consumes MESSAGE_OUT. Leave any unused tail untouched. */
++	len = min(len, sizeof(ucsi->read_buf));
++	memcpy(ucsi->read_buf, resp->buf, len);
++	return len;
+ }
+ 
+-static void pmic_glink_ucsi_write_ack(struct pmic_glink_ucsi *ucsi, const void *data, int len)
++static int pmic_glink_ucsi_write_response(const void *data, size_t len)
+ {
+ 	const struct ucsi_write_buf_resp_msg *resp = data;
+ 
+-	if (resp->ret_code)
+-		return;
++	if (len < sizeof(*resp))
++		return -EPROTO;
+ 
+-	complete(&ucsi->write_ack);
++	return resp->ret_code ? -EREMOTEIO : 0;
+ }
+ 
+ static void pmic_glink_ucsi_notify(struct work_struct *work)
+@@ -403,10 +386,12 @@ static void pmic_glink_ucsi_callback(const void *data, size_t len, void *priv)
+ 
+ 	switch (le32_to_cpu(hdr->opcode)) {
+ 	case UC_UCSI_READ_BUF_REQ:
+-		pmic_glink_ucsi_read_ack(ucsi, data, len);
++		ucsi->read_result = pmic_glink_ucsi_read_response(ucsi, data, len);
++		complete(&ucsi->read_ack);
+ 		break;
+ 	case UC_UCSI_WRITE_BUF_REQ:
+-		pmic_glink_ucsi_write_ack(ucsi, data, len);
++		ucsi->write_result = pmic_glink_ucsi_write_response(data, len);
++		complete(&ucsi->write_ack);
+ 		break;
+ 	case UC_UCSI_USBC_NOTIFY_IND:
+ 		schedule_work(&ucsi->notify_work);

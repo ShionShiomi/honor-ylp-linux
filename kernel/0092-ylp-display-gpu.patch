@@ -1,0 +1,370 @@
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_cabl.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_cabl.c
+index 4ddaaf990bee835855b82281415f9eeaab94365f..51132a73b4b8c374cbe9ca7ca7af7cb6d0e68c7f 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_cabl.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_cabl.c
+@@ -43,8 +43,7 @@ static DEFINE_MUTEX(control);
+ static struct drm_device *display;
+ static bool opened;
+ static DECLARE_WAIT_QUEUE_HEAD(events);
+-static atomic64_t changes;
+-static u64 seen;
++static atomic_t pending = ATOMIC_INIT(0);
+ static ktime_t last;
+ 
+ /* Arm/reap under modeset locks. Pre-blank synchronizes against the same
+@@ -60,10 +59,9 @@ static struct {
+ 
+ void ylp_cabl_changed(void)
+ {
+-	if (READ_ONCE(opened)) {
+-		atomic64_inc(&changes);
++	/* The controller consumes a level, not a count of flips. */
++	if (READ_ONCE(opened) && !atomic_xchg(&pending, 1))
+ 		wake_up_interruptible(&events);
+-	}
+ }
+ 
+ static void program_vlut(struct dpu_crtc_mixer *m, const u16 *lut)
+@@ -86,8 +84,10 @@ void dpu_cabl_begin(struct dpu_crtc_state *s, struct dpu_crtc_state *old)
+ {
+ 	int i;
+ 
+-	if (s->base.planes_changed || s->base.color_mgmt_changed ||
+-	    drm_atomic_crtc_needs_modeset(&s->base))
++	/* prepare_commit resolves the bonded panel for this transaction. */
++	if (to_dpu_crtc(s->base.crtc)->panel_bridge &&
++	    (s->base.planes_changed || s->base.color_mgmt_changed ||
++	     drm_atomic_crtc_needs_modeset(&s->base)))
+ 		ylp_cabl_changed();
+ 	if (s->base.active && ((s->cabl_clear && s->cabl_bypass) ||
+ 			       s->cabl_seq != old->cabl_seq))
+@@ -306,7 +306,8 @@ static ssize_t cabl_read(struct file *file, char __user *buf, size_t len, loff_t
+ 		return -EBUSY;
+ 	last = ktime_get();
+ 	valid_sample = 0;
+-	WRITE_ONCE(seen, atomic64_read(&changes));
++	/* A flip during acquisition must remain visible to the next poll. */
++	atomic_xchg(&pending, 0);
+ 	ret = update(SAMPLE, &sample);
+ 	if (ret)
+ 		return ret;
+@@ -374,7 +375,7 @@ static __poll_t cabl_poll(struct file *file, poll_table *pt)
+ 	poll_wait(file, &events, pt);
+ 	if (!READ_ONCE(display))
+ 		return EPOLLHUP;
+-	return READ_ONCE(seen) != atomic64_read(&changes) ? EPOLLIN : 0;
++	return atomic_read(&pending) ? EPOLLIN : 0;
+ }
+ 
+ static int cabl_open(struct inode *inode, struct file *file)
+diff --git a/drivers/gpu/drm/msm/dp/dp_aux.c b/drivers/gpu/drm/msm/dp/dp_aux.c
+index 7a2332170ebba4ee09c135f54b5e6d581f5101b1..cf112189bd4115a5947aa6372ed7a557b34c80b3 100644
+--- a/drivers/gpu/drm/msm/dp/dp_aux.c
++++ b/drivers/gpu/drm/msm/dp/dp_aux.c
+@@ -6,6 +6,7 @@
+ #include <linux/delay.h>
+ #include <linux/iopoll.h>
+ #include <linux/phy/phy.h>
++#include <drm/drm_edid.h>
+ #include <drm/drm_print.h>
+ 
+ #include "dp_reg.h"
+@@ -40,8 +41,8 @@ struct msm_dp_aux_private {
+ 	bool initted;
+ 	bool is_edp;
+ 	bool enable_xfers;
+-	u32 offset;
+-	u32 segment;
++	u8 offset;
++	u8 segment;
+ 
+ 	struct drm_dp_aux msm_dp_aux;
+ };
+@@ -240,101 +241,54 @@ static ssize_t msm_dp_aux_cmd_fifo_rx(struct msm_dp_aux_private *aux,
+ 	return i;
+ }
+ 
+-static void msm_dp_aux_update_offset_and_segment(struct msm_dp_aux_private *aux,
+-					     struct drm_dp_aux_msg *input_msg)
+-{
+-	u32 edid_address = 0x50;
+-	u32 segment_address = 0x30;
+-	bool i2c_read = input_msg->request &
+-		(DP_AUX_I2C_READ & DP_AUX_NATIVE_READ);
+-	u8 *data;
+-
+-	if (aux->native || i2c_read || ((input_msg->address != edid_address) &&
+-		(input_msg->address != segment_address)))
+-		return;
+-
+-
+-	data = input_msg->buffer;
+-	if (input_msg->address == segment_address)
+-		aux->segment = *data;
+-	else
+-		aux->offset = *data;
+-}
++#define DDC_SEGMENT_ADDR 0x30
+ 
+-/**
+- * msm_dp_aux_transfer_helper() - helper function for EDID read transactions
+- *
+- * @aux: DP AUX private structure
+- * @input_msg: input message from DRM upstream APIs
+- * @send_seg: send the segment to sink
+- *
+- * return: void
+- *
+- * This helper function is used to fix EDID reads for non-compliant
+- * sinks that do not handle the i2c middle-of-transaction flag correctly.
++/*
++ * The controller ends each I2C read with a STOP. Restore the segment
++ * and offset for subsequent EDID chunks on sinks that lose the pointer.
++ * The first chunk of each block already has both from the DDC driver.
+  */
+-static void msm_dp_aux_transfer_helper(struct msm_dp_aux_private *aux,
+-				   struct drm_dp_aux_msg *input_msg,
+-				   bool send_seg)
++static ssize_t msm_dp_aux_prepare_edid_read(struct msm_dp_aux_private *aux)
+ {
+-	struct drm_dp_aux_msg helper_msg;
+-	u32 message_size = 0x10;
+-	u32 segment_address = 0x30;
+-	u32 const edid_block_length = 0x80;
+-	bool i2c_mot = input_msg->request & DP_AUX_I2C_MOT;
+-	bool i2c_read = input_msg->request &
+-		(DP_AUX_I2C_READ & DP_AUX_NATIVE_READ);
+-
+-	if (!i2c_mot || !i2c_read || (input_msg->size == 0))
+-		return;
+-
+-	/*
+-	 * Sending the segment value and EDID offset will be performed
+-	 * from the DRM upstream EDID driver for each block. Avoid
+-	 * duplicate AUX transactions related to this while reading the
+-	 * first 16 bytes of each block.
+-	 */
+-	if (!(aux->offset % edid_block_length) || !send_seg)
+-		goto end;
++	struct drm_dp_aux_msg msg = { .size = 1 };
++	ssize_t ret;
+ 
+ 	aux->read = false;
+ 	aux->cmd_busy = true;
+ 	aux->no_send_addr = true;
+ 	aux->no_send_stop = true;
+ 
+-	/*
+-	 * Send the segment address for every i2c read in which the
+-	 * middle-of-tranaction flag is set. This is required to support EDID
+-	 * reads of more than 2 blocks as the segment address is reset to 0
+-	 * since we are overriding the middle-of-transaction flag for read
+-	 * transactions.
+-	 */
+-
+ 	if (aux->segment) {
+-		memset(&helper_msg, 0, sizeof(helper_msg));
+-		helper_msg.address = segment_address;
+-		helper_msg.buffer = &aux->segment;
+-		helper_msg.size = 1;
+-		msm_dp_aux_cmd_fifo_tx(aux, &helper_msg);
++		msg.address = DDC_SEGMENT_ADDR;
++		msg.buffer = &aux->segment;
++		ret = msm_dp_aux_cmd_fifo_tx(aux, &msg);
++		if (ret < 0 || aux->aux_error_num != DP_AUX_ERR_NONE)
++			return ret;
+ 	}
+ 
+-	/*
+-	 * Send the offset address for every i2c read in which the
+-	 * middle-of-transaction flag is set. This will ensure that the sink
+-	 * will update its read pointer and return the correct portion of the
+-	 * EDID buffer in the subsequent i2c read trasntion triggered in the
+-	 * native AUX transfer function.
+-	 */
+-	memset(&helper_msg, 0, sizeof(helper_msg));
+-	helper_msg.address = input_msg->address;
+-	helper_msg.buffer = &aux->offset;
+-	helper_msg.size = 1;
+-	msm_dp_aux_cmd_fifo_tx(aux, &helper_msg);
+-
+-end:
+-	aux->offset += message_size;
+-	if (aux->offset == 0x80 || aux->offset == 0x100)
+-		aux->segment = 0x0; /* reset segment at end of block */
++	msg.address = DDC_ADDR;
++	msg.buffer = &aux->offset;
++	return msm_dp_aux_cmd_fifo_tx(aux, &msg);
++}
++
++/* DRM retries a DEFER at the same offset and drains short reads in place. */
++static void msm_dp_aux_edid_acked(struct msm_dp_aux_private *aux,
++				  struct drm_dp_aux_msg *msg, ssize_t count)
++{
++	if (aux->native || count <= 0)
++		return;
++
++	if (aux->read) {
++		if (msg->address == DDC_ADDR) {
++			aux->offset += count;
++			if (!(aux->offset % EDID_LENGTH))
++				aux->segment = 0;
++		}
++	} else if (msg->address == DDC_SEGMENT_ADDR) {
++		aux->segment = *(u8 *)msg->buffer;
++	} else if (msg->address == DDC_ADDR) {
++		aux->offset = *(u8 *)msg->buffer;
++	}
+ }
+ 
+ /*
+@@ -349,26 +303,34 @@ static ssize_t msm_dp_aux_transfer(struct drm_dp_aux *msm_dp_aux,
+ 	int const aux_cmd_native_max = 16;
+ 	int const aux_cmd_i2c_max = 128;
+ 	struct msm_dp_aux_private *aux;
++	bool native = msg->request & (DP_AUX_NATIVE_WRITE & DP_AUX_NATIVE_READ);
+ 
+ 	aux = container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
+ 
+-	aux->native = msg->request & (DP_AUX_NATIVE_WRITE & DP_AUX_NATIVE_READ);
+-
+ 	/* Ignore address only message */
+ 	if (msg->size == 0 || !msg->buffer) {
+-		msg->reply = aux->native ?
++		/* A closing address packet also ends an aborted EDID block. */
++		if (!native && !(msg->request & DP_AUX_I2C_MOT) && msg->address == DDC_ADDR) {
++			guard(mutex)(&aux->mutex);
++			aux->segment = 0;
++		}
++		msg->reply = native ?
+ 			DP_AUX_NATIVE_REPLY_ACK : DP_AUX_I2C_REPLY_ACK;
+ 		return msg->size;
+ 	}
+ 
+ 	/* msg sanity check */
+-	if ((aux->native && msg->size > aux_cmd_native_max) ||
++	if ((native && msg->size > aux_cmd_native_max) ||
+ 	    msg->size > aux_cmd_i2c_max) {
+ 		DRM_ERROR("%s: invalid msg: size(%zu), request(%x)\n",
+ 			__func__, msg->size, msg->request);
+ 		return -EINVAL;
+ 	}
+ 
++	/* Avoid waking a disconnected DP host. Recheck under the lock below. */
++	if (!aux->is_edp && !READ_ONCE(aux->enable_xfers))
++		return -ENXIO;
++
+ 	ret = pm_runtime_resume_and_get(msm_dp_aux->dev);
+ 	if (ret)
+ 		return  ret;
+@@ -390,8 +352,17 @@ static ssize_t msm_dp_aux_transfer(struct drm_dp_aux *msm_dp_aux,
+ 		goto exit;
+ 	}
+ 
+-	msm_dp_aux_update_offset_and_segment(aux, msg);
+-	msm_dp_aux_transfer_helper(aux, msg, true);
++	aux->native = native;
++	if (msg->request == (DP_AUX_I2C_READ | DP_AUX_I2C_MOT) &&
++	    msg->address == DDC_ADDR && aux->offset % EDID_LENGTH) {
++		ret = msm_dp_aux_prepare_edid_read(aux);
++		if (ret < 0 || aux->aux_error_num != DP_AUX_ERR_NONE) {
++			/* Report the helper reply without claiming any read bytes. */
++			if (ret > 0)
++				ret = 0;
++			goto reply;
++		}
++	}
+ 
+ 	aux->read = msg->request & (DP_AUX_I2C_READ & DP_AUX_NATIVE_READ);
+ 	aux->cmd_busy = true;
+@@ -405,6 +376,7 @@ static ssize_t msm_dp_aux_transfer(struct drm_dp_aux *msm_dp_aux,
+ 	}
+ 
+ 	ret = msm_dp_aux_cmd_fifo_tx(aux, msg);
++reply:
+ 	if (ret < 0) {
+ 		if (aux->native) {
+ 			aux->retry_cnt++;
+@@ -420,6 +392,7 @@ static ssize_t msm_dp_aux_transfer(struct drm_dp_aux *msm_dp_aux,
+ 		case DP_AUX_ERR_NONE:
+ 			if (aux->read)
+ 				ret = msm_dp_aux_cmd_fifo_rx(aux, msg);
++			msm_dp_aux_edid_acked(aux, msg, ret);
+ 			msg->reply = aux->native ? DP_AUX_NATIVE_REPLY_ACK : DP_AUX_I2C_REPLY_ACK;
+ 			break;
+ 		case DP_AUX_ERR_DEFER:
+@@ -506,7 +479,7 @@ void msm_dp_aux_enable_xfers(struct drm_dp_aux *msm_dp_aux, bool enabled)
+ 	aux = container_of(msm_dp_aux, struct msm_dp_aux_private, msm_dp_aux);
+ 	/* Drain any AUX character-device access before powering down. */
+ 	guard(mutex)(&aux->mutex);
+-	aux->enable_xfers = enabled;
++	WRITE_ONCE(aux->enable_xfers, enabled);
+ }
+ 
+ void msm_dp_aux_reconfig(struct drm_dp_aux *msm_dp_aux)
+diff --git a/drivers/gpu/drm/msm/msm_gpu.c b/drivers/gpu/drm/msm/msm_gpu.c
+index 7778852f42d4730488113e5354d4f4bcc2bad677..b8fa3fcf526a732c224d5d569501c15edc3f05b4 100644
+--- a/drivers/gpu/drm/msm/msm_gpu.c
++++ b/drivers/gpu/drm/msm/msm_gpu.c
+@@ -13,6 +13,7 @@
+ #include "msm_gpu_trace.h"
+ //#include "adreno/adreno_gpu.h"
+ 
++#include <linux/math64.h>
+ #include <linux/string_helpers.h>
+ #include <linux/devcoredump.h>
+ #include <linux/sched/task.h>
+@@ -806,7 +807,7 @@ static void retire_submit(struct msm_gpu *gpu, struct msm_ringbuffer *ring,
+ {
+ 	int index = submit->seqno % MSM_GPU_SUBMIT_STATS_COUNT;
+ 	volatile struct msm_gpu_submit_stats *stats;
+-	u64 elapsed, clock = 0, cycles;
++	u64 start, end, elapsed, cycles;
+ 	unsigned long flags;
+ 
+ 	/* A failed frame need not have written either timestamp. */
+@@ -815,28 +816,25 @@ static void retire_submit(struct msm_gpu *gpu, struct msm_ringbuffer *ring,
+ 
+ 	stats = &ring->memptrs->stats[index];
+ 	/* Convert 19.2Mhz alwayson ticks to nanoseconds for elapsed time */
+-	elapsed = (stats->alwayson_end - stats->alwayson_start) * 10000;
++	start = stats->alwayson_start;
++	end = stats->alwayson_end;
++	elapsed = (end - start) * 10000;
+ 	do_div(elapsed, 192);
+ 
+ 	cycles = stats->cpcycles_end - stats->cpcycles_start;
+ 
+-	/* Calculate the clock frequency from the number of CP cycles */
+-	if (elapsed) {
+-		clock = cycles * 1000;
+-		do_div(clock, elapsed);
+-	}
+-
+ 	submit->queue->ctx->elapsed_ns += elapsed;
+ 	submit->queue->ctx->cycles     += cycles;
+ 
+-	trace_msm_gpu_submit_retired(submit, elapsed, clock,
+-		stats->alwayson_start, stats->alwayson_end);
++	if (trace_msm_gpu_submit_retired_enabled()) {
++		u64 clock = elapsed ? div64_u64(cycles * 1000, elapsed) : 0;
++
++		trace_msm_gpu_submit_retired(submit, elapsed, clock, start, end);
++	}
+ 
+ retire:
+ 	msm_submit_retire(submit);
+ 
+-	pm_runtime_mark_last_busy(&gpu->pdev->dev);
+-
+ 	spin_lock_irqsave(&ring->submit_lock, flags);
+ 	list_del(&submit->node);
+ 	spin_unlock_irqrestore(&ring->submit_lock, flags);
+@@ -847,6 +845,7 @@ static void retire_submit(struct msm_gpu *gpu, struct msm_ringbuffer *ring,
+ 	WARN_ON(gpu->active_submits < 0);
+ 	if (!gpu->active_submits) {
+ 		msm_devfreq_idle(gpu);
++		/* The final put also updates last_busy for the entire batch. */
+ 		pm_runtime_put_autosuspend(&gpu->pdev->dev);
+ 	}
+ 

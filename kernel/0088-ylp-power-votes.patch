@@ -1,0 +1,280 @@
+diff --git a/drivers/cpufreq/scmi-cpufreq.c b/drivers/cpufreq/scmi-cpufreq.c
+index dbc162060769bcfcf15507c91fdcb7ef454619b5..1e6497b4b3a6d4b59fe3c5997807f2abe1609b96 100644
+--- a/drivers/cpufreq/scmi-cpufreq.c
++++ b/drivers/cpufreq/scmi-cpufreq.c
+@@ -166,15 +166,15 @@ static void ylp_refresh_domain(struct scmi_data *priv, bool idle)
+ 	}
+ 	/*
+ 	 * Stay on the non-deferrable 500 ms timer while guarded, throttled, or
+-	 * retrying; once healthy at normal_max_khz, use deferrable work so
+-	 * NO_HZ_IDLE CPUs are not woken purely to re-read an unchanged cap.
++	 * retrying. Preserve an earlier retry or immediate event recheck.
++	 * Once healthy, use deferrable work to avoid waking idle CPUs.
+ 	 */
+ 	urgent = !ready || ret < 0 || cap < priv->normal_max_khz ||
+ 		 READ_ONCE(priv->notified_khz) < priv->normal_max_khz ||
+ 		 atomic_read(&priv->ylp_retry);
+ 	if (urgent)
+-		mod_delayed_work(system_freezable_wq, &priv->ylp_work,
+-				 msecs_to_jiffies(500));
++		queue_delayed_work(system_freezable_wq, &priv->ylp_work,
++				   msecs_to_jiffies(500));
+ 	else
+ 		queue_delayed_work(system_freezable_wq, &priv->ylp_idle_work,
+ 				   msecs_to_jiffies(500));
+@@ -234,8 +234,8 @@ scmi_cpufreq_set_target(struct cpufreq_policy *policy, unsigned int index)
+ 	ceiling = ylp_ceiling(priv);
+ 	if (freq > ceiling) {
+ 		atomic_set(&priv->ylp_retry, 1);
+-		mod_delayed_work(system_freezable_wq, &priv->ylp_work,
+-				 msecs_to_jiffies(500));
++		queue_delayed_work(system_freezable_wq, &priv->ylp_work,
++				   msecs_to_jiffies(500));
+ 		pr_warn_ratelimited("YLP domain %d deferred target=%llu cap=%u (local)\n",
+ 				    priv->domain_id, freq, ceiling);
+ 		ylp_resume_error(-EAGAIN);
+@@ -244,8 +244,8 @@ scmi_cpufreq_set_target(struct cpufreq_policy *policy, unsigned int index)
+ 	ret = perf_ops->freq_set(ph, priv->domain_id, freq * 1000, false);
+ 	if (ret) {
+ 		atomic_set(&priv->ylp_retry, 1);
+-		mod_delayed_work(system_freezable_wq, &priv->ylp_work,
+-				 msecs_to_jiffies(500));
++		queue_delayed_work(system_freezable_wq, &priv->ylp_work,
++				   msecs_to_jiffies(500));
+ 		ylp_resume_error(ret);
+ 		pr_err_ratelimited("YLP domain %d SCMI target=%llu rc=%d\n",
+ 				   priv->domain_id, freq, ret);
+diff --git a/drivers/interconnect/qcom/bcm-voter.c b/drivers/interconnect/qcom/bcm-voter.c
+index 88f12a15aac472c8eee27e90a46f4001e8a85d59..778414b000bb3e2932fc6669434d5b018905bdcf 100644
+--- a/drivers/interconnect/qcom/bcm-voter.c
++++ b/drivers/interconnect/qcom/bcm-voter.c
+@@ -329,6 +329,10 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
+ 		return 0;
+ 
+ 	mutex_lock(&voter->lock);
++	/* An earlier hop on the same path may have drained this voter. */
++	if (list_empty(&voter->commit_list))
++		goto unlock;
++
+ 	list_for_each_entry(bcm, &voter->commit_list, list) {
+ 		if (bcm->enable_mask)
+ 			bcm_aggregate_mask(bcm);
+@@ -353,8 +357,6 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
+ 	ret = tcs_list_gen(voter, QCOM_ICC_BUCKET_AMC, cmds, commit_idx);
+ 	if (ret)
+ 		goto unlock;
+-	if (!commit_idx[0])
+-		goto unlock;
+ 
+ 	/* Keep PRE_OFF blocked until both sets (possibly empty) are valid. */
+ 	rpmh_set_batch_pending(voter->dev, true);
+diff --git a/drivers/regulator/qcom-rpmh-regulator.c b/drivers/regulator/qcom-rpmh-regulator.c
+index f98ba762e5e3550d559009e2d654d0be60dab72e..14d5ab1832d17bc902919bacad546128452999ae 100644
+--- a/drivers/regulator/qcom-rpmh-regulator.c
++++ b/drivers/regulator/qcom-rpmh-regulator.c
+@@ -277,16 +277,24 @@ static int _rpmh_regulator_vrm_get_voltage(struct regulator_dev *rdev, int *uV)
+ static int rpmh_regulator_vrm_get_voltage_sel(struct regulator_dev *rdev)
+ {
+ 	struct rpmh_vreg *vreg = rdev_get_drvdata(rdev);
+-	int ret, uV = 0;
++	int uV, ret;
+ 
+-	if (vreg->voltage_selector < 0) {
+-		ret = _rpmh_regulator_vrm_get_voltage(rdev, &uV);
+-		if (!ret && uV != 0)
+-			vreg->voltage_selector = regulator_map_voltage_linear_range(rdev,
+-							uV, INT_MAX);
+-	}
++	if (vreg->voltage_selector >= 0)
++		return vreg->voltage_selector;
++
++	ret = _rpmh_regulator_vrm_get_voltage(rdev, &uV);
++	if (ret)
++		return ret;
++
++	/* Only a successful zero read permits initialization from constraints. */
++	if (!uV)
++		return -ENOTRECOVERABLE;
++
++	ret = regulator_map_voltage_linear_range(rdev, uV, INT_MAX);
++	if (ret >= 0)
++		vreg->voltage_selector = ret;
+ 
+-	return vreg->voltage_selector;
++	return ret;
+ }
+ 
+ static int rpmh_regulator_is_enabled(struct regulator_dev *rdev)
+@@ -380,10 +388,8 @@ static int rpmh_regulator_vrm_get_pmic_mode(struct rpmh_vreg *vreg, int *pmic_mo
+ 	ret = rpmh_read(vreg->dev, &cmd);
+ 	if (!ret)
+ 		*pmic_mode = cmd.data & RPMH_REGULATOR_MODE_MASK;
+-	else
+-		return -EINVAL;
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ static unsigned int rpmh_regulator_vrm_get_mode(struct regulator_dev *rdev)
+diff --git a/drivers/soc/qcom/icc-bwmon.c b/drivers/soc/qcom/icc-bwmon.c
+index c3c531c0909766783b5a8f165b9791bb5db11bbc..ab1706933ccdac8340b814bce938c2968461738a 100644
+--- a/drivers/soc/qcom/icc-bwmon.c
++++ b/drivers/soc/qcom/icc-bwmon.c
+@@ -549,34 +549,30 @@ static void bwmon_enable(struct icc_bwmon *bwmon, unsigned int irq_enable)
+ static unsigned int bwmon_kbps_to_count(struct icc_bwmon *bwmon,
+ 					unsigned int kbps)
+ {
+-	return kbps / bwmon->data->count_unit_kb;
++	return mult_frac(kbps / bwmon->data->count_unit_kb,
++			 bwmon->data->sample_ms, MSEC_PER_SEC);
+ }
+ 
+-static void bwmon_set_threshold(struct icc_bwmon *bwmon,
+-				struct regmap_field *reg, unsigned int kbps)
+-{
+-	unsigned int thres;
+-
+-	thres = mult_frac(bwmon_kbps_to_count(bwmon, kbps),
+-			  bwmon->data->sample_ms, MSEC_PER_SEC);
+-	regmap_field_write(reg, thres);
+-}
+-
+-static void bwmon_start(struct icc_bwmon *bwmon)
++static void bwmon_start(struct icc_bwmon *bwmon, bool min_set)
+ {
+ 	const struct icc_bwmon_data *data = bwmon->data;
+-	u32 bw_low = bwmon->min_bw_kbps;
++	unsigned int threshold = bwmon_kbps_to_count(bwmon, bwmon->min_bw_kbps);
+ 	int window;
+ 
+ 	bwmon_clear_counters(bwmon, true);
+ 
+-	window = mult_frac(bwmon->data->sample_ms, HW_TIMER_HZ, MSEC_PER_SEC);
+-	/* Maximum sampling window: 0xffffff for v4 and 0xfffff for v5 */
+-	regmap_field_write(bwmon->regs[F_SAMPLE_WINDOW], window);
++	/*
++	 * The regcache survives system sleep even if the monitor loses
++	 * context. Force each configuration register to hardware before
++	 * re-enabling sampling. The four count fields share one register,
++	 * as do the four action fields, so force only the last field.
++	 */
++	window = mult_frac(data->sample_ms, HW_TIMER_HZ, MSEC_PER_SEC);
++	regmap_field_force_write(bwmon->regs[F_SAMPLE_WINDOW], window);
+ 
+-	bwmon_set_threshold(bwmon, bwmon->regs[F_THRESHOLD_HIGH], bw_low);
+-	bwmon_set_threshold(bwmon, bwmon->regs[F_THRESHOLD_MED], bw_low);
+-	bwmon_set_threshold(bwmon, bwmon->regs[F_THRESHOLD_LOW], 0);
++	regmap_field_force_write(bwmon->regs[F_THRESHOLD_HIGH], threshold);
++	regmap_field_force_write(bwmon->regs[F_THRESHOLD_MED], threshold);
++	regmap_field_force_write(bwmon->regs[F_THRESHOLD_LOW], 0);
+ 
+ 	regmap_field_write(bwmon->regs[F_THRESHOLD_COUNT_ZONE0],
+ 			   BWMON_THRESHOLD_COUNT_ZONE0_DEFAULT);
+@@ -584,8 +580,8 @@ static void bwmon_start(struct icc_bwmon *bwmon)
+ 			   data->zone1_thres_count);
+ 	regmap_field_write(bwmon->regs[F_THRESHOLD_COUNT_ZONE2],
+ 			   BWMON_THRESHOLD_COUNT_ZONE2_DEFAULT);
+-	regmap_field_write(bwmon->regs[F_THRESHOLD_COUNT_ZONE3],
+-			   data->zone3_thres_count);
++	regmap_field_force_write(bwmon->regs[F_THRESHOLD_COUNT_ZONE3],
++				 data->zone3_thres_count);
+ 
+ 	regmap_field_write(bwmon->regs[F_ZONE_ACTIONS_ZONE0],
+ 			   BWMON_ZONE_ACTIONS_ZONE0);
+@@ -593,11 +589,12 @@ static void bwmon_start(struct icc_bwmon *bwmon)
+ 			   BWMON_ZONE_ACTIONS_ZONE1);
+ 	regmap_field_write(bwmon->regs[F_ZONE_ACTIONS_ZONE2],
+ 			   BWMON_ZONE_ACTIONS_ZONE2);
+-	regmap_field_write(bwmon->regs[F_ZONE_ACTIONS_ZONE3],
+-			   BWMON_ZONE_ACTIONS_ZONE3);
++	regmap_field_force_write(bwmon->regs[F_ZONE_ACTIONS_ZONE3],
++				 BWMON_ZONE_ACTIONS_ZONE3);
+ 
+ 	bwmon_clear_irq(bwmon);
+-	bwmon->irq_enable = BWMON_IRQ_ENABLE_MASK;
++	/* Only a confirmed minimum vote makes a downward IRQ redundant. */
++	bwmon->irq_enable = min_set ? BIT(3) : BWMON_IRQ_ENABLE_MASK;
+ 	bwmon_enable(bwmon, bwmon->irq_enable);
+ }
+ 
+@@ -691,8 +688,10 @@ static irqreturn_t bwmon_intr_thread(int irq, void *dev_id)
+ 	else
+ 		irq_enable = BWMON_IRQ_ENABLE_MASK;
+ 
+-	bwmon_set_threshold(bwmon, bwmon->regs[F_THRESHOLD_HIGH], up);
+-	bwmon_set_threshold(bwmon, bwmon->regs[F_THRESHOLD_MED], down);
++	regmap_field_write(bwmon->regs[F_THRESHOLD_HIGH],
++			   bwmon_kbps_to_count(bwmon, up));
++	regmap_field_write(bwmon->regs[F_THRESHOLD_MED],
++			   bwmon_kbps_to_count(bwmon, down));
+ 	bwmon->irq_enable = irq_enable;
+ 	trace_qcom_bwmon_update(dev_name(bwmon->dev), bwmon->target_kbps, up, down);
+ 
+@@ -813,7 +812,7 @@ static int bwmon_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	platform_set_drvdata(pdev, bwmon);
+-	bwmon_start(bwmon);
++	bwmon_start(bwmon, true);
+ 
+ 	return 0;
+ }
+@@ -844,7 +843,7 @@ static int bwmon_suspend(struct device *dev)
+ 	bwmon_clear_irq(bwmon);
+ 	ret = dev_pm_opp_set_opp(dev, NULL);
+ 	if (ret) {
+-		bwmon_start(bwmon);
++		bwmon_start(bwmon, false);
+ 		enable_irq(bwmon->irq);
+ 		return ret;
+ 	}
+@@ -870,7 +869,7 @@ static int bwmon_resume(struct device *dev)
+ 	}
+ 
+ 	/* A fresh sample can retry the vote. Always balance the shared IRQ. */
+-	bwmon_start(bwmon);
++	bwmon_start(bwmon, !ret && bw == bwmon->min_bw_kbps);
+ 	enable_irq(bwmon->irq);
+ 	return ret;
+ }
+diff --git a/drivers/soc/qcom/rpmh.c b/drivers/soc/qcom/rpmh.c
+index 8ce2c436c783a1c38711fef6db5676741fbc0ba3..3f7d7532085456de39eb13e273ac013e402bd308 100644
+--- a/drivers/soc/qcom/rpmh.c
++++ b/drivers/soc/qcom/rpmh.c
+@@ -386,6 +386,7 @@ int rpmh_write_batch(const struct device *dev, enum rpmh_state state,
+ 	struct completion *compls;
+ 	struct rpmh_ctrlr *ctrlr = get_rpmh_ctrlr(dev);
+ 	unsigned long time_left;
++	size_t size;
+ 	int count = 0;
+ 	int ret, i;
+ 	void *ptr;
+@@ -398,14 +399,15 @@ int rpmh_write_batch(const struct device *dev, enum rpmh_state state,
+ 	if (!count)
+ 		return -EINVAL;
+ 
+-	ptr = kzalloc(sizeof(*req) +
+-		      count * (sizeof(req->rpm_msgs[0]) + sizeof(*compls)),
+-		      GFP_ATOMIC);
++	size = sizeof(*req) + count * sizeof(*rpm_msgs);
++	if (state == RPMH_ACTIVE_ONLY_STATE)
++		size += count * sizeof(*compls);
++
++	ptr = kzalloc(size, GFP_ATOMIC);
+ 	if (!ptr)
+ 		return -ENOMEM;
+ 
+ 	req = ptr;
+-	compls = ptr + sizeof(*req) + count * sizeof(*rpm_msgs);
+ 
+ 	req->count = count;
+ 	rpm_msgs = req->rpm_msgs;
+@@ -422,6 +424,7 @@ int rpmh_write_batch(const struct device *dev, enum rpmh_state state,
+ 		return 0;
+ 	}
+ 
++	compls = ptr + sizeof(*req) + count * sizeof(*rpm_msgs);
+ 	for (i = 0; i < count; i++) {
+ 		struct completion *compl = &compls[i];
+ 
