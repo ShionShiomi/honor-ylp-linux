@@ -32,6 +32,12 @@ four-file daily volume matched the tested video volume byte for byte.
 These results come from the recorded integration runs on a single tablet.
 The [public preview](build.md) is a separate offline target.
 
+The final daily volume booted Linux A into the selected NixOS generation.
+The full 64 MiB readback, 37 early modules and both audio topologies
+matched. All eight monitored services were active. Wi-Fi was up, the UFS
+fault counter was zero, and the expected vendor image was mounted read-only.
+This boot check reused the earlier playback evidence.
+
 | Test | Observation | Limits |
 | --- | --- | --- |
 | mpv 0.42.0 | H.264 1080p30, Iris V4L2 M2M to DRM PRIME. No dropped frames in either the copy or direct path. | One 20-second window per path. The 0.621 W lower mean for direct import applies to that comparison alone. |

@@ -24,6 +24,8 @@ cd "$HOME/honor-ylp-linux" && tools/preview.sh "$HOME/ylp-preview" full
 
 [发布版源码](sources.md#v010)从 Linux v7.4 顺序应用 96 份补丁，加入 42 份板级文件后，605 项摘要与集成内核一致。公开仓提供日用配置、组合板树、早期模块、第一阶段和离线制卷入口。完整日用系统仍需自行合法准备固件、校准和系统配置。
 
+正式日用卷从 Linux A 进入已选的 NixOS 系统代。64 MiB 整区回读、37 个早期模块和两份音频拓扑均匹配，八项服务正常，Wi-Fi 接口已启动，UFS 未报告故障。
+
 [同板实测](hardware.md#v010)覆盖 mpv 的 DRM PRIME 导入和 Firefox 的 H.264 硬解。Droidloom 换集后观察到一次前台 HEVC Surface 导入，首条视频仍可能软解。[可选播放组件](../nixos/media/iris/)保留软件回退。公开 Firefox 配方保留内置解码器，未包含实测环境的额外过滤器。
 
 早期审计卷拔线挂起约 255 秒后短按唤醒正常，缺少电量端点，无法据此估算待机功耗。机主确认回退后未再提前唤醒，历史唤醒源未定。PCIe L2 超时单独跟踪。DP、USB 10 Gbps 和 B/B2 启动待实机确认，闪光灯保持禁用。
