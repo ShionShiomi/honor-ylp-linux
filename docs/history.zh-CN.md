@@ -35,9 +35,11 @@ tools/build.sh "$work/linux" "$work/obj" full
 
 ## U-Boot 源码
 
-[U-Boot 构建指南](../u-boot/README.md)使用单独的 `nix-shell --pure u-boot/shell.nix`。固定上游 `e82ab63c`，重放 5 个补丁，核对 68 个移植文件和一份配置。AArch64 ELF 链接通过，内存模拟覆盖读取成功、分段失败和重试。
+以下为 12 月 22 日首版移植的记录。12 月 26 日发布的 [BM01](boot-layout.zh-CN.md#bm01-菜单) 已更新选择记录和读卷方式，当前版本只在菜单读取[可选清单](boot-layout.zh-CN.md#可选版本清单)，不校验 recovery 载荷摘要。
 
-公开源码保留原有卷和文件摘要核对。实机上的开发加载器另有集成差异。公开 ELF 未上板，不含控制树、设备选择记录、封装或刷写工具。
+[首版构建指南](https://github.com/ydog0654/honor-ylp-linux/blob/935e49638fe079691dc80fa9292a21901caf3cb0/u-boot/README.md)使用单独的 `nix-shell --pure u-boot/shell.nix`。固定上游 `e82ab63c`，重放 5 个补丁，核对 68 个移植文件和一份配置。AArch64 ELF 链接通过，内存模拟覆盖读取成功、分段失败和重试。
+
+首版公开源码保留原有卷和文件摘要核对。当时实机上的开发加载器另有集成差异。首版公开 ELF 未上板，不含控制树、设备选择记录、封装或刷写工具。
 
 ## Waydroid 内核选项
 

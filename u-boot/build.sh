@@ -35,11 +35,16 @@ test ! -s unresolved.nm
 llvm-nm --defined-only u-boot > linked.nm
 for symbol in ylp_armd_entry ylp_armd_main ylp_owner ylp_sm8850_load \
     ylp_qmp_calibrate ylp_s1_attach ylp_s1_detach ylp_board_finish_io \
-    ylp_find_recovery ylp_read_volume ext4fs_read sha256_csum_wd ylp_enter_linux; do
+    ylp_find_boot_set bm_probe_volume bm_load_volume ext4fs_read ylp_enter_linux \
+    bm_run bm_poll bm_power bm_after_release ylp_ui_logo ylp_ui_draw find_cmd_tbl; do
     grep -Eq " [Tt] $symbol$" linked.nm || {
         echo "Missing linked function $symbol" >&2
         exit 1
     }
 done
+if grep -Eq ' [Tt] (sha256_csum_wd|ext4fs_write|do_fastboot|env_save)$' linked.nm; then
+    echo 'Unexpected payload digest, storage write or USB Fastboot path' >&2
+    exit 1
+fi
 echo 'Verified YLP-W00 AArch64 ELF'
 sha256sum .config u-boot

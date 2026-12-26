@@ -1,0 +1,933 @@
+diff --git a/common/command.c b/common/command.c
+index eb2c2123534fd138a282da23b1c8063b5ec568bf..29faf06275e02b994af3d63bec035a15873274f4 100644
+--- a/common/command.c
++++ b/common/command.c
+@@ -94,7 +94,7 @@ int _do_help(struct cmd_tbl *cmd_start, int cmd_items, struct cmd_tbl *cmdtp,
+ struct cmd_tbl *find_cmd_tbl(const char *cmd, struct cmd_tbl *table,
+ 			     int table_len)
+ {
+-#ifdef CONFIG_CMDLINE
++#if defined(CONFIG_CMDLINE) || defined(CONFIG_YLP_ARMD_BOARD)
+ 	struct cmd_tbl *cmdtp;
+ 	struct cmd_tbl *cmdtp_temp = table;	/* Init value */
+ 	const char *p;
+diff --git a/disk/ylp_gpt.c b/disk/ylp_gpt.c
+index 04ad37c52250637c76dcb4b852dfce8042ad7ef1..332552b977d75db5a9e90bdbfc8cbe47a42f34d3 100644
+--- a/disk/ylp_gpt.c
++++ b/disk/ylp_gpt.c
+@@ -104,6 +104,9 @@ struct selection {
+ 	const struct ylp_target *target;
+ 	struct disk_partition part;
+ 	unsigned int entry;
++#ifdef CONFIG_YLP_ARMD_BOARD
++	struct disk_partition *parts;
++#endif
+ };
+ 
+ static int index_lu(unsigned int lu, const gpt_header *h, struct selection *sel)
+@@ -139,6 +142,31 @@ static int index_lu(unsigned int lu, const gpt_header *h, struct selection *sel)
+ 				return -ERANGE;
+ 		}
+ 		seen[count++] = *e;
++#ifdef CONFIG_YLP_ARMD_BOARD
++		if (sel->parts) {
++			static const u16 labels[][PARTNAME_SZ] = {
++				u"recovery_a", u"recovery_b", u"boot_b"
++			};
++			const u8 *ids[] = { sel->target->guid, sel->target->backup_guid,
++					    sel->target->rescue_guid };
++
++			for (j = 0; j < ARRAY_SIZE(labels); j++) {
++				if (memcmp(e->partition_name, labels[j], sizeof(labels[j])))
++					continue;
++				/* Only matched destinations become available.
++				 * A bad table still aborts before any file read.
++				 */
++				if (lu == 4 && last - first + 1 == (j == 2 ? 24576 : 16384) &&
++				    !memcmp(e->unique_partition_guid.b, ids[j], 16)) {
++					out = &sel->parts[j];
++					out->start = first;
++					out->size = last - first + 1;
++					out->blksz = BLOCK_BYTES;
++				}
++			}
++			continue;
++		}
++#endif
+ 		if (memcmp(e->partition_name, names[previous], sizeof(names[0])))
+ 			continue;
+ 		if (lu != 4 || last - first + 1 != 16384)
+@@ -152,6 +180,10 @@ static int index_lu(unsigned int lu, const gpt_header *h, struct selection *sel)
+ 		out->blksz = BLOCK_BYTES;
+ 		memcpy(out->name, previous ? "recovery_b" : "recovery_a", sizeof("recovery_a"));
+ 	}
++#ifdef CONFIG_YLP_ARMD_BOARD
++	if (sel->parts)
++		return count - base == layout[lu].used ? 0 : -EINVAL;
++#endif
+ 	if (lu == 4 && !out->size)
+ 		return -ENOENT;
+ 	return count - base == layout[lu].used ? 0 : -EINVAL;
+@@ -221,3 +253,21 @@ int ylp_find_recovery(struct blk_desc *lus[6], struct disk_partition *part,
+ 	       part->name, sel.entry, part->start, part->size);
+ 	return 0;
+ }
++
++#ifdef CONFIG_YLP_ARMD_BOARD
++int ylp_find_boot_set(struct blk_desc *lus[6], struct disk_partition *parts,
++		      const struct ylp_target *target)
++{
++	struct selection sel = { .target = target, .parts = parts };
++	unsigned int lu;
++	int ret;
++
++	count = 0;
++	for (lu = 0; lu < ARRAY_SIZE(layout); lu++) {
++		ret = read_lu(lus[lu], lu, &sel);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++#endif
+diff --git a/drivers/ufs/Makefile b/drivers/ufs/Makefile
+index 1061f80805705a0e6edf2ad70f9ca1837942d243..248c402cce07c157b4a7311fe1df6dc5c58a3d24 100644
+--- a/drivers/ufs/Makefile
++++ b/drivers/ufs/Makefile
+@@ -19,3 +19,4 @@ obj-$(CONFIG_YLP_UFS_READER) += ylp_read.o ylp_sm8850.o
+ obj-$(CONFIG_YLP_SM8850_BACKEND) += ylp_board.o ylp_resources.o ylp_link.o ylp_power.o ylp_clocks.o ylp_qmp.o
+ obj-$(CONFIG_YLP_ARMD_BOARD) += ylp_entry.o ylp_screen.o ylp_armd.o ylp_layout.o ylp_tree.o ylp_gic.o \
+ 	ylp_owner.o ylp_suppliers.o ylp_spi.o ylp_pages.o ylp_s1.o
++obj-$(CONFIG_YLP_ARMD_BOARD) += ylp_manager.o manager/board/board.o manager/ui/ui.o
+diff --git a/drivers/ufs/ylp_armd.c b/drivers/ufs/ylp_armd.c
+index f7d496866b55e39e1331eeb1bf180f08b523d361..84e39431a2ebc16272c06b52ef2f04bf4b99fdae 100644
+--- a/drivers/ufs/ylp_armd.c
++++ b/drivers/ufs/ylp_armd.c
+@@ -13,6 +13,7 @@
+ #include <linux/string.h>
+ #include <ylp_armd.h>
+ #include "ylp_native.h"
++#include "ylp_manager.h"
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+ gd_t ylp_gd __aligned(64);
+@@ -26,7 +27,6 @@ volatile int ylp_status;
+ struct selection {
+ 	u8 magic[8];
+ 	struct ylp_target target;
+-	u8 fs_uuid[16];
+ };
+ 
+ static const void *firmware;
+@@ -231,32 +231,24 @@ int ylp_armd_main(const void *fw, unsigned long size)
+ 	};
+ 	int rc;
+ 
+-	static_assert(sizeof(*s) == 188);
++	static_assert(sizeof(*s) == 64);
+ 	static_assert(CONFIG_SYS_MALLOC_LEN == HEAP_SIZE);
+ 	ylp_stage(1, "EL1 / HLOS layout");
+ 	rc = ylp_layout(fw, (ulong)fw, size);
+ 	if (rc)
+ 		return rc;
+-	/* Only the current release is sealed. Manual previous needs its
+-	 * own known-good file set, never an automatic fallback.
+-	 */
++	/* Boot choices are independent of the Android slot. */
+ 	ylp_stage(2, "Selection");
+-	if ((memcmp(s->magic, "YLP181CE", 8) && memcmp(s->magic, "YLP181CG", 8)) ||
+-	    s->target.generation != YLP_CURRENT)
++	if (memcmp(s->magic, "YLPBM001", 8) || s->target.generation != YLP_CURRENT ||
++	    s->target.preferred > 1)
+ 		return -EBADMSG;
+ 	plan.target = s->target;
+-	memcpy(plan.fs_uuid, s->fs_uuid, sizeof(plan.fs_uuid));
++	bm_logo(NULL);
+ 	firmware = fw;
+ 	firmware_size = size;
+ 	owner = ylp_owner();
+ 	if (!owner || !owner->platform || !owner->release)
+ 		return -ENOSYS;
+-	if (!memchr_inv(plan.fs_uuid, 0, sizeof(plan.fs_uuid)))
+-		return -ENODATA;
+-	/* Only a release sealed for the stopped-v1 receiver may use this
+-	 * owner. The archived CE payload has no compatible receiver. */
+-	if (memcmp(s->magic, "YLP181CG", 8))
+-		return -EPROTONOSUPPORT;
+ 	ylp_stage(3, "Driver model");
+ 	rc = prepare_dm();
+ 	if (rc)
+@@ -264,14 +256,16 @@ int ylp_armd_main(const void *fw, unsigned long size)
+ 	rc = ylp_board_read(fw, size, &plan, owner->platform);
+ 	if (rc)
+ 		return rc;
+-	if (!tree_size)
+-		return -EPROTO;
+-	ylp_stage(61, "Verified / stop HCI");
++	ylp_stage(61, "Loaded / stop HCI");
+ 	rc = ylp_board_finish_io();
+ 	if (!rc) {
+ 		ylp_stage(64, "Unmapped / release owner");
+ 		rc = owner->release(&plan);
+ 	}
++	if (!rc)
++		rc = bm_after_release(firmware);
++	if (!rc && !tree_size)
++		return -EPROTO;
+ 	if (!rc) {
+ 		ylp_stage(65, "Released / set handoff");
+ 		rc = publish_stopped();
+diff --git a/drivers/ufs/ylp_board.c b/drivers/ufs/ylp_board.c
+index 8e7a7f2a502482bbbc15bf1ae069c68e65764dfb..d0a038cb985534684aa9a88c862310fabef164c0 100644
+--- a/drivers/ufs/ylp_board.c
++++ b/drivers/ufs/ylp_board.c
+@@ -29,8 +29,14 @@ DECLARE_GLOBAL_DATA_PTR;
+ 
+ static struct ylp_host host;
+ #ifdef CONFIG_YLP_ARMD_BOARD
++#include "ylp_manager.h"
+ static bool read_complete;
+ 
++int bm_io_error(void)
++{
++	return host.error;
++}
++
+ /* Recheck the same host at the S1 write boundaries. The sequencer already
+  * matched CAP/HCS, the idle legacy queues and both stop transitions.
+  */
+@@ -282,7 +288,11 @@ int ylp_board_read(const void *hlos, size_t size, const struct ylp_load_plan *pl
+ 
+ 	if ((plan->target.generation != YLP_CURRENT &&
+ 	     plan->target.generation != YLP_PREVIOUS_MANUAL) ||
+-	    !memchr_inv(plan->target.guid, 0, 16) || !memchr_inv(plan->fs_uuid, 0, 16))
++	    !memchr_inv(plan->target.guid, 0, 16)
++#ifndef CONFIG_YLP_ARMD_BOARD
++	    || !memchr_inv(plan->fs_uuid, 0, 16)
++#endif
++	    )
+ 		return -EINVAL;
+ 
+ 	ylp_stage(4, "Resolve resources");
+diff --git a/drivers/ufs/ylp_entry.S b/drivers/ufs/ylp_entry.S
+index 34a465f083d8b21f1ff054968417ddfdfcb3c667..8d6c62eb60ec96c3e00d46ae6823dae2ff4f39b5 100644
+--- a/drivers/ufs/ylp_entry.S
++++ b/drivers/ufs/ylp_entry.S
+@@ -61,7 +61,6 @@ ylp_armd_el1:
+ 	ubfx	x5, x5, #32, #8
+ 	orr	x6, x5, x6
+ 	cbnz	x6, .Lstop
+-	ylp_tile 64
+ 	orr	x5, x1, x2
+ 	orr	x5, x5, x3
+ 	cbnz	x5, .Lstop
+@@ -73,7 +72,6 @@ ylp_armd_el1:
+ 	add	x7, x7, #1, lsl #12
+ 	cmp	x6, x7
+ 	b.ne	.Lstop
+-	ylp_tile 148
+ 	/* Keep the header loads inside the measured upper RAM bank. */
+ 	tst	x0, #7
+ 	b.ne	.Lstop
+@@ -103,7 +101,6 @@ ylp_armd_el1:
+ 	/* No C code or relocated data access before the load-base check.
+ 	 * The packed 2 MiB image already includes zeroed BSS.
+ 	 */
+-	ylp_tile 232
+ 	mov	sp, x6
+ 	adrp	x18, ylp_gd
+ 	add	x18, x18, :lo12:ylp_gd
+@@ -151,9 +148,8 @@ ylp_enter_linux:
+ 	dsb	sy
+ 	isb
+ 	/* Final guard passed. Preserve Linux x0-x3 and branch target x16.
+-	 * This marks intent to branch, not execution in the kernel.
++	 * Leave the static logo intact for native DSI takeover.
+ 	 */
+-	ylp_tile 232, 0x74ffad
+ 	br	x16
+ .Lbad_entry:
+ 	ylp_tile 232, 0xff756c
+diff --git a/drivers/ufs/ylp_manager.c b/drivers/ufs/ylp_manager.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..aae48dd38cd552bb6dffac7736452e2e40b70530
+--- /dev/null
++++ b/drivers/ufs/ylp_manager.c
+@@ -0,0 +1,347 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* YLP-W00 VB: one SCSI scan and one ownership interval for all choices. */
++#include <blk.h>
++#include <command.h>
++#include <part.h>
++#include <stdio.h>
++#include <time.h>
++#include <asm/cache.h>
++#include <linux/string.h>
++#include <asm/unaligned.h>
++#include <ylp_armd.h>
++#include "ylp_manager.h"
++#include "ylp_screen.h"
++
++enum option { LINUX_A, LINUX_B, DEFAULT, FASTBOOT, RESCUE, SHELL, REBOOT, OFF, OPTIONS };
++static struct bm_volume volumes[2];
++static struct ylp_ui_menu menu;
++static enum option destination;
++static bool rescue_failed;
++static char reply[37];
++
++void bm_logo(const char *hint)
++{
++	ylp_ui_logo(YLP_FB, hint);
++	asm volatile("dsb sy" : : : "memory");
++}
++
++static void draw(bool update)
++{
++	if (update)
++		ylp_ui_update(YLP_FB, &menu);
++	else
++		ylp_ui_draw(YLP_FB, &menu);
++	asm volatile("dsb sy" : : : "memory");
++}
++
++static int countdown(void)
++{
++	char hint[] = "Linux A in 3s   /   Volume for menu";
++	ulong start = timer_get_us();
++	int previous = 0;
++
++	for (;;) {
++		ulong elapsed = timer_get_us() - start;
++		int key, seconds;
++
++		if (elapsed >= 3000000)
++			break;
++		seconds = 3 - elapsed / 1000000;
++		if (seconds != previous) {
++			hint[6] = 'A' + menu.preferred;
++			hint[11] = '0' + seconds;
++			ylp_ui_hint(YLP_FB, hint);
++			asm volatile("dsb sy" : : : "memory");
++			previous = seconds;
++		}
++		key = bm_poll();
++		if (key < 0 || key == BM_UP || key == BM_DOWN)
++			return key;
++	}
++	ylp_ui_hint(YLP_FB, NULL);
++	asm volatile("dsb sy" : : : "memory");
++	return 0;
++}
++
++/* Only this table participates in lookup. No expansion, environment script,
++ * write path, arbitrary addresses or implicit repeat on an empty prompt.
++ */
++static int local_cmd(struct cmd_tbl *cmd, int flags, int argc, char *const argv[])
++{
++	struct ylp_manifest *m;
++	int i;
++
++	if (!strcmp(cmd->name, "exit"))
++		return 1;
++	if (!strcmp(cmd->name, "help"))
++		strcpy(reply, "version bdinfo printenv a b exit");
++	else if (!strcmp(cmd->name, "version"))
++		strcpy(reply, "YLP ARMd   /   U-Boot BM01");
++	else if (!strcmp(cmd->name, "bdinfo"))
++		strcpy(reply, "YLP-W00 VB   EL1   UFS 6 LU   GPT");
++	else if (!strcmp(cmd->name, "printenv"))
++		snprintf(reply, sizeof(reply), "default=%c delay=3 env=RAM",
++			 'A' + menu.preferred);
++	else {
++		i = cmd->name[0] == 'b';
++		m = &volumes[i].manifest;
++		snprintf(reply, sizeof(reply), "%c: %.32s", 'A' + i,
++			 volumes[i].error ?: (m->release[0] ? m->release : "Version unknown"));
++	}
++	return 0;
++}
++
++#define LOCAL(name_) { .name = name_, .maxargs = 1, .cmd = local_cmd }
++static struct cmd_tbl commands[] = {
++	LOCAL("help"), LOCAL("version"), LOCAL("bdinfo"), LOCAL("printenv"),
++	LOCAL("a"), LOCAL("b"), LOCAL("exit")
++};
++
++static int shell(void)
++{
++	static const char letters[] = "abcdefghijklmnopqrstuvwxyz";
++	const int count = ARRAY_SIZE(commands);
++	const int total = count + 2 + sizeof(letters) - 1;
++	char line[32] = {}, key[36], *argv[] = { line, NULL };
++	int cursor = 0, n = 0;
++	unsigned int i;
++
++	for (i = 0; i < 3200 * 2136; i++)
++		YLP_FB[i] = 0;
++	strcpy(reply, "Choose a command or enter letters");
++	for (;;) {
++		struct cmd_tbl *cmd;
++		int event;
++
++		if (cursor < count)
++			snprintf(key, sizeof(key), "[ %s ]", commands[cursor].name);
++		else if (cursor < count + 2)
++			strcpy(key, cursor == count ? "[ Run ]" : "[ Backspace ]");
++		else
++			snprintf(key, sizeof(key), "[ + %c ]", letters[cursor - count - 2]);
++		bm_shell_screen(line, key, reply);
++		do {
++			event = bm_poll();
++		} while (!event);
++		if (event < 0)
++			return event;
++		if (event != BM_OK) {
++			cursor = (cursor + (event == BM_UP ? total - 1 : 1)) % total;
++			continue;
++		}
++		if (cursor > count) {
++			if (cursor == count + 1) {
++				if (n)
++					n--;
++			} else if (n < sizeof(line) - 1) {
++				line[n++] = letters[cursor - count - 2];
++			}
++			line[n] = 0;
++			continue;
++		}
++		if (cursor < count)
++			strcpy(line, commands[cursor].name);
++		cmd = find_cmd_tbl(line, commands, count);
++		if (!cmd || strcmp(cmd->name, line))
++			strcpy(reply, "Unknown command. Try help");
++		else if (cmd->cmd(cmd, 0, 1, argv))
++			return 0;
++		n = 0;
++		line[0] = 0;
++	}
++}
++
++/* Independent RAM rescue ABI: Android v4, raw Image with its own DT,
++ * forced command line and built-in initramfs. Neither recovery is used.
++ * A version-independent header marker distinguishes this from a stock boot.
++ */
++static int rescue(struct blk_desc *blk, struct disk_partition *part)
++{
++	static u8 header[4096] __aligned(ARCH_DMA_MINALIGN);
++	const char marker[] = "ylp.rescue=";
++	u8 *image = (void *)YLP_IMAGE;
++	u32 bytes, sectors;
++
++	if (part->size != 24576 || part->blksz != sizeof(header) ||
++	    blk_dread(blk, part->start, 1, header) != 1)
++		return -EINVAL;
++	bytes = get_unaligned_le32(header + 8);
++	if (memcmp(header, "ANDROID!", 8) || bytes < 64 || bytes > YLP_MAX ||
++	    get_unaligned_le32(header + 12) || get_unaligned_le32(header + 20) != 1584 ||
++	    get_unaligned_le32(header + 40) != 4 ||
++	    memcmp(header + 44, marker, sizeof(marker) - 1) || !header[44 + sizeof(marker) - 1])
++		return -EBADMSG;
++	sectors = DIV_ROUND_UP(bytes, 4096);
++	if (blk_dread(blk, part->start + 1, sectors, image) != sectors)
++		return -EIO;
++	return ylp_image(image, bytes);
++}
++
++static int inspect(struct blk_desc *blk, struct disk_partition *part, int slot)
++{
++	struct bm_volume *v = &volumes[slot];
++
++	if (!v->inspected) {
++		v->inspected = true;
++		if (!part->size)
++			v->error = "Partition unavailable";
++		else if (bm_probe_volume(blk, part, v) && !v->error)
++			v->error = "Read failed";
++	}
++	menu.kernel[slot] = (struct ylp_ui_kernel) {
++		v->manifest.release, v->manifest.commit, v->manifest.built, v->error
++	};
++	return bm_io_error();
++}
++
++static int choose(void)
++{
++	const char *normal = "Select Linux A or B to boot once";
++	bool update = false, setting = false;
++	int confirm = -1;
++
++	if (!menu.status)
++		menu.status = normal;
++	for (;;) {
++		int key, row = menu.selected;
++
++		draw(update);
++		do {
++			key = bm_poll();
++		} while (!key);
++		if (key < 0)
++			return key;
++		update = false;
++		if (setting) {
++			if (key != BM_OK) {
++				menu.selected = (row + (key == BM_UP ? 2 : 1)) % 3;
++				update = true;
++			} else if (row < 2 && !volumes[row].error) {
++				menu.preferred = row;
++				return DEFAULT;
++			} else {
++				setting = false;
++				menu.status = row == DEFAULT ? normal : "Unavailable kernel";
++				menu.selected = DEFAULT;
++			}
++			continue;
++		}
++		if (key != BM_OK) {
++			menu.selected = (row + (key == BM_UP ? OPTIONS - 1 : 1)) % OPTIONS;
++			update = confirm < 0;
++			if (confirm >= 0)
++				menu.status = normal;
++			confirm = -1;
++			continue;
++		}
++		if (row == DEFAULT) {
++			menu.selected = menu.preferred;
++			menu.status = "RAM only: choose A or B. Default kernel cancels";
++			setting = true;
++		} else if (row == SHELL) {
++			int rc = shell();
++
++			if (rc)
++				return rc;
++			menu.status = normal;
++		} else if (row <= LINUX_B) {
++			if (!volumes[row].error)
++				return row;
++			menu.status = "Unavailable. Try another kernel or Rescue";
++		} else if (row == RESCUE && rescue_failed) {
++			menu.status = "Rescue unavailable. Use manual Fastboot";
++		} else if (confirm == row) {
++			return row;
++		} else {
++			confirm = row;
++			menu.status = "Power again to confirm. Volume cancels";
++		}
++	}
++}
++
++int bm_run(struct blk_desc *blk, struct disk_partition *parts,
++	   struct disk_partition *window, const struct ylp_load_plan *plan)
++{
++	bool automatic = true;
++	int selection, rc, i;
++
++	menu.preferred = plan->target.preferred;
++	menu.selected = menu.preferred;
++	for (;;) {
++		if (automatic) {
++			rc = countdown();
++			if (rc < 0)
++				return rc;
++			automatic = !rc;
++		}
++		if (automatic) {
++			selection = menu.preferred;
++		} else {
++			rc = bm_interactive();
++			if (rc)
++				return rc;
++			for (i = 0; i < 2; i++) {
++				*window = parts[i];
++				rc = inspect(blk, window, i);
++				if (rc)
++					return rc;
++			}
++			selection = choose();
++			if (selection < 0)
++				return selection;
++			bm_logo(NULL);
++			if (selection == DEFAULT) {
++				automatic = true;
++				menu.status = NULL;
++				continue;
++			}
++		}
++		destination = selection;
++		if (selection == RESCUE) {
++			*window = parts[2];
++			rc = rescue(blk, window);
++			if (!rc)
++				return 0;
++			rescue_failed = true;
++			menu.status = "Rescue unavailable. Use manual Fastboot";
++			menu.selected = FASTBOOT;
++		} else if (selection == LINUX_A || selection == LINUX_B) {
++			struct bm_volume *v = &volumes[selection];
++
++			*window = parts[selection];
++			rc = bm_load_volume(blk, window, plan);
++			if (!rc)
++				return 0;
++			v->error = "Cannot load boot files";
++			v->inspected = true;
++			menu.status = "Boot failed. Select another kernel or Rescue";
++			menu.selected = 1 - selection;
++		} else {
++			return 0;
++		}
++		/* Do not retry a failed transfer or release a faulted host. */
++		if (bm_io_error())
++			return bm_io_error();
++		automatic = false;
++	}
++}
++
++int bm_after_release(const void *fw)
++{
++	switch (destination) {
++	case LINUX_A:
++	case LINUX_B:
++		return 0;
++	case RESCUE:
++		/* B1 installs its own board DT over the original HLOS FDT. */
++		ylp_enter_linux((void *)fw, YLP_IMAGE);
++	case FASTBOOT:
++		return bm_power(BM_FASTBOOT);
++	case REBOOT:
++		return bm_power(BM_REBOOT);
++	case OFF:
++		return bm_power(BM_OFF);
++	default:
++		return -EINVAL;
++	}
++}
+diff --git a/drivers/ufs/ylp_manager.h b/drivers/ufs/ylp_manager.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b149fb94a77331aa4a48d2d00d9055a2c99ef10
+--- /dev/null
++++ b/drivers/ufs/ylp_manager.h
+@@ -0,0 +1,27 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#ifndef YLP_MANAGER_H
++#define YLP_MANAGER_H
++#include <ylp_boot.h>
++#include "manager/volume/manifest.h"
++#include "manager/board/board.h"
++#include "manager/ui/ui.h"
++
++#define YLP_FB ((volatile unsigned int *)0xfc800000UL)
++
++struct bm_volume {
++	struct ylp_manifest manifest;
++	const char *error;
++	bool inspected;
++};
++
++int bm_probe_volume(struct blk_desc *blk, struct disk_partition *part,
++		    struct bm_volume *v);
++int bm_load_volume(struct blk_desc *blk, struct disk_partition *part,
++		   const struct ylp_load_plan *plan);
++int bm_run(struct blk_desc *blk, struct disk_partition *parts,
++	   struct disk_partition *window, const struct ylp_load_plan *plan);
++int bm_io_error(void);
++int bm_after_release(const void *fw);
++void bm_logo(const char *hint);
++void bm_shell_screen(const char *line, const char *key, const char *output);
++#endif
+diff --git a/drivers/ufs/ylp_read.c b/drivers/ufs/ylp_read.c
+index 604bc0d2003a539d7920aa8a91db91e1cb6eb9a8..0067adadcfd69a39691f54a6d33696777d117e77 100644
+--- a/drivers/ufs/ylp_read.c
++++ b/drivers/ufs/ylp_read.c
+@@ -9,6 +9,10 @@
+ #include <ylp_gpt.h>
+ #include <asm/unaligned.h>
+ 
++#ifdef CONFIG_YLP_ARMD_BOARD
++#include "ylp_manager.h"
++#endif
++
+ static struct udevice *active;
+ static struct disk_partition volume;
+ static enum { CLOSED, SCAN, TABLES, FILES } phase;
+@@ -81,6 +85,18 @@ static int read_bus(struct udevice *bus, const struct ylp_load_plan *plan)
+ 
+ 	ylp_stage(54, "Primary GPT");
+ 	phase = TABLES;
++#ifdef CONFIG_YLP_ARMD_BOARD
++	{
++		struct disk_partition parts[3] = {};
++
++		rc = ylp_find_boot_set(lus, parts, &plan->target);
++		if (rc)
++			return rc;
++		ylp_stage(55, "Boot manager");
++		phase = FILES;
++		return bm_run(lus[4], parts, &volume, plan);
++	}
++#else
+ #ifdef CONFIG_YLP_SM8850_BACKEND
+ 	rc = ylp_find_recovery(lus, &volume, &plan->target);
+ #else
+@@ -91,6 +107,7 @@ static int read_bus(struct udevice *bus, const struct ylp_load_plan *plan)
+ 	ylp_stage(55, "recovery_a ext4");
+ 	phase = FILES;
+ 	return ylp_read_volume(lus[4], &volume, plan);
++#endif
+ }
+ 
+ static int load_once(struct udevice *bus, const struct ylp_load_plan *plan)
+diff --git a/drivers/ufs/ylp_screen.c b/drivers/ufs/ylp_screen.c
+index 88c22bf1b14bfac8cf4ca093fb35e45c7c79b694..c401aac96f689da7859c5f65753fda71f6c35b26 100644
+--- a/drivers/ufs/ylp_screen.c
++++ b/drivers/ufs/ylp_screen.c
+@@ -32,13 +32,13 @@ _Static_assert(Y(ROWS) + CH < 1960 && 1960 + CH <= HEIGHT, "screen height");
+ _Static_assert(WIDTH * HEIGHT * 4 == 0x1a13000, "simple-framebuffer size");
+ 
+ volatile unsigned int ylp_last_stage;
+-static int stopped;
++static int stopped, prompt;
+ 
+ static void paint(unsigned int x, unsigned int y, const char *text, unsigned int color)
+ {
+ 	unsigned int i, dx, dy;
+ 
+-	if (x > WIDTH - CW || y > HEIGHT - CH)
++	if ((!stopped && !prompt) || x > WIDTH - CW || y > HEIGHT - CH)
+ 		return;
+ 	for (i = 0; i < LIMIT && text[i] && x <= WIDTH - CW; i++, x += CW) {
+ 		const unsigned char *glyph = video_fontdata_8x16 + (unsigned char)text[i] * 16;
+@@ -301,7 +301,7 @@ void ylp_stage(unsigned int id, const char *name)
+ 		return;
+ 	elapsed(id);
+ 	if (!prev)
+-		paint(344, 56, "YLP D17  ARMd / U-Boot   ms", CYAN);
++		paint(344, 56, "YLP DEV  ARMd / U-Boot   ms", CYAN);
+ 	if (prev && prev <= ROWS * COLS)
+ 		paint(X(prev), Y(prev), "+", GREEN);
+ 	ylp_last_stage = id;
+@@ -606,3 +606,26 @@ void ylp_scsi_error(const struct ylp_scsi_trace *t)
+ 	}
+ 	commit();
+ }
++
++#include "ylp_manager.h"
++
++/* Local prompt on the inherited scanout. Never enable a serial console. */
++void bm_shell_screen(const char *line, const char *key, const char *output)
++{
++	static const char blank[] = "                                    ";
++	prompt = 1;
++
++	paint(740, 628, "U-Boot   /   YLP Linux", CYAN);
++	paint(740, 728, "Local read-only commands", FG);
++	paint(740, 840, "=>", GREEN);
++	paint(812, 840, blank, FG);
++	paint(812, 840, line, FG);
++	paint(740, 948, blank, FG);
++	paint(740, 948, key, CYAN);
++	paint(740, 1084, blank, FG);
++	paint(740, 1084, output, FG);
++	paint(740, 1328, "Volume +/-  Cycle    Power  Select", FG);
++	paint(740, 1408, "Run or edit a command. Exit: menu", FG);
++	prompt = 0;
++	commit();
++}
+diff --git a/drivers/ufs/ylp_volume.c b/drivers/ufs/ylp_volume.c
+index 25979c0d10cd3deef8b8b61c92cff545875e331c..4876a120343c1f120c54c8db5e72a1905f375250 100644
+--- a/drivers/ufs/ylp_volume.c
++++ b/drivers/ufs/ylp_volume.c
+@@ -9,6 +9,9 @@
+ #include <asm/cache.h>
+ #include <linux/string.h>
+ #include <u-boot/sha256.h>
++#ifdef CONFIG_YLP_ARMD_BOARD
++#include "ylp_manager.h"
++#endif
+ 
+ static u8 sector[4096] __aligned(ARCH_DMA_MINALIGN);
+ 
+@@ -24,7 +27,95 @@ static int clean_ext4(struct blk_desc *blk, struct disk_partition *part,
+ 	return sb16[28] == EXT2_MAGIC && sb16[29] == 1 &&
+ 		sb[1] == part->size && sb[6] == 2 && sb16[44] == 256 &&
+ 		sb[23] == 0 && sb[24] == 0x42 && sb[25] == 3 &&
+-		!memcmp(sb + 26, id, 16);
++		(!id || !memcmp(sb + 26, id, 16));
++}
++
++#ifdef CONFIG_YLP_ARMD_BOARD
++static const char *const paths[] = {
++	"/Image", "/board.dtb", "/initramfs.cpio.gz", "/cmdline"
++};
++
++/* Keep the inode length wide until it fits the reserved destination. */
++static int read_bounded(struct blk_desc *blk, struct disk_partition *part,
++			const char *path, void *dst, u32 cap, u32 *size)
++{
++	loff_t bytes, got;
++	int rc = -EBADMSG;
++
++	if (ext4fs_probe(blk, part))
++		return -EIO;
++	if (!ext4fs_open(path, &bytes) && !ext4fs_file->inode.size_high &&
++	    bytes > 0 && bytes <= cap &&
++	    !ext4fs_read(dst, 0, bytes, &got) && got == bytes) {
++		*size = bytes;
++		rc = 0;
++	}
++	ext4fs_close();
++	return rc;
++}
++
++/* The menu alone looks at the manifest. Absence, parse errors and old
++ * formats all mean "Version unknown". The host latches transport faults.
++ */
++static bool readable(struct blk_desc *blk, struct disk_partition *part)
++{
++	return blk->blksz == sizeof(sector) && part->blksz == sizeof(sector) &&
++	       part->size == 16384 && clean_ext4(blk, part, NULL);
++}
++
++int bm_probe_volume(struct blk_desc *blk, struct disk_partition *part,
++		    struct bm_volume *v)
++{
++	static char raw[YLP_MANIFEST_MAX] __aligned(ARCH_DMA_MINALIGN);
++	u32 size;
++
++	if (!readable(blk, part)) {
++		v->error = "Invalid ext4";
++		return -EINVAL;
++	}
++	if (!read_bounded(blk, part, YLP_MANIFEST_PATH, raw, sizeof(raw), &size))
++		ylp_manifest_parse(raw, size, &v->manifest);
++	return 0;
++}
++
++int bm_load_volume(struct blk_desc *blk, struct disk_partition *part,
++		   const struct ylp_load_plan *plan)
++{
++	static char args[1536] __aligned(ARCH_DMA_MINALIGN);
++	u32 sizes[ARRAY_SIZE(paths)], n;
++	unsigned int i;
++
++	if (!plan || !plan->finish || !readable(blk, part))
++		return -EINVAL;
++	for (i = 0; i < ARRAY_SIZE(paths); i++) {
++		void *dst = i == 3 ? args : (void *)plan->addr[i];
++		u32 cap = i == 3 ? sizeof(args) : plan->limit[i];
++		int rc;
++
++		ylp_stage(56 + i, paths[i]);
++		rc = read_bounded(blk, part, paths[i], dst, cap, &sizes[i]);
++		if (rc)
++			return rc;
++		ylp_read_done(56 + i);
++	}
++	if (sizes[2] < 18 || memcmp((void *)plan->addr[2], "\x1f\x8b\x08", 3))
++		return -EBADMSG;
++	n = sizes[3];
++	if (args[n - 1] == '\n')
++		n--;
++	if (!n || n >= sizeof(args) || memchr(args, '\n', n) ||
++	    memchr(args, '\r', n) || memchr(args, 0, n))
++		return -EINVAL;
++	args[n] = 0;
++	return plan->finish(plan->target.generation, sizes, args);
++}
++#else
++static int verified(const void *data, u32 size, const u8 *expected)
++{
++	u8 digest[32];
++
++	sha256_csum_wd(data, size, digest, CHUNKSZ_SHA256);
++	return !memcmp(digest, expected, sizeof(digest));
+ }
+ 
+ struct file_record {
+@@ -54,14 +145,6 @@ static int exact(struct blk_desc *blk, struct disk_partition *part,
+ 	return rc;
+ }
+ 
+-static int verified(const void *data, u32 size, const u8 *expected)
+-{
+-	u8 digest[32];
+-
+-	sha256_csum_wd(data, size, digest, CHUNKSZ_SHA256);
+-	return !memcmp(digest, expected, sizeof(digest));
+-}
+-
+ #ifndef CONFIG_YLP_SM8850_BACKEND
+ /* Neither paths nor addresses are selected by the contents of the disk. */
+ static int load_slot(struct blk_desc *blk, struct disk_partition *part,
+@@ -142,9 +225,11 @@ int ylp_read_volume(struct blk_desc *blk, struct disk_partition *part,
+ 	u8 pref[ARCH_DMA_MINALIGN] __aligned(ARCH_DMA_MINALIGN);
+ #endif
+ 
++	const u8 *id = plan ? plan->fs_uuid : NULL;
++
+ 	if (!plan || !plan->finish || blk->blksz != sizeof(sector) ||
+ 	    part->blksz != sizeof(sector) || part->size != 16384 ||
+-	    !clean_ext4(blk, part, plan->fs_uuid)) {
++	    !clean_ext4(blk, part, id)) {
+ 		puts("YLP STOP ext4\n");
+ 		return -EINVAL;
+ 	}
+@@ -164,3 +249,4 @@ int ylp_read_volume(struct blk_desc *blk, struct disk_partition *part,
+ 	return load_slot(blk, part, false, plan);
+ #endif
+ }
++#endif /* CONFIG_YLP_ARMD_BOARD */
+diff --git a/include/ylp_boot.h b/include/ylp_boot.h
+index e2f2fcce754838e4a1d8c91db74c0926d119c294..00b441635d4438d126ea529fb041b1a2390b8942 100644
+--- a/include/ylp_boot.h
++++ b/include/ylp_boot.h
+@@ -12,16 +12,22 @@ struct udevice;
+ 
+ /* Board targets are selected by the caller, never by disk metadata.
+  * GPT GUID is the raw 16-byte on-disk unique partition GUID (not type).
+- * The four records come from one trusted release: Image, board.dtb,
+- * initramfs.cpio.gz, cmdline. No cross-volume fallback.
++ * Development ARMd selects one volume and discovers the lengths there.
+  */
+ enum ylp_generation { YLP_CURRENT, YLP_PREVIOUS_MANUAL };
+ 
+ struct ylp_target {
+ 	enum ylp_generation generation;
+ 	u8 guid[16];
++#ifdef CONFIG_YLP_ARMD_BOARD
++	u8 backup_guid[16];
++	u8 rescue_guid[16];
++	u32 preferred;
++#endif
++#ifndef CONFIG_YLP_ARMD_BOARD
+ 	u32 bytes[4];
+ 	u8 sha256[4][32];
++#endif
+ };
+ 
+ /* Trusted caller reserves disjoint, DMA-safe ranges for Image, DTB, initramfs.
+@@ -31,7 +37,9 @@ struct ylp_target {
+ struct ylp_load_plan {
+ 	ulong addr[3];
+ 	u32 limit[3];
++#ifndef CONFIG_YLP_ARMD_BOARD
+ 	u8 fs_uuid[16];
++#endif
+ #ifdef CONFIG_YLP_SM8850_BACKEND
+ 	struct ylp_target target;
+ 	int (*finish)(enum ylp_generation generation, const u32 sizes[3],
+diff --git a/include/ylp_gpt.h b/include/ylp_gpt.h
+index 26b1033f8124f525c0aa2d140aeaefe3be2e3fcc..273bd1da4e2d8f0e32e81781c41b0c4748a27610 100644
+--- a/include/ylp_gpt.h
++++ b/include/ylp_gpt.h
+@@ -10,6 +10,11 @@ struct disk_partition;
+ 
+ bool ylp_gpt_extent(unsigned int lu, u32 start, u32 blocks);
+ 
++#ifdef CONFIG_YLP_ARMD_BOARD
++int ylp_find_boot_set(struct blk_desc *lus[6], struct disk_partition *parts,
++		      const struct ylp_target *target);
++#endif
++
+ /* Caller supplies verified LUs in numeric order. Publish part on success only. */
+ int ylp_find_recovery(struct blk_desc *lus[6], struct disk_partition *part,
+ 		      const struct ylp_target *target);

@@ -23,8 +23,11 @@ notices, copyright lines and SPDX identifiers with each file.
   terms, including GPL-2.0-only and GPL-2.0-or-later where marked. See the
   upstream [COPYING](https://github.com/u-boot/u-boot/blob/e82ab63cb18f9abefde245ac9757e112749dcabf/COPYING)
   and [Licenses](https://github.com/u-boot/u-boot/tree/e82ab63cb18f9abefde245ac9757e112749dcabf/Licenses).
-  The shell scripts and host read test specify GPL-2.0-only. The U-Boot
-  shell expression, configuration and manifests describe the build.
+  The manager sources, glyph generator, host tests and scripts specify
+  GPL-2.0-only. The build derives the display glyphs from Inter 4.1,
+  copyright 2016 The Inter Project Authors. Keep its [SIL Open Font
+  License 1.1](u-boot/manager/ui/Inter-OFL.txt) with the generated glyphs.
+  The shell expression, configuration and manifests describe the build.
 * **pogo/** — GPL-2.0-only as marked in the Python sources.
 * **tools/** — The preparation, build, DT check and test scripts specify
   GPL-2.0-only. The diagnostic helper has no separate license declaration.

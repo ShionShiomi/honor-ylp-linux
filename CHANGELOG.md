@@ -30,6 +30,10 @@ results are identified separately in the hardware document.
 
 ## 2026-12-26
 
+- Publish the [BM01 U-Boot manager](u-boot/README.md), button-driven
+  Linux A/B selection, an optional [volume manifest](docs/boot-layout.md#optional-volume-manifest)
+  and a reproducible host menu preview. The integrated device booted
+  default A and passed basic menu interaction checks.
 - Connect three-microphone speech processing to ordinary internal microphone
   recordings through a [passive PipeWire filter](docs/build.md#automatic-microphone-processing).
   The host replay covers automatic start and stop. The earlier tablet test
@@ -90,6 +94,7 @@ Earlier development and exact per-subsystem changes are recorded in
 
 ## 中文索引
 
+- 12 月 26 日发布 [BM01 启动管理器](docs/boot-layout.zh-CN.md#bm01-菜单)、版本清单和主机菜单预览。集成版默认 A 启动和菜单基本交互实测通过。
 - 12 月 26 日增加[三麦自动录音处理](docs/build.md#automatic-microphone-processing)。主机已验证自动启停，平板实测仍限手动录音。
 - 12 月 26 日合入三摄、三麦、扬声器 V9、亮屏优化和 DP 外接显示相关适配。各项[实测范围](docs/zh-CN.md#2026-12-26-更新)分开记录，DP 和联合构建待实机验收。
 - 12 月 25 日：补充中英文启动链、分区与镜像格式。

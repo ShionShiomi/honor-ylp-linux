@@ -3,3 +3,4 @@
 0003-ylp-sm8850-ufs-host.patch
 0004-ylp-dma-and-irq-lifecycle.patch
 0005-ylp-arm64-entry-and-fdt.patch
+0006-ylp-boot-manager.patch

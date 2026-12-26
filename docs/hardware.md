@@ -13,7 +13,7 @@ and userspace. The [source guide](sources.md) identifies what is public.
 
 | Area | Observed on the integrated device | Remaining limits |
 | --- | --- | --- |
-| Boot and storage | NixOS from UFS; MCQ and post-suspend storage recovery. | Public preview is not a deployable boot image; separate public U-Boot ELF not boot-tested. |
+| Boot and storage | [BM01](#bm01-boot-manager) booted NixOS from UFS. MCQ and post-suspend storage recovery demonstrated. | Linux B, B2 rescue and menu power actions await device tests. |
 | Display and GPU | Native dual-DSI 3200 × 2136 at 120/165 Hz and hardware-accelerated Wayland. | [165 Hz fix](#165-hz-peak-bandwidth) followed by no further artifacts reported in daily use; root cause and long-term reliability not established. |
 | Touch and Pogo | Touchscreen, keyboard and touchpad work. The live keymap now maps the Pogo Esc scan to Escape and preserves Back. | Physical Esc after the remap and Android app delivery await testing. Pen pressure and hover are unsupported. |
 | Wi-Fi, Bluetooth and sensors | Wireless traffic, Bluetooth and motion/light sensing demonstrated. | Reconnection and automatic brightness not fully validated; desktop auto-rotation not implemented. |
@@ -24,6 +24,25 @@ and userspace. The [source guide](sources.md) identifies what is public.
 | [Android apps and video](#screen-on-power-and-video) | Droidloom ran on the tablet. A temporary Codec2 build delivered HEVC 8-bit and 10-bit frames matching reference samples. | Surface output, HDR, application decoder selection and net power savings remain unverified. |
 | [Cameras](#cameras) | Three RAW streams tested separately, main autofocus, CPU software ISP and PipeWire. GNOME Snapshot previewed the front camera. | Flash disabled. Uncalibrated ISP. No saved-photo, image-quality or long-run test. |
 | Backlight efficiency | Manual brightness and [Medium CABL](integration.md#optional-desktop-sources) demonstrated. | Savings vary with content. Brightness restoration across different saved levels needs further testing. |
+
+### BM01 boot manager
+
+The integrated `boot_a` package booted the existing Linux A volume to the
+NixOS desktop and SSH. The owner saw the YLP logo and countdown, then
+confirmed [menu entry, navigation and Power selection](boot-layout.md#bm01-menu)
+in a separate check. The selected item and the two volume directions were
+not recorded individually. Linux kept the static logo during display
+handoff. No separate splash service was installed.
+
+The Android A success flag stayed set and the GPT was unchanged. Both boot
+partitions matched their intended contents on readback. This check did not
+include starting the B2 rescue system in `boot_b`. The observed return to
+bootloader Fastboot came from Linux. The menu's Fastboot, reboot, power off,
+local shell, Linux B and rescue paths have only offline coverage.
+
+The [public ELF](../u-boot/README.md#revisions-and-evidence) matched the
+one used for the integrated package after stripping debug information.
+The public build omits the device-specific packaging.
 
 ### Combined candidate checked offline
 

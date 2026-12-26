@@ -20,6 +20,9 @@ for the integrated system and how the artifacts relate to one another.
 These results come from several NixOS builds on one YLP-W00 VB.
 **The combined build has only been checked offline.**
 
+- The integrated [BM01 boot manager](docs/hardware.md#bm01-boot-manager)
+  booted Linux A to the desktop. The owner confirmed menu navigation
+  and selection with the tablet buttons.
 - Native UFS boot, MCQ and hardware-accelerated Wayland at 3200 × 2136,
   120/165 Hz.
 - Touch, Pogo keyboard and touchpad, wireless and hardware video decoding.
@@ -56,7 +59,7 @@ the test conditions, open issues and details of each build.
 | Camera and audio | [Build the optional profile](docs/build.md#joint-camera-and-audio-checks) or test [media components](nixos/media/) on the host. These include the camera utility, three-microphone processing, the V9 speaker filter and MM3/MM5 topology source. |
 | Desktop power management | [Optional NixOS sources](nixos/desktop/) use standard systemd suspend with a single `freeze` target. The separate [PCM40 sleep client](kernel/pcm40/) requires the integrated sound card driver. The minimal example leaves both disabled. |
 | Android container prerequisites | The [optional ARM64 profile](docs/build.md#droidloom-on-arm64) includes Binder, PSI, DMA-BUF heaps, filesystem and network prerequisites. |
-| U-Boot | [Five patches](u-boot/README.md) reproduce 68 port files. The board ELF links and the in-memory read test passes. The tablet uses a separate integration. |
+| U-Boot | [Build BM01 and preview the menu](u-boot/README.md). The six patches and board sources reproduce the AArch64 ELF after removing debug information. Device-specific packaging is separate. |
 
 ## Start here
 
@@ -76,7 +79,7 @@ the test conditions, open issues and details of each build.
 | --- | --- |
 | [board](board/) | Base DTS, PMIC and PHY wiring, optional radio, audio, camera and DisplayPort fragments |
 | [kernel](kernel/) | [Ordered patches](kernel/series), preview configuration, [source checksums](kernel/files.sha256) and [credits](kernel/CREDITS) |
-| [u-boot](u-boot/) | Board patches, defconfig, AArch64 ELF build and mock read test |
+| [u-boot](u-boot/) | BM01 source, board defconfig, AArch64 build, menu preview and host tests |
 | [pogo](pogo/) | UART relay client, UHID keyboard and touchpad, cover and display handling |
 | [nixos](nixos/) | Minimal stage 2, optional desktop modules, USB handoff and offline tests |
 | [tools](tools/) | Source preparation, builds, DT wiring checks, mock tests and optional diagnostics |

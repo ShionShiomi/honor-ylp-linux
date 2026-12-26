@@ -1,22 +1,43 @@
-# U-Boot for YLP-W00 VB
+# BM01 boot manager for YLP-W00 VB
 
-[Linux and NixOS overview](../README.md) · [中文导览](../docs/zh-CN.md) · [Boot and partition formats](../docs/boot-layout.md) · [Licensing](../LICENSE.md)
+[Project overview](../README.md) · [中文版使用说明](../docs/boot-layout.zh-CN.md#bm01-菜单) · [Boot layout](../docs/boot-layout.md) · [Hardware results](../docs/hardware.md#bm01-boot-manager) · [Licensing](../LICENSE.md)
 
-This directory contains the **source port** for the HONOR MagicPad 3 Pro
-(SM8850P). It builds an AArch64 U-Boot ELF for the tablet's EL1 handoff.
-The board code handles clocks, regulators, interconnects, UFS reads,
-interrupts, DMA shutdown and the device tree passed to Linux.
+BM01 runs in the ARM64 EL1 guest on the HONOR MagicPad 3 Pro (SM8850P).
+It shows the YLP logo, counts down for three seconds and boots the
+selected Linux volume. Press a volume key during the countdown to open
+the [menu](../docs/boot-layout.md#bm01-menu). Move with the volume keys
+and press and release Power to confirm.
 
-**Build and inspect offline.** The ELF alone cannot boot a tablet. The
-device-specific control tree, selection data, firmware, packaging and
-installation tools are outside this export. The public Linux base DTB
-does not provide the U-Boot control tree.
+- **Linux A and B** load one complete file set from `recovery_a` or
+  `recovery_b`. The Android slot stays unchanged. **Default kernel**
+  restarts the countdown with a RAM-only choice. A reboot restores the
+  packaged default, A on the tested device.
+- **Version information** comes from an optional
+  [`/ylp.manifest`](../docs/boot-layout.md#optional-volume-manifest).
+  An absent or malformed manifest gives **Version unknown**. Automatic
+  boot skips the manifest. BM01 checks the partition mapping, ext4
+  layout, read lengths, image format and memory bounds. It does not pin
+  a Linux version or compare payload digests. Keep each kernel paired
+  with its DTB, initramfs, command line, modules and NixOS generation.
+- **Rescue** loads the independent RAM system from `boot_b`. **Fastboot**
+  requests the existing firmware bootloader. Both actions, reboot and
+  power off need a second confirmation.
+- **U-Boot Shell** uses a local command table and the same buttons.
+  It accepts `help`, `version`, `bdinfo`, `printenv`, `a`, `b` and `exit`.
+  The last command returns to the menu. The generic command line, scripts,
+  network access, USB Fastboot and filesystem writes remain disabled.
 
-## Reproduce the build
+**Build and inspect offline.** The output is an AArch64 ELF. A complete
+installation also needs the board control tree, a device-specific selection
+record, ARMd packaging and compatible operating system inputs. Those
+artifacts, rescue images and installation tools are outside this export.
+The public Linux DTB serves a different purpose from the control tree.
 
-Start in the repository root on x86-64 Linux with Git and Nix. Use the
-[U-Boot shell](shell.nix) for its AArch64 cross compiler. It shares the
-project's Nixpkgs pin with the Linux build.
+## Build and preview
+
+Start at the repository root on x86-64 Linux with Git and Nix. If you
+already have a Git checkout containing [the pinned commit](upstream),
+pass its path to `prepare.sh` and skip the init and fetch commands.
 
 ```sh
 nix-shell --pure u-boot/shell.nix
@@ -25,59 +46,68 @@ git init -q "$work/upstream"
 git -C "$work/upstream" fetch --depth=1 https://github.com/u-boot/u-boot.git \
   "$(cat u-boot/upstream)"
 u-boot/prepare.sh "$work/upstream" "$work/src"
-u-boot/test.sh "$work/src"
+u-boot/test.sh "$work/src" "$work/menu.ppm"
 u-boot/build.sh "$work/src" "$work/obj"
 ```
 
-An existing Git repository containing [the pinned commit](upstream) also
-works. Give [prepare.sh](prepare.sh) a fresh destination outside any
-checkout. It archives the commit without changing the input checkout,
-applies the [five patches](series), adds the [board defconfig](configs/ylp_w00_defconfig)
-and verifies [69 file digests](files.sha256).
+[prepare.sh](prepare.sh) archives the upstream tree outside the checkout,
+applies the [six patches](series), copies the board sources and
+[defconfig](configs/ylp_w00_defconfig), then generates the glyphs. It
+checks [80 digests](files.sha256) covering 71 patched files, seven
+manager sources, the generated header and the defconfig.
 
-[build.sh](build.sh) configures a dedicated output directory, checks the
-board options, links `"$work/obj/u-boot"` and checks the architecture,
-required functions and unresolved symbols. A successful run prints
-`Verified YLP-W00 AArch64 ELF`. Debug information can include local build
-paths, so compare the source manifest and resolved configuration first.
+[test.sh](test.sh) runs entirely on the host. Its optional second argument
+creates a new 3200 × 2136 PPM preview with example metadata on A and
+a legacy volume on B. Omit it to run the tests without saving a picture.
+
+| Host test | Coverage |
+| --- | --- |
+| [Block reads](read-test.c) | Aligned, partial and split reads, transfer errors and retry on an in-memory disk |
+| [Manifest and buttons](manager-test.c) | Valid and malformed metadata, key debounce, watchdog timing, Fastboot reason readback and single power requests with simulated hardware |
+| [Display](ui-test.c) | Incremental menu updates, countdown and static handoff compared against full redraws in memory |
+
+[build.sh](build.sh) verifies the sources again, configures the board,
+links `$work/obj/u-boot` and checks the architecture, required functions,
+excluded paths and unresolved symbols. Look for
+`Verified YLP-W00 AArch64 ELF`. To compare builds without local debug paths,
+run the following in the same shell.
+
+```sh
+llvm-objcopy --strip-debug "$work/obj/u-boot" "$work/compare.elf"
+sha256sum "$work/obj/.config" "$work/compare.elf"
+```
 
 ## Source map
 
-| Patch | Purpose |
+| Source | Purpose |
 | --- | --- |
-| [0001](patches/0001-ylp-volume-and-ufs.patch) | Read the selected volume through the block, SCSI and ext4 layers. Keep the virtual PCI UFS test command separate from the board configuration. |
-| [0002](patches/0002-ylp-power-and-clock-providers.patch) | Supply RPMh votes, clocks, regulators, power domains, reset and interconnects. |
-| [0003](patches/0003-ylp-sm8850-ufs-host.patch) | Bring up the SM8850 UFS controller and PHY, handle completion and read the boot files. |
-| [0004](patches/0004-ylp-dma-and-irq-lifecycle.patch) | Manage translated DMA, interrupt state, quiescence and cleanup. |
-| [0005](patches/0005-ylp-arm64-entry-and-fdt.patch) | Preserve the incoming ARM64 context, check the memory layout, compose the FDT and hand off to Linux. |
+| [0001](patches/0001-ylp-volume-and-ufs.patch) | Block, SCSI and ext4 reads and the original volume interface |
+| [0002](patches/0002-ylp-power-and-clock-providers.patch) | RPMh votes, clocks, regulators, power domains, reset and interconnects |
+| [0003](patches/0003-ylp-sm8850-ufs-host.patch) | UFS controller and PHY initialization, completion and file reads |
+| [0004](patches/0004-ylp-dma-and-irq-lifecycle.patch) | Translated DMA, interrupt state, quiescence and cleanup |
+| [0005](patches/0005-ylp-arm64-entry-and-fdt.patch) | ARM64 entry, memory layout, FDT composition and Linux handoff |
+| [0006](patches/0006-ylp-boot-manager.patch) | BM01 native loader, volume selection, failure handling, rescue and local shell |
+| [Board](manager/board/board.c) · [Manifest](manager/volume/manifest.h) | Button and power handling, bounded metadata parser |
+| [Renderer](manager/ui/ui.c) · [Glyph generator](manager/ui/glyphs.c) | Inherited XRGB8888 framebuffer and host-generated [Inter 4.1](manager/ui/Inter-OFL.txt) glyphs |
 
-Apply the whole series in order. The native profile checks the selected
-volume and expected file digests. It excludes the QEMU command, the
-interactive shell and ext4 writes. The private development loader used
-in the later integrated Linux tests has a different volume contract.
-This source release keeps the original validation path.
+Apply the entire series. Patch 0006 replaces the original native
+selection format with a 64-byte `YLPBM001` record. Earlier selection
+records are incompatible. The hardware-specific record stays outside
+the source tree.
 
-## Revisions and verification
+## Revisions and evidence
 
-| Item | Value |
+| Input or result | Revision or SHA-256 |
 | --- | --- |
-| [Upstream U-Boot](https://github.com/u-boot/u-boot/tree/e82ab63cb18f9abefde245ac9757e112749dcabf) | `e82ab63cb18f9abefde245ac9757e112749dcabf`, version string `2027.01-rc3` |
-| Port source before deployment changes | `a9902cf8f9b46121493b4074adbbad322e64377a` |
-| Resolved `.config` SHA-256 | `9a21a133a5968748c6df8a3beae0f7cc163d872d5d37e2054ef3fcbd235e72e7` |
+| [Upstream U-Boot](https://github.com/u-boot/u-boot/tree/e82ab63cb18f9abefde245ac9757e112749dcabf) | `e82ab63cb18f9abefde245ac9757e112749dcabf` (2027.01-rc3) |
+| BM01 port source | `c7f6ed439b32d31369529df3f8bdadebf9ce1caf` |
+| Integration source at export | `e6393b6f697aa7631f2a812c94b34395dbc4144a` |
+| Resolved configuration | `9a21a133a5968748c6df8a3beae0f7cc163d872d5d37e2054ef3fcbd235e72e7` |
+| ELF after `llvm-objcopy --strip-debug` | `4188bd4d4c8bf78eb62a6b3da54342b5fda5aac5fd7768c6c49a54d9ea9597be` |
 
-The upstream Git tree was checked against the original base. All 68
-changed code files matched the port after replay. The original planning
-note was left out. The added defconfig reproduced the archived build
-configuration. The ELF built from the patches and the ELF rebuilt from
-the port matched byte for byte after removing debug information.
-
-[The read test](read-test.c) compiles `fs_devread()` from the prepared
-sources against an in-memory block device. It checks data on aligned,
-partial and cross-block reads. The original base reported success after
-a failed 128-byte request. The port reports the error, stops at each
-failed transfer of a split read and accepts a subsequent retry. No
-physical device or disk image is used.
-
-The checks establish source replay, linking and host-side read behavior.
-The [integrated tablet results](../docs/hardware.md) apply to the separate
-deployed system. This public ELF has no on-device or QEMU boot result.
+The port and integration commits identify source snapshots in separate
+repositories. Only the upstream commit is needed for replay. After debug
+information was removed, the public ELF matched the ELF used to package
+the integrated BM01 byte for byte. The tablet ran the integrated package.
+See [what ran on the tablet](../docs/hardware.md#bm01-boot-manager) for
+the exact acceptance scope.

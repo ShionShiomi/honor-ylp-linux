@@ -2,94 +2,146 @@
 
 [中文说明](boot-layout.zh-CN.md) · [Overview](../README.md) · [Build](build.md) · [U-Boot source port](../u-boot/README.md)
 
-This describes the integrated YLP-W00 VB (SM8850P) NixOS system as of
-2026-12-25. It is an architecture and image-format reference, **not an
-installation or flashing procedure**. The public repository is a source
-preview. Its kernel, DTB, U-Boot ELF and minimal NixOS example are not a
-complete deployable tablet image. The deployed boot integration, stage 1,
-private firmware/calibration and desktop closure are not supplied here.
+This reference covers the YLP-W00 VB (SM8850P) NixOS integration tested on
+2026-12-26. The [public BM01 build](../u-boot/README.md) produces a U-Boot
+ELF for offline inspection. The tablet test used a separately packaged
+loader with its board control tree and selection record. The package,
+stage 1, private firmware and calibration, rescue images and desktop
+closure remain outside this release.
 
 ## Normal boot
 
 ```text
-Stock boot firmware (ABL / existing EFISP; Gunyah retained)
-  -> boot_a: board-specific ARMd + U-Boot development loader
-     (Android boot image v4 carrier; execution in the ARM64 EL1 guest)
-  -> recovery_a: raw ext4 boot volume, read by U-Boot's own UFS driver
+Stock firmware (ABL → EFISP with Gunyah retained)
+  -> boot_a: ARMd + U-Boot boot manager BM01 in the ARM64 EL1 guest
+  -> recovery_a (default) or recovery_b: one ext4 volume read over UFS
      /Image                 ARM64 Linux kernel
      /board.dtb             matching Linux board description
      /initramfs.cpio.gz     matching external early userspace
-     /cmdline               matching Linux boot parameters
-  -> Linux: uses its own UFS driver; early userspace runs from RAM
-  -> userdata: ext4 root volume, YLP-ROOTFS
-     switch_root to the prepared NixOS system generation -> systemd / desktop
+     /cmdline               Linux parameters and NixOS generation
+  -> Linux: own UFS driver and early userspace in RAM
+  -> userdata: persistent ext4 root, YLP-ROOTFS
+     switch_root to the selected NixOS generation → systemd → desktop
 ```
 
-The deployed development loader (DEV19) was verified with an ext4 boot volume
-and a persistent NixOS root. Routine kernel updates replace that boot volume
-without replacing the loader or reinstalling the root filesystem. The
-U-Boot control DT describes resources for the loader; the Linux board DTB
-and runtime firmware memory information are composed for the kernel.
-They are not interchangeable. U-Boot reads and hands off; it is not a
-second running Linux, and the chain does not use kexec or GRUB.
+Both Linux choices load all four files from a single volume. A kernel
+update can leave the loader and root filesystem in place if the matching
+modules and NixOS generation are available. U-Boot uses its own control
+tree, combines the selected Linux DTB with runtime firmware memory data,
+releases UFS and hands control directly to Linux without kexec or GRUB.
 
-The [public U-Boot port](../u-boot/README.md) establishes source replay,
-linking and host-side read behavior. It is not the deployed DEV19 package
-and **the public U-Boot ELF has not been boot-tested on a tablet**.
+## BM01 menu
+
+BM01 shows the YLP logo on a black 3200 × 2136 screen. After storage
+discovery it counts down for three seconds. Linux inherits the static
+logo when the countdown clears. The tested system uses no separate Linux
+splash player.
+
+Press a volume key during the countdown to open the menu. Release it,
+use the volume keys to move, then press and release Power to select.
+Volume Down cycles through all entries. Volume Up depends on the pin
+configuration left by firmware. Touch and keyboards are inactive here.
+
+| Choice | Effect |
+| --- | --- |
+| Linux A / Linux B | Boot `recovery_a` or `recovery_b` once. The Android firmware slot stays unchanged. |
+| Default kernel | Choose A or B to change the `DEFAULT` marker in RAM and restart the countdown. Choose **Default kernel** again to cancel. Reboot restores the packaged default (A on the tested tablet). |
+| Fastboot | Request the existing ABL/EFISP bootloader Fastboot path. BM01 runs no USB Fastboot service. |
+| Rescue | Load the independent RAM rescue from `boot_b` without switching firmware slots. |
+| U-Boot Shell | Use the buttons to run local read-only commands. `a` and `b` report volume information. `exit` returns to the menu. |
+| Reboot / Power off | Request a reset or shutdown after storage release. |
+
+Fastboot, Rescue, Reboot and Power off require a second Power confirmation.
+A volume key cancels the request. If a volume is missing or its boot files
+fail to load, the menu highlights the other Linux choice. The user can
+select it, Rescue or Fastboot. BM01 never retries automatically or counts
+failed boots. Invalid GPT data, a latched UFS transport error or a failed
+resource release can stop the loader. Keep the hardware reset and manual
+slot-A bootloader Fastboot route available.
+
+**Tablet results.** Default A reached the NixOS desktop and SSH. The owner
+also confirmed menu entry, navigation and Power selection. The Android A
+success flag remained set and GPT data stayed unchanged. BM01 does not set
+this flag. Earlier Fastboot writes to `boot_a` cleared it on this board.
+The tested return to Fastboot came from Linux. The menu's Fastboot and power
+actions, local shell, Linux B boot and B2 rescue boot have only offline
+coverage. The public ELF has no separate tablet boot test.
 
 ## The five target partitions
 
-These are existing named GPT partitions, not a new partition table.
-Capacities below are from the verified YLP-W00 VB layout; confirm the
-actual physical device and capacity rather than assuming a fixed Linux
-block device number, GUID or userdata size.
+The integrated system uses existing GPT entries. Check the actual partition
+names and capacities on each device. Linux block device numbers, GUIDs and
+storage capacities can differ.
 
-| GPT partition | Format / capacity | Role and current boundary |
+| GPT partition | Format / capacity | Role in the integrated system |
 | --- | --- | --- |
-| `boot_a` | Android boot image v4 carrier, 96 MiB partition | Current fixed ARMd + U-Boot development loader. It reads Linux boot files from `recovery_a`. Not the everyday Linux kernel image, an ext4 filesystem or an ESP. |
-| `recovery_a` | Raw ext4 filesystem image, 64 MiB partition, 4 KiB blocks, no journal in the verified boot volume | Current main Linux boot volume. Four files at the filesystem root, matched to the intended NixOS generation. It replaces the stock recovery content in the integrated system; it is not an Android recovery ramdisk or an Android boot image. |
-| `userdata` | Single raw ext4 filesystem, label `YLP-ROOTFS`; capacity depends on storage SKU | Current persistent NixOS root, Nix store, system profiles, home and user data. The stock Android data format is different; conversion removes the old contents. No nested GPT or ESP. |
-| `boot_b` | Android boot image v4 carrier, 96 MiB partition | Intended separate RAM-resident Linux rescue with its own built-in initramfs. A B1 rescue runtime reached RAM and NCM SSH in historical integrated testing; actual source slot provenance and complete storage maintenance/recovery coverage were not established in that test. Not part of routine kernel updates. Do not assume a fresh device already has B1 or automatic fallback. |
-| `recovery_b` | 64 MiB existing partition; planned raw ext4 boot volume | Reserved for a previous known-good kernel/DTB/initramfs/cmdline set. Dual recovery-volume selection in U-Boot is a future feature, not an established deployment or automatic A/B fallback. Ordinary daily updates do not write it. Its current contents must be identified on the actual device; a stock recovery partition is an Android v4 container, not this planned ext4 volume. |
+| `boot_a` | Android boot image v4, 96 MiB | ARMd and BM01. The package identifies the two kernel partitions and rescue partition by GUID and holds the default Linux choice. |
+| `boot_b` | Android boot image v4, 96 MiB | B2 rescue kernel with built-in initramfs. Full partition readback matched B2. A historical B1 rescue session reached RAM and SSH, with the exact source slot unconfirmed. |
+| `recovery_a` | Raw ext4, 64 MiB | Tested primary Linux boot volume. BM01 expects a clean filesystem with 4 KiB blocks and no journal. |
+| `recovery_b` | 64 MiB | Optional independent Linux B volume with the same ext4 layout. Tested in host replay. Stock Android recovery contents cannot serve as a Linux volume. |
+| `userdata` | Raw ext4, label `YLP-ROOTFS`, size varies | Persistent NixOS root, Nix store, profiles and user data. BM01 leaves this partition alone. Conversion from the Android format destroys the previous contents. |
 
-The firmware's Android A/B slot selection and a future U-Boot menu choosing
-between two recovery volumes are different mechanisms. Do not conflate
-selecting firmware slot B with selecting a second Linux kernel.
-Keep ABL, EFISP, Gunyah, the GPT and all other partitions intact.
-Back up essential data and keep a verified, device-specific recovery route
-before any installation. This repository does not provide a bootloader
-unlock, partition migration, verification-policy modification or flasher.
+Keep ABL, EFISP, Gunyah, GPT and all other partitions intact. Back up
+essential data and keep a verified device-specific recovery route. This
+repository supplies no unlock, partition migration, verification-policy
+modification or flashing tools.
+
+## Optional volume manifest
+
+Only the menu reads `/ylp.manifest` on each Linux volume. It displays the
+kernel release, first 12 commit digits and UTC build time. A missing or
+malformed manifest shows **Version unknown** and leaves the volume eligible
+for boot. The default countdown path skips the manifest entirely.
+
+The file has at most 768 ASCII bytes. Use these nine lines in order with an
+LF after each line, including the last. Angle brackets denote placeholders.
+
+```text
+YLP-MANIFEST-1
+release=<kernel release>
+built=<YYYY-MM-DDTHH:MM:SSZ>
+commit=<40 hex digits>
+system=<SHA-256 of the userspace pairing record>
+Image=<SHA-256>
+board.dtb=<SHA-256>
+initramfs.cpio.gz=<SHA-256>
+cmdline=<SHA-256>
+```
+
+Use lowercase hex and 64 digits per SHA-256. The release starts with a
+digit and contains 1–64 ASCII letters, digits or `._+-`. Hash the exact file
+bytes, including any final LF in `cmdline`. BM01 checks filesystem layout,
+sizes, headers and memory bounds. It does not hash recovery partitions or
+files, pin a kernel version or require a particular filesystem UUID.
+Verify provenance and system pairing separately when preparing the volume.
 
 ## Which build output is which?
 
 | File or build output | Meaning | Where it belongs in the integrated layout |
 | --- | --- | --- |
-| Public U-Boot `u-boot` ELF | Linkable AArch64 loader executable, not a partition image | Input to a separate board-specific loader packaging/integration workflow, not directly `boot_a`. |
-| Integrated loader `boot.img` | Android v4 carrier with ARMd and the matching loader | `boot_a` only in the validated pairing; not distributed. |
-| Kernel `arch/arm64/boot/Image` | Raw ARM64 Linux kernel binary | `/Image` inside `recovery_a`, not a standalone Android boot or recovery image. |
-| Linux board DTB | Compiled effective board topology for that kernel/configuration | `/board.dtb` inside the boot volume; not the U-Boot control DTB. The public base DTB is not the integrated daily DTB. |
-| `initramfs.cpio.gz` | Compressed CPIO with PID 1, required drivers, firmware and early root handoff | `/initramfs.cpio.gz` inside the boot volume; this separate file is not a filesystem image. |
+| Public U-Boot `u-boot` ELF | AArch64 executable | Input to separate board-specific packaging. Never write the ELF directly to `boot_a`. |
+| Integrated loader `boot.img` | Android v4 carrier with ARMd and the matching loader | Private artifact for the paired `boot_a` installation. |
+| Kernel `arch/arm64/boot/Image` | Raw ARM64 Linux kernel binary | `/Image` inside the selected Linux volume. |
+| Linux board DTB | Compiled effective board topology for that kernel/configuration | `/board.dtb` inside the boot volume. The public base DTB and U-Boot control tree serve different roles. |
+| `initramfs.cpio.gz` | Compressed CPIO with PID 1, required drivers, firmware and early root handoff | `/initramfs.cpio.gz` inside the boot volume. |
 | `cmdline` | Text parameters and the selection of the matching NixOS generation | `/cmdline` inside the same volume. Device-specific values are not generic defaults. |
-| `recovery_a.ext4` | Entire raw, no-nested-partition ext4 boot volume | The verified integrated format of `recovery_a`; private deployment artifact. |
-| NixOS `rootfs.ext4` | Persistent root filesystem, including the intended system closure | `userdata`; the public [minimal stage 2 example](build.md#4-evaluate-the-nixos-example) is an input/reference, not a standalone bootable desktop image. |
+| `recovery_a.ext4` | Entire raw, no-nested-partition ext4 boot volume | Private deployment artifact for `recovery_a`. |
+| NixOS `rootfs.ext4` | Persistent root filesystem, including the intended system closure | `userdata`. The public [minimal stage 2 example](build.md#4-evaluate-the-nixos-example) omits the desktop. |
 
-A measured integrated daily boot volume on 2026-12-24 was 64 MiB
-(67,108,864 bytes). The files inside it were: Image 24.78 MiB,
-initramfs.cpio.gz 31.54 MiB, board.dtb 0.13 MiB and a 312-byte command line.
-The DEV19 development loader's documented per-file limits are
-32 MiB each for Image and initramfs, 256 KiB for the DTB, and 1–1535 bytes
-for the single-line command line. All files must also fit together with
-the ext4 metadata. These are limits of that integrated loader version,
-not universal Linux limits or a guarantee that any conforming image boots.
-Keep the full Image/configuration/DTB/initramfs/module and system-generation
-pairing; the same kernel release string alone is not enough.
+The 64 MiB integrated volume measured on 2026-12-24 held a 24.78 MiB
+Image, a 31.54 MiB initramfs, a 0.13 MiB DTB and a 312-byte command line.
+BM01 accepts up to 32 MiB each for Image and initramfs, 256 KiB for the
+DTB, and 1–1535 bytes of single-line command text plus an optional LF.
+All files and ext4 metadata must fit together in 64 MiB. Match the kernel,
+configuration, DTB, initramfs, modules and system generation even when
+the kernel release strings are identical.
 
 ## What the source-only build does and does not reproduce
 
 - [Kernel build](build.md) reproduces the preview Image, selected modules
-  and DTBs; it omits the complete installed stage 1 and private inputs.
-- [U-Boot build](../u-boot/README.md) produces the independent source-port
-  ELF, not an installable ARMd/carrier bundle.
+  and DTBs. It omits the complete installed stage 1 and private inputs.
+- [U-Boot build](../u-boot/README.md) produces the BM01 ELF. The board
+  integration and ARMd carrier must be supplied separately.
 - [NixOS example](../nixos/) produces an ARM64 minimal stage 2 closure and
   ext4 root image when an appropriate builder is available. It does not
   produce the integrated desktop, credentials or installation workflow.
@@ -100,7 +152,5 @@ pairing; the same kernel release string alone is not enough.
 
 Do not flash any public build output as a replacement partition merely
 because its filename looks like an image. Inspect locally generated files
-offline (for example, `file`, `e2fsck -fn` and read-only `debugfs` on
-the ext4 image, and SHA-256 for the matched build artifacts), not on a
-mounted live filesystem. The current source preview is a reproducible
-development reference, not a one-click first installation.
+offline. Use `file`, `e2fsck -fn` and read-only `debugfs` on an unmounted
+ext4 image and check SHA-256 for the matched build artifacts.

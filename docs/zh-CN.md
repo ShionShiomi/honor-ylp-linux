@@ -14,6 +14,8 @@
 
 ### 2026-12-26 更新
 
+[BM01 启动管理器](boot-layout.zh-CN.md#bm01-菜单)已在集成版平板上从 Linux A 进入 NixOS 桌面。机主另行确认能唤出菜单、移动选项并用电源键确认。选择 Linux A/B 不切换 Android 槽位。菜单默认项只在本轮启动有效，重启恢复封装预设值。公开仓可[构建 ELF 并预览菜单](../u-boot/README.md#build-and-preview)。Linux B、B2 救援、菜单 Fastboot、Shell 和电源动作仍限离线验证。
+
 **本次联合构建只做了离线检查，尚未试启。** [联合内核与项目提交](sources.md)配对制卷，开发线和 main 的 64 MiB 卷逐字节一致，四项载荷与模拟队列通过。[公开构建](build.md#joint-camera-and-audio-checks)可选 `YLP_JOINT=1`，另提供[媒体组件源码](../nixos/media/)。 下列实测来自同一台平板上的不同专项版本。集成桌面用到的固件、校准和完整用户配置不随源码分发。
 
 - [三摄](hardware.md#cameras)均通过 RAW10 采集、CPU SoftISP 和 PipeWire 输出。主摄完成对比度自动对焦扫描，GNOME Snapshot 以前摄预览。未保存照片，软件 ISP 仍用未校准配置，闪光灯禁用。
@@ -46,7 +48,7 @@ PCM40 在温度读取被拒后的自然恢复、显示稳定性、睡眠重复�
 | 第一次接触项目 | [快速开始](getting-started.md#中文快速开始) |
 | 构建内核及选择 USB、容器、文件系统配置 | [构建步骤](build.md) |
 | 理解分区、镜像格式和 Linux 如何被引导 | [启动链与分区](boot-layout.zh-CN.md) |
-| 单独构建引导器 | [U-Boot](../u-boot/README.md) |
+| 构建 BM01、预览菜单、查阅版本清单 | [U-Boot](../u-boot/README.md) · [清单格式](boot-layout.zh-CN.md#可选版本清单) |
 | 板级驱动、设备树与 NixOS 服务 | [集成说明](integration.md) · [补丁与版本](sources.md) |
 | 核对历史实验过程 | [中文历史验收记录](history.zh-CN.md) |
 | 报告问题或提交补丁 | [贡献指南](../CONTRIBUTING.md#中文) |
