@@ -2,7 +2,7 @@
 
 **YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · source preview**
 
-[中文导览](docs/zh-CN.md) · [Getting started](docs/getting-started.md) · [Hardware status](docs/hardware.md) · [Build](docs/build.md) · [Boot layout](docs/boot-layout.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
+[中文导览](docs/zh-CN.md) · [Getting started](docs/getting-started.md) · [Hardware status](docs/hardware.md) · [Build](docs/build.md) · [Full-system input checklist](docs/full-build.md) · [Boot layout](docs/boot-layout.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
 This independent port contains Linux patches, device trees, a U-Boot port,
 Pogo keyboard and touchpad support, and a minimal NixOS stage 2 example.

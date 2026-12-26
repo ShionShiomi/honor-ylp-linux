@@ -48,6 +48,8 @@ and [the complete partition map](boot-layout.md). In the verified
 integrated system the loader, kernel boot volume and persistent root
 are distinct layers. The public build does not assemble these into
 a device installation. Do not guess the device layout from filenames.
+See the [full-system input inventory and missing build stages](full-build.md)
+before planning a complete installation.
 
 ## 4. Before contributing
 
@@ -61,5 +63,5 @@ include the tested conditions. See [Contributing](../CONTRIBUTING.md).
 
 1. 本仓面向 YLP-W00 VB，是源码预览，不是刷机包。先看[硬件状态](hardware.md)与[启动链、分区、镜像格式](boot-layout.zh-CN.md)。
 2. 在安装 Git 和 Nix 的 x86-64 Linux 主机上执行上面的 clone 命令。在仓库根目录按[构建指南](build.md)重放固定上游源码、校验摘要、运行离线检查，再按需要进行完整链接。U-Boot 使用[独立构建指南](../u-boot/README.md)。
-3. 公开构建得到裸内核、模块、预览设备树、U-Boot ELF，以及可选最小 NixOS 第二阶段 ext4 根盘。它们不是能直接刷入设备的整机镜像。完整部署需要另外配对的引导封装、早期用户态、组合设备树和依法取得的板级输入。
+3. 公开构建得到裸内核、模块、预览设备树、U-Boot ELF，以及可选最小 NixOS 第二阶段 ext4 根盘。它们不是能直接刷入设备的整机镜像。完整部署需要另外配对的引导封装、早期用户态、组合设备树和依法取得的板级输入。 见[完整构建依赖清单](full-build.zh-CN.md)。
 4. 改动或报告问题时记录源码版本、配置、树变体和真实测试范围，区分离线验证与集成实机结果。详见[贡献指南](../CONTRIBUTING.md#中文)，版本变化见[更新记录](../CHANGELOG.md)。

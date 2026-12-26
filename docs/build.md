@@ -8,6 +8,8 @@ Run from the repository root. Keep the same shell for the kernel commands.
 
 For U-Boot, start with the [separate U-Boot guide](../u-boot/README.md).
 It uses its own source repository, shell, compiler and output directory.
+For integrated system prerequisites and missing packaging stages, see the
+[full-system input checklist](full-build.md).
 
 ## 1. Prepare a clean source tree
 

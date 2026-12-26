@@ -98,6 +98,8 @@ BM01 允许 Image 和 initramfs 各至多 32 MiB，DTB 至多 256 KiB，单行�
 
 ## 公开仓实际上能构建什么
 
+参见[完整系统构建阶段与本地依赖清单](full-build.zh-CN.md)。
+
 - [Linux 源码构建](build.md)生成预览内核、选定模块和 DTB，不包含日用配对的完整第一阶段与私有输入。
 - [U-Boot 源码构建](../u-boot/README.md)生成 BM01 ELF，实机需另行集成并封装 ARMd。
 - 有合适的构建环境时，[NixOS 最小示例](../nixos/)可生成 ARM64 最小 stage 2 闭包及 ext4 根镜像，不包含完整日用桌面、凭据或第一阶段引导。

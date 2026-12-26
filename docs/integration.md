@@ -4,6 +4,9 @@
 
 ## Device trees and firmware
 
+For stock reference data, board inputs and runtime firmware, see the
+[full-system input inventory](full-build.md).
+
 [The U-Boot sources](../u-boot/README.md) build independently. The
 U-Boot control tree and the board description passed to Linux serve
 different users. The public build does not package either as a boot volume.

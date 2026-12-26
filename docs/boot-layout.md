@@ -156,6 +156,8 @@ the kernel release strings are identical.
 
 ## What the source-only build does and does not reproduce
 
+See the [complete-system build graph and local input checklist](full-build.md).
+
 - [Kernel build](build.md) reproduces the preview Image, selected modules
   and DTBs. It omits the complete installed stage 1 and private inputs.
 - [U-Boot build](../u-boot/README.md) produces the BM01 ELF. The board
