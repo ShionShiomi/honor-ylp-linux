@@ -2,8 +2,9 @@
 
 [中文说明](boot-layout.zh-CN.md) · [Overview](../README.md) · [Build](build.md) · [U-Boot source port](../u-boot/README.md)
 
-This reference covers the YLP-W00 VB (SM8850P) NixOS integration tested on
-2026-12-26. The [public BM01 build](../u-boot/README.md) produces a U-Boot
+The [v0.1.0 integration](hardware.md#v010) booted Linux A on a YLP-W00 VB
+(SM8850P). The full 64 MiB volume readback matched the daily build.
+The [public BM01 build](../u-boot/README.md) produces a U-Boot
 ELF for offline inspection. The tablet test used a separately packaged
 loader with its board control tree and selection record. The package,
 the assembled [stage 1](../stage1/README.md), private firmware and calibration, rescue images and desktop
@@ -18,7 +19,7 @@ Stock firmware (ABL → EFISP with Gunyah retained)
      /Image                 ARM64 Linux kernel
      /board.dtb             matching Linux board description
      /initramfs.cpio.gz     matching external early userspace
-     /cmdline               Linux parameters and NixOS generation
+     /cmdline               Linux parameters and NixOS anchor
   -> Linux: own UFS driver and early userspace in RAM
   -> userdata: persistent ext4 root, YLP-ROOTFS
      switch_root to the selected NixOS generation → systemd → desktop
@@ -67,7 +68,9 @@ The tested return to Fastboot came from Linux. The menu's Fastboot and power
 actions, local shell, Linux B boot and B2 rescue boot have only offline
 coverage. The public ELF has no separate tablet boot test.
 
-## Boot success after switching root
+<a id="boot-success-after-switching-root"></a>
+
+## Slot checks and root selection
 
 BM01 reads the selected kernel volume. It never marks success, decrements
 a retry counter or changes the firmware slot. Changing the kernel leaves
@@ -75,15 +78,20 @@ the existing firmware success bit in place. The integrated system tracks
 first boot separately by recovery partition and full volume digest. Its
 Linux checks do not read or hash the `boot_a` or `boot_b` payloads.
 
-On the tested A path, early userspace performs a read-only check. A
-one-shot service then verifies that systemd took over the selected
-writable root and checks the slot again. A was already successful on both
-boots, so no update occurred. Only a pending A can qualify for a narrowly
-scoped success update. The primary retry field stays unchanged. The
-only tolerated discrepancy is a previously verified lag in the backup
-retry field. Other discrepancies stop the update. The conditional write
-path was exercised offline for this build. The public preview omits
-the device-specific service and boot integration.
+In v0.1.0, [stage 1](../stage1/fs18) calls the [slot guard](../stage1/slot.c)
+in `s2-readonly` mode before mounting the root. Firmware slot A must
+already be successful. The guard cannot write GPT. The menu's choice of
+Linux kernel volume is independent of this check.
+
+The command line names a fixed NixOS system via `init=`. A valid
+`/nix/var/nix/profiles/ylp-stage2.current` on the installed root can
+select another generation. Stage 1 checks the selection again before
+switching to its `init`. The root is writable during normal operation.
+
+An earlier integration used a separate systemd service after switching
+root. A was already successful on both boots. The conditional update for
+a pending A was exercised offline only. The public stage 1 has no such
+update path.
 
 ## The five target partitions
 
@@ -142,14 +150,16 @@ Verify provenance and system pairing separately when preparing the volume.
 | Kernel `arch/arm64/boot/Image` | Raw ARM64 Linux kernel binary | `/Image` inside the selected Linux volume. |
 | Linux board DTB | Compiled effective board topology for that kernel/configuration | `/board.dtb` inside the boot volume. The public base DTB and U-Boot control tree serve different roles. |
 | `initramfs.cpio.gz` | Compressed CPIO with PID 1, required drivers, firmware and early root handoff | `/initramfs.cpio.gz` inside the boot volume. |
-| `cmdline` | Text parameters and the selection of the matching NixOS generation | `/cmdline` inside the same volume. Device-specific values are not generic defaults. |
-| `recovery_a.ext4` | Entire raw, no-nested-partition ext4 boot volume | Private deployment artifact for `recovery_a`. |
+| `cmdline` | Linux parameters and the fixed NixOS system path | `/cmdline` inside the same volume. Device-specific values are not generic defaults. |
+| `recovery_a.ext4` | Entire raw, no-nested-partition ext4 boot volume | [Local packer](../tools/volume.py) output for `recovery_a`. No image is distributed. |
 | NixOS `rootfs.ext4` | Persistent root filesystem, including the intended system closure | `userdata`. The public [minimal stage 2 example](build.md#4-evaluate-the-nixos-example) omits the desktop. |
 
 The 64 MiB integrated volume measured on 2026-12-24 held a 24.78 MiB
 Image, a 31.54 MiB initramfs, a 0.13 MiB DTB and a 312-byte command line.
 BM01 accepts up to 32 MiB each for Image and initramfs, 256 KiB for the
 DTB, and 1–1535 bytes of single-line command text plus an optional LF.
+The [stage 1 builder](../stage1/build.py) requires a single final LF
+and fewer than 1024 bytes including that LF.
 All files and ext4 metadata must fit together in 64 MiB. Match the kernel,
 configuration, DTB, initramfs, modules and system generation even when
 the kernel release strings are identical.
@@ -158,8 +168,14 @@ the kernel release strings are identical.
 
 See the [complete-system build graph and local input checklist](full-build.md).
 
-- [Kernel build](build.md) reproduces the preview Image, selected modules
-  and DTBs. It omits the complete installed stage 1 and private inputs.
+- The [preview](build.md) and [native ARM64 guide](tablet-build.md)
+  cover Image, modules and preview DTBs. These targets omit stage 1.
+- The [local build](local-build.md) covers the daily kernel, board
+  composition, modules, [stage 1](../stage1/README.md) and a 64 MiB
+  ext4 file. It requires the matching base DTB, firmware, PCM40 inputs
+  and installed system records. The packer consumes an external
+  `SHA256SUMS` and writes only the four boot files, so the menu can
+  display **Version unknown**.
 - [U-Boot build](../u-boot/README.md) produces the BM01 ELF. The board
   integration and ARMd carrier must be supplied separately.
 - [NixOS example](../nixos/) produces an ARM64 minimal stage 2 closure and

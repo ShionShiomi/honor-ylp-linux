@@ -6,18 +6,32 @@ For a persistent kernel workspace, see [Build on a tablet](tablet-build.md)
 or [平板本地构建与增量更新](tablet-build.zh-CN.md). The following manual
 kernel steps work on AArch64 and x86-64 Linux with Git and Nix. No tablet or proprietary
 firmware is needed. The [shell](../shell.nix) pins Nixpkgs and LLVM 21.
-Run from the repository root. Keep the same shell for the kernel commands.
+Run from the repository root. Use the pinned shell for the kernel commands
+and your host shell for commands starting with `nix-`. The pure kernel
+shell supplies the compiler but does not put the Nix CLI on `PATH`.
 
 For U-Boot, start with the [separate U-Boot guide](../u-boot/README.md).
 It uses its own source repository, shell, compiler and output directory.
-For integrated system prerequisites and missing packaging stages, see the
-[full-system input checklist](full-build.md).
+For v0.1.0 builds with local board inputs, follow the [daily build guide](local-build.md).
+It covers the integrated kernel, early modules, [stage 1](../stage1/README.md)
+and volume assembly. The [full-system inventory](full-build.md) lists the
+remaining inputs and packaging gaps.
 
 ## 1. Prepare a clean source tree
 
+Start in the host shell. Create the workspace outside Nix's temporary
+directory so the sources and build outputs survive shell exit. Choose a
+filesystem with enough space for a full Linux checkout and object tree.
+
 ```sh
-nix-shell --pure
-work=$(mktemp -d)
+work=$(mktemp -d /tmp/ylp-linux.XXXXXXXX) &&
+  export work &&
+  nix-shell --pure --keep work
+```
+
+In the kernel shell, prepare the sources.
+
+```sh
 git clone --depth 1 --branch v7.4 --no-checkout \
   https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git "$work/upstream"
 tools/prepare.sh "$work/upstream" "$work/linux"
@@ -25,8 +39,8 @@ tools/prepare.sh "$work/upstream" "$work/linux"
 
 An existing Linux Git repository with [the required commit](../kernel/upstream)
 works in place of `"$work/upstream"`. The script archives that commit
-without changing the input checkout. It applies the [series](../kernel/series)
-in file order, copies [the board sources](../board/) and checks all 605
+without changing the input checkout. It applies the 96 [patches](../kernel/series)
+in file order, copies the 42 [board sources](../board/) and checks all 605
 listed files. Look for `Verified Linux sources`. A missing commit, patch
 error or hash mismatch stops preparation. Use a fresh destination outside
 any Git checkout for each replay.
@@ -54,8 +68,9 @@ resolves the [preview configuration](../kernel/preview.config) and selected
 fragments. Repeat with the same source and output paths for incremental
 builds. Unchanged configuration and relay inputs retain their timestamps.
 Do not edit the generated `.config` directly.
-Use a dedicated output directory. It checks the selected options, compiles
-67 objects and builds the base DTB. [The DT check](../tools/check-dtb.sh)
+Use a dedicated output directory. The default check verifies the selected
+options and builds the base DTB, 77 explicit object targets and the
+`arch/arm64/net/` directory. [The DT check](../tools/check-dtb.sh)
 resolves the supply phandles and PMIC temperature channel in the base tree
 and a temporary dual-radio composition. The temporary variant is discarded.
 The check uses Kbuild's usual warning settings for inherited node addresses.
@@ -75,19 +90,21 @@ its peripheral configuration.
 YLP_USB=otg tools/build.sh "$work/linux" "$work/otg" check
 ```
 
-To add the optional [Waydroid kernel features](sources.md#optional-android-container-kernel-support),
-enter the pinned shell with Rust enabled. Use an ASCII-only absolute output
-path for the host Rust linker. This compiles kernel objects only.
+For [Waydroid kernel features](sources.md#optional-android-container-kernel-support),
+use `exit` to return to the host shell. The following command starts a
+Rust-enabled shell for this check only. Keep the path ASCII-only for the
+host Rust linker. To resume ordinary kernel commands after any host step,
+run `nix-shell --pure --keep work` again from the same host shell.
 
 ```sh
-export work YLP_WAYDROID=1
-nix-shell --pure --keep YLP_WAYDROID --keep work
-YLP_USB=otg tools/build.sh "$work/linux" "$work/waydroid" check
+export work
+YLP_WAYDROID=1 nix-shell --pure --keep YLP_WAYDROID --keep work \
+  --run 'YLP_USB=otg tools/build.sh "$work/linux" "$work/waydroid" check'
 ```
 
 ### Optional storage and network filesystems
 
-Set `YLP_FILESYSTEMS=1` to merge the [filesystem fragment](../kernel/filesystems.config).
+In the kernel shell, set `YLP_FILESYSTEMS=1` to merge the [filesystem fragment](../kernel/filesystems.config).
 For a USB storage device, also select the OTG profile and matching DTB.
 The option works independently of Waydroid.
 
@@ -117,13 +134,13 @@ and network module matrix still needs validation.
 ### Droidloom on ARM64
 
 Use the Android and filesystem options together for the native MSM DRM
-backend and standard EROFS partitions. Start in a fresh shell with an
-ASCII-only output path.
+backend and standard EROFS partitions. Run this from the host shell with
+an ASCII-only output path.
 
 ```sh
-export work YLP_WAYDROID=1
-nix-shell --pure --keep YLP_WAYDROID --keep work
-YLP_FILESYSTEMS=1 tools/build.sh "$work/linux" "$work/droidloom" check
+export work
+YLP_WAYDROID=1 nix-shell --pure --keep YLP_WAYDROID --keep work \
+  --run 'YLP_FILESYSTEMS=1 tools/build.sh "$work/linux" "$work/droidloom" check'
 ```
 
 The Android option includes the system DMA-BUF heap used by Codec2.
@@ -131,7 +148,7 @@ The combined profile runs [check-droidloom.sh](../tools/check-droidloom.sh)
 after Kconfig resolution. It checks the kernel side of the
 [host requirements](https://github.com/denialwm/droidloom/blob/d2ceea0fa630261c8dfeb95ca2d2813c90ba8593/runtime/droidloom-doctor/src/lib.rs)
 and [runtime](https://github.com/denialwm/droidloom/tree/d2ceea0fa630261c8dfeb95ca2d2813c90ba8593/runtime/droidloom-supervisor/src).
-The owner confirmed an on-device Droidloom test on the latest integrated
+The owner confirmed an on-device Droidloom test on an integrated
 daily build. The public preview still needs target validation of render
 node and DMA-BUF heap permissions, cgroup delegation, Android startup
 and media playback as a complete matrix. Legacy cpuset and blkio profiles
@@ -148,7 +165,8 @@ SoftISP profiles, GT9772 focus control, session handling and GNOME
 Snapshot to a NixOS desktop. Its native tests run without a camera.
 The default NixOS example remains minimal.
 
-Use the [optional fragment](../kernel/joint.config) with the dual-role USB
+In the kernel shell (`nix-shell --pure --keep work`), use the
+[optional fragment](../kernel/joint.config) with the dual-role USB
 profile. The command selects OTG, builds the affected ARM64 objects and
 checks separate camera and DP device trees plus the microphone overlay.
 
@@ -161,7 +179,8 @@ combines dual DSI, camera, microphone and DP wiring in a different tree.
 Neither standalone DTB is a replacement for that tree.
 
 To build and test the [media components](../nixos/media/) on the host,
-run the following from the repository root with Nix available.
+leave the kernel shell and run the following at the repository root.
+Use the host shell through the end of section 2.
 
 ```sh
 nix-build --no-out-link -E 'let pkgs = import (import ./shell.nix).nixpkgsSource {}; in pkgs.callPackage ./nixos/media {}'
@@ -251,6 +270,9 @@ not require a tablet or sample recordings.
 
 ## 3. Link the kernel and modules
 
+Use the kernel shell. If you left it for a host command, re-enter it with
+`nix-shell --pure --keep work` from the repository root.
+
 ```sh
 tools/build.sh "$work/linux" "$work/obj" full
 cat "$work/obj/include/config/kernel.release"
@@ -265,7 +287,7 @@ wc -l "$work/obj/modules.order"
 | `arch/arm64/boot/Image` | ARM64 kernel with an empty embedded firmware list |
 | `arch/arm64/boot/dts/qcom/kaanapali-honor-ylp-w00.dtb` | Base board, including the M31 and UFS REFGEN connections |
 | `modules.order` | Build order for the selected in-tree modules |
-| `relay/ylp-oem.ko` and `relay/crc-itu-t.ko` | External Pogo relay and CRC modules |
+| `relay/ylp-oem.ko` and `relay/crc-itu-t.ko` | Pogo relay and matching CRC dependency |
 
 ### Sleep diagnostics
 
@@ -287,7 +309,8 @@ exports `ylp_sleep_count` and the default build omits it.
 
 ## 4. Evaluate the NixOS example
 
-Leave the kernel shell and run this from the repository root.
+Leave the kernel shell and run this from the repository root. Keep the
+workspace until you have saved any needed outputs.
 
 ```sh
 nix-instantiate nixos -A rootfs

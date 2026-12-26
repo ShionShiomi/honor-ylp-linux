@@ -28,15 +28,23 @@ Flash support is deferred. Keep both PMIC and lamp disabled.
 
 ## Native offline checks
 
-Run from the repository root in the pinned `nix-shell --pure` environment.
-Use a fresh output directory for the lifecycle fixture.
+Start in the host shell at the repository root. The replay uses
+`nix-store` to look up the native libcamera outputs. Pass its directory
+into the pinned compiler shell along with the derivation path.
 
 ```sh
-nix-build nixos/media/camera/check.nix -o camera-check
-drv=$(nix-store -q --deriver "$(readlink -f camera-check/libcamera)")
-bash nixos/media/camera/tuning/replay.sh "$drv"
-python3 -IB nixos/media/camera/tuning/measure.py --self-test
-bash nixos/media/camera/apps/lifecycle.sh "$(mktemp -d)/result"
+work_camera=$(mktemp -d)
+nix-build nixos/media/camera/check.nix -o "$work_camera/check"
+drv=$(nix-store -q --deriver "$(readlink -f "$work_camera/check/libcamera")")
+nix_bin=$(dirname "$(command -v nix-store)")
+export drv nix_bin
+nix-shell --pure --keep drv --keep nix_bin --run '
+  set -eu
+  export PATH="$PATH:$nix_bin"
+  bash nixos/media/camera/tuning/replay.sh "$drv"
+  python3 -IB nixos/media/camera/tuning/measure.py --self-test
+  bash nixos/media/camera/apps/lifecycle.sh "$(mktemp -d)/result"
+'
 ```
 
 ## Minimum hardware pass

@@ -2,7 +2,7 @@
 
 [English](tablet-build.md) · [构建选项](build.md) · [完整系统还需要什么](full-build.zh-CN.md)
 
-适用于已能运行 NixOS 的 ARM64 平板。用普通用户打开终端，准备好 Git、Bash 和提供 `nix-shell` 的 Nix。无需连接工作站。以下命令使用公开默认配置，生成 **Image、基础 DTB 和配对模块**。它们仅供源码预览。此流程不生成 initramfs 或 recovery 卷，不安装模块、不改启动配置、不写分区。
+适用于已能运行 NixOS 的 ARM64 平板。用普通用户打开终端，准备好 Git、Bash 和提供 `nix-shell` 的 Nix。无需连接工作站。以下命令使用公开默认配置，生成 **Image、基础 DTB 和配对模块**。此预览流程不生成 initramfs 或 recovery 卷，不安装模块、不改启动配置、不写分区。使用 [v0.1.0 日用构建流程](local-build.md)时，需另备本地固件、扬声器保护资料和配套的基础设备树。
 
 ## 第一次构建
 
@@ -46,7 +46,7 @@ cd "$HOME/honor-ylp-linux" && tools/preview.sh "$HOME/ylp-preview" full
 
 **不拉取更新**时直接重复首次的 `full` 命令。保留 `upstream/`、`linux/` 和 `obj/` 的位置。固定依赖已在 Nix store 时可以离线运行。不要执行 `make clean`，也不用再次运行 `prepare.sh`。
 
-**更新到公开仓最新 main** 时，在干净的 main 工作树执行以下命令。若有本地修改，先在自己的分支提交并处理合并。
+复现 v0.1.0 时应保留对应的发布提交。需要**更新到公开仓最新 main** 时，在干净的 main 工作树执行以下命令。若有本地修改，先在自己的分支提交并处理合并。
 
 ```sh
 cd "$HOME/honor-ylp-linux" &&

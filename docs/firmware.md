@@ -11,6 +11,15 @@ may lawfully use. Keep proprietary files and device data outside Git.
 同板 MagicOS 11.0.0.117 SP4 对应分区的文件系统根算起。仅在本地准备合法取得、
 版本匹配的输入，私有文件及设备数据不入库。
 
+For the exact stage 1 paths, see [inputs.list](../stage1/inputs.list).
+The [MACBT driver](../kernel/identity/macbt.c) requests the device's signed
+`qca/ylp-macbt.bin` record separately at runtime. Keep this record local
+and outside the 72-file bundle.
+
+第一阶段的精确路径见[输入清单](../stage1/inputs.list)。
+[MACBT 驱动](../kernel/identity/macbt.c)在运行时另行请求本机签名记录
+`qca/ylp-macbt.bin`。该记录仅在本机保存，不加入这 72 件固件。
+
 ## File map / 文件映射
 
 Keep the basename unless a new name is shown. Targets are relative to
@@ -27,8 +36,8 @@ the firmware directory. Ranges are inclusive.
 | ADSP DT (4) | `modem` `/image/` | `adsp_dtb.mdt`, `adsp_dtb.b00`–`adsp_dtb.b02` | `qcom/kaanapali/ylp/` |
 | Touch / 触摸 (2) | `vendor` `/lib64/libafehalT174BJ3200.so` | See offsets below / 文件偏移见下文 | `ilitek/` |
 | cfg80211 (2) | `wireless-regdb` 2026.09.03 | `regulatory.db`, `regulatory.db.p7s` | `./` |
-| MM3 (1) | [Build / 构建](build.md) | `mm3.tplg` | `qcom/kaanapali/YLP-W00-Mic1-tplg.bin` |
-| MM3 + MM5 (1) | [Build / 构建](build.md) | `mm3-mm5.tplg` | `qcom/kaanapali/YLP-W00-Mic1-dp-tplg.bin` |
+| MM3 (1) | [Build / 构建](build.md#joint-camera-and-audio-checks) | `mm3.tplg` | `qcom/kaanapali/YLP-W00-Mic1-tplg.bin` |
+| MM3 + MM5 (1) | [Build / 构建](build.md#joint-camera-and-audio-checks) | `mm3-mm5.tplg` | `qcom/kaanapali/YLP-W00-Mic1-dp-tplg.bin` |
 
 ### Radio / 无线
 

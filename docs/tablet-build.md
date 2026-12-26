@@ -7,6 +7,8 @@ Bash, Git and Nix including `nix-shell`. The public default profile builds
 **Image, the base preview DTB and matching modules**. It omits the integrated
 initramfs and recovery volume. It does not install modules, write partitions
 or change boot settings. Keep the preview files off the boot path.
+The [v0.1.0 daily build](local-build.md) has a separate configuration
+and requires local firmware, protected audio inputs and a matching board tree.
 
 ## First build
 
@@ -61,7 +63,8 @@ build confirms an existing Image. File verification does not test booting.
 To reuse cached dependencies and objects without fetching changes, repeat
 the same `full` command. Keep `upstream/`, `linux/` and `obj/` in place.
 Run one job at a time. Do not clean or reapply patches between builds.
-To update a clean checkout on main:
+To reproduce v0.1.0, keep the checkout at the release revision. To track
+new changes instead, update a clean checkout on main.
 
 ```sh
 cd "$HOME/honor-ylp-linux" &&

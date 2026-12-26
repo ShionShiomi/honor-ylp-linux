@@ -18,7 +18,7 @@ An installer, a flashable image and the proprietary inputs are not provided.
 | Integrated board | Full production configuration, Linux DT composition, matching local firmware/calibration and board metadata | Production Image, DTB and same-build modules | [Daily build](local-build.md) requires a local base DTB, PCM40 inputs and [firmware](firmware.md) |
 | Early userspace | Full stage 1 source, matching modules and local firmware, root/boot parameter pairing | Gzip CPIO initramfs | [BM01 A-slot builder](../stage1/README.md) with local inputs |
 | Boot integration | BM01 ELF, ARMd carrier, U-Boot control FDT, device selection record; separate rescue sources | Board-specific loader and rescue packages | Packaging and rescue build entry not yet exported |
-| Daily desktop | Full NixOS host configuration, UCM, optional media services, local device data and selected system generation | Integrated root closure | Public optional components only; daily desktop composition not yet fully exported |
+| Daily desktop | Full NixOS host configuration, UCM, optional media services, local device data and selected system generation | Integrated root closure | The repository includes [optional media components](../nixos/media/) and [Iris player recipes](../nixos/media/iris/). Full desktop composition remains local |
 | Volume assembly | Matching Image, Linux DTB, initramfs, command line and intended system generation | Raw ext4 volume with four files | [Packer](../tools/volume.py) consumes local checksums and omits the optional menu manifest |
 
 Build Linux, BM01 and the minimal NixOS example independently with their
@@ -84,7 +84,7 @@ not a grant of redistribution rights or evidence of hardware compatibility.
 Where no original path or matching reference exists, mark the item
 unresolved rather than inventing a file or using a similar device's data.
 
-## 3. Complete-system acceptance for a future source release
+## 3. Criteria for reproducing a complete system
 
 Before claiming a complete source-to-image build, verify a fresh checkout
 using only the documented public code, pinned dependencies and the
@@ -108,6 +108,6 @@ user's lawfully supplied local inputs:
    tasks. This document does not supply flashing instructions; an offline
    replay is not an on-device acceptance result.
 
-Until all these checks pass, document the result as a source preview,
-not a complete installation or reproducible integrated release. See
+v0.1.0 is a source release. The public preview is an independent build
+target. Reproducing the full installation still requires the steps above. See
 [licensing by directory](../LICENSE.md) and [hardware evidence](hardware.md).

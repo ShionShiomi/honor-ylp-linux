@@ -29,9 +29,16 @@ and press and release Power to confirm.
 
 **Build and inspect offline.** The output is an AArch64 ELF. A complete
 installation also needs the board control tree, a device-specific selection
-record, ARMd packaging and compatible operating system inputs. Those
-artifacts, rescue images and installation tools are outside this export.
-The public Linux DTB serves a different purpose from the control tree.
+record and ARMd packaging. This release omits those inputs, rescue
+images and installation tools. The Linux board DTB and the U-Boot control
+tree have separate roles.
+
+For the Linux side, the [local build](../docs/local-build.md) covers
+[stage 1](../stage1/README.md) and [volume assembly](../tools/volume.py)
+with matching local inputs. The four-file packer omits `/ylp.manifest`.
+Stage 1 requires a successful firmware A slot even when the menu offers
+both Linux volumes. The [v0.1.0 tablet check](../docs/hardware.md#v010)
+covered Linux A. Linux B and B2 rescue boot remain untested on hardware.
 
 ## Build and preview
 
@@ -101,7 +108,7 @@ the source tree.
 | --- | --- |
 | [Upstream U-Boot](https://github.com/u-boot/u-boot/tree/e82ab63cb18f9abefde245ac9757e112749dcabf) | `e82ab63cb18f9abefde245ac9757e112749dcabf` (2027.01-rc3) |
 | BM01 port source | `c7f6ed439b32d31369529df3f8bdadebf9ce1caf` |
-| Integration source at export | `e6393b6f697aa7631f2a812c94b34395dbc4144a` |
+| Original BM01 integration snapshot | `e6393b6f697aa7631f2a812c94b34395dbc4144a` |
 | Resolved configuration | `9a21a133a5968748c6df8a3beae0f7cc163d872d5d37e2054ef3fcbd235e72e7` |
 | ELF after `llvm-objcopy --strip-debug` | `4188bd4d4c8bf78eb62a6b3da54342b5fda5aac5fd7768c6c49a54d9ea9597be` |
 

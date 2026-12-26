@@ -9,14 +9,18 @@ For stock reference data, board inputs and runtime firmware, see the
 
 [The U-Boot sources](../u-boot/README.md) build independently. The
 U-Boot control tree and the board description passed to Linux serve
-different users. The public build does not package either as a boot volume.
+different users. The [local volume packer](../tools/volume.py) takes the
+integrated Linux DTB alongside Image, the initramfs and the command line.
+The U-Boot control tree belongs to the separate loader build.
 
 The [base DTS](../board/kaanapali-honor-ylp-w00.dts) includes the reserved
 memory, core board, reference supply, interconnect and PMIC fragments. It
 describes an inherited 3200 × 2136 framebuffer. The base tree leaves native
 display, PCIe0 and ADSP disabled. It expects the early SoCCP to be running.
-The Iris node names its firmware. This repository distributes no firmware,
-calibration data, early userspace, protected speaker payload or boot image.
+The Iris node names its firmware. The repository contains [early userspace
+sources](../stage1/README.md) and a [local build recipe](local-build.md).
+The builder requires matching modules and local firmware. Proprietary
+firmware, device calibration, protected speaker data and boot images are omitted.
 
 | Supply | M31 eUSB2 PHY | UFS PHY | PCIe0 PHY in the radio composition |
 | --- | --- | --- | --- |
@@ -61,7 +65,7 @@ temporary directory. It also composes the dual-PHY and MCQ sources with
 the RTC overlay. The complete integrated tablet tree includes additional
 display, radio and audio dependencies. A later integrated dual-PHY OTG
 build demonstrated USB Host mass storage at a negotiated 5 Gbps. See
-[hardware results](hardware.md#latest-integrated-daily-use-results-2026-12-25)
+[hardware results](hardware.md#integrated-system-status)
 for the remaining USB test boundaries. The base tree leaves DisplayPort off.
 The [joint profile](build.md#joint-camera-and-audio-checks) compiles an
 optional DisplayPort path. Negotiation, video, audio and recovery still
@@ -213,9 +217,10 @@ For a complete build from the pinned 23 local inputs, use the
 [offline module recipe](local-build.md). It applies the six prerequisite
 changes before the four changes listed below.
 
-The separate PCM40 ALSA module requires the existing board driver
-with counter and ownership changes, plus protected speaker data. These
-inputs are external. Keep this sequence separate from the Linux series.
+The separate PCM40 ALSA module requires the [local board driver and
+protected speaker data](../kernel/pcm40/base.sha256). The [module builder](../tools/daily/modules.sh)
+applies the bundled counter and ownership patches before the steps below.
+Keep this sequence separate from the Linux series.
 
 1. Apply [temperature.patch](../kernel/pcm40/temperature.patch) followed
    by [cancel-start.patch](../kernel/pcm40/cancel-start.patch).

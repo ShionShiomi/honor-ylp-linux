@@ -16,7 +16,8 @@ Keep an owner-only directory outside the checkout. Supply ordinary files
 at the relative paths in [inputs.list](inputs.list), four runtime libraries
 as described below, and a top-level `SHA256SUMS`. Each checksum row has a
 lowercase SHA-256, two spaces and a relative path without a leading `./`.
-The builder uses only listed inputs. Review their provenance and pairing
+The manifest must cover exactly the 142 listed files and the four runtime
+libraries. Exclude the top-level manifest itself. Review their provenance and pairing
 before making the manifest. A self-generated manifest detects changes but
 cannot establish that two builds with the same kernel release match.
 
@@ -28,7 +29,8 @@ cannot establish that two builds with the same kernel release match.
   and build. See the [system input guide](../docs/full-build.md).
 * `cmdline` is the exact Linux command line with a single final LF.
   Include `ylp.kernel=<release>`, `init=<anchor>/init` and adjacent
-  `ylp.mode=rw ylp.generation=unified1`. Both the raw command line and
+  `ylp.mode=rw ylp.generation=unified1`. Match the [firmware layout](../docs/firmware.md)
+  with `firmware_class.path=/run/ylp/firmware`. Both the raw command line and
   notes must fit in the guard's 1024-byte buffers with room to spare.
 * `layout.sha256` has six lowercase hashes, one per line for physical
   LU0 through LU5. Use trusted offline records of the same disk layout.
@@ -66,13 +68,16 @@ cannot establish that two builds with the same kernel release match.
   the target system and the local desktop user's numeric seat UID.
   The public cover helper reads `YLP_SEAT_UID` at runtime.
 * Build the [sensor listener](pd/) using the matching Linux UAPI.
-  In the stage 1 Nix shell, with `LINUX` pointing to the prepared Linux
-  tree and `LOCAL` to the owner-only directory, run
+  In the host shell, export `LINUX` and `LOCAL` as absolute paths to
+  the prepared Linux tree and the private input directory. The [daily
+  build](../docs/local-build.md) stages the modules under `$LOCAL/ylp`.
 
 ```sh
-"$TARGET_CC" -static -pthread -std=gnu11 -Wall -Wextra -Werror -O2 \
+nix-shell stage1/shell.nix --pure --keep LINUX --keep LOCAL --run '
+  "$TARGET_CC" -static -pthread -std=gnu11 -Wall -Wextra -Werror -O2 \
   -iquote "$LINUX/include/uapi/misc" stage1/pd/{daemon,service,provider}.c \
   -o "$LOCAL/ylp/ylp-sensors-pd"
+'
 ```
 
 The listener's board-specific sensor registry remains a local stage 2
@@ -86,7 +91,7 @@ nested checksums relative to their respective directories. Keep the
 top-level checksum file outside the set it describes.
 
 ```sh
-set -eu
+set -euo pipefail
 umask 077
 export LC_ALL=C
 (cd "$LOCAL/slot192" && sha256sum ylp_pcm40.ko > SHA256SUMS)

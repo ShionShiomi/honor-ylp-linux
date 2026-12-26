@@ -13,19 +13,24 @@ Linux v7.4 适配源码，12 月 26 日早期留用卷的内核版本另列。�
 
 ## 1. Linux
 
-Run from the checkout root. Start a pure shell and set absolute paths
-inside it. Use a new, owner-only ASCII work path without spaces.
+Run from the checkout root. For offline use, cache the pinned Nixpkgs
+and tool dependencies in advance. In the host shell, set and export
+`WORK` and `KERNEL_GIT` as absolute paths. Use a new, owner-only ASCII
+work directory without spaces outside any Git checkout. The local Linux
+Git repository must contain [the pinned commit](../kernel/upstream).
 Prepare the five files in [daily-firmware.sha256](../kernel/daily-firmware.sha256)
 under `$WORK/seed/firmware`. The build checks their hashes, the effective
 configuration, kernel notes and presence of all five files in Image.
 Use a real Linux directory. Kbuild looks for firmware next to it.
 
-从仓库根目录打开下列 shell，进入后再设置绝对路径。WORK 使用只允许本人访问、
-不含空格的全新 ASCII 路径。先按上述清单在 `$WORK/seed/firmware` 下准备五件
+离线使用前缓存固定版本的 Nixpkgs 与构建依赖。在仓库根目录的主机 shell 中
+设置并导出 `WORK` 和 `KERNEL_GIT` 的绝对路径。前者为所有 Git 工作树外、
+仅本人可访问且不含空格的全新 ASCII 目录，后者为含[固定提交](../kernel/upstream)
+的本地 Linux Git 仓库。先按上述清单在 `$WORK/seed/firmware` 下准备五件
 本地固件。Linux 源目录与 seed 同级，不使用 Linux 源目录软链接。
 
 ```sh
-nix-shell tools/daily/shell.nix --pure
+nix-shell tools/daily/shell.nix --pure --keep WORK --keep KERNEL_GIT
 ```
 
 ```sh
@@ -48,12 +53,14 @@ notes，请使用同次构建的两项文件。
 
 `BASE_DTB` is the previous integrated **Linux** board tree with SHA-256
 `000d922076124a3be4154b477db95f01588e596eedcc6d535c186121ac9f33ce`.
+Set `BASE_DTB` to its absolute path **inside the daily shell**.
 The Audio41 joint source and its idle, bus and VA overlays are missing
 from this export. A stock FDT, the U-Boot control FDT and the standalone
 preview DTB cannot replace it. The final tree includes landscape camera
 orientation, DP and the three microphones. The flash stays disabled.
 
-须另备上述摘要的 Linux 基础树。当前缺少 Audio41 的组合源码及三份覆盖层。
+须另备上述摘要的 Linux 基础树，在日用 shell 内设置 `BASE_DTB` 绝对路径。
+当前缺少 Audio41 的组合源码及三份覆盖层。
 原厂 FDT、引导控制树和预览 DTB 均不能代替。最终板树含横屏三摄、DP、三麦，
 闪光灯保持禁用。
 
@@ -81,21 +88,34 @@ cp "$WORK/local/Image" "$WORK/board.dtb" "$WORK/payload/"
 
 ## 3. Early userspace and ext4 / 第一阶段与封装
 
-Follow the [stage 1 recipe](../stage1/README.md) with
-`LOCAL=$WORK/local`, `OUT=$WORK/payload` and `LINUX=$WORK/linux`.
-Add the same local command line to both directories. The recipe lists
-the extra firmware, layout, root, service and authorized public key inputs.
-For a source-only check use the first command below. For a complete
-payload, run the second command in the daily shell after generating
-`$OUT/SHA256SUMS`.
+Leave the daily shell. Run the next commands from the host shell at the
+checkout root. The source check works independently of the local inputs.
 
-按[第一阶段说明](../stage1/README.md)补齐固件、磁盘布局摘要、根系统、
-服务模板和公钥等输入，两处使用相同的 cmdline。第一条命令可独立检查源码，
-第二条须在上述日用 shell 内、四文件清单生成后执行。
+先退出日用 shell。以下命令均从仓库根目录的主机 shell 发起。源码自查可单独执行。
 
 ```sh
 nix-shell stage1/shell.nix --pure --run 'python3 -IB stage1/build.py --check'
-python3 -IB tools/volume.py "$OUT" "$WORK/local.ext4"
+```
+
+For the full build, set the paths below, then follow the [stage 1 recipe](../stage1/README.md).
+Supply the local command line as `$LOCAL/cmdline` and copy it to
+`$OUT/cmdline` before making the four-file manifest. Keep the stage 1
+inputs and the four-file payload in separate directories.
+
+完整构建先设置下列路径，再按[第一阶段说明](../stage1/README.md)补齐本地输入。
+将启动参数写入 `$LOCAL/cmdline`，生成四文件清单前将它复制到 `$OUT/cmdline`。
+第一阶段输入与封装目录分开存放。
+
+```sh
+export LOCAL="$WORK/local" OUT="$WORK/payload" LINUX="$WORK/linux"
+```
+
+After the recipe creates `$OUT/SHA256SUMS`, build the volume.
+第一阶段生成四文件清单后再封装。
+
+```sh
+nix-shell tools/daily/shell.nix --pure --keep OUT --keep WORK --run \
+  'python3 -IB tools/volume.py "$OUT" "$WORK/local.ext4"'
 ```
 
 The packer fixes ext4 metadata, checks the filesystem and reads back all
