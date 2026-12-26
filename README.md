@@ -1,6 +1,6 @@
 # Mainline Linux on HONOR MagicPad 3 Pro
 
-**YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · v0.1.0 source release**
+**YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · [v0.1.0 source release](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.0)**
 
 [中文导览](docs/zh-CN.md) · [Getting started](docs/getting-started.md) · [Hardware status](docs/hardware.md) · [Build](docs/build.md) · [Full-system input checklist](docs/full-build.md) · [Boot layout](docs/boot-layout.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
@@ -9,9 +9,9 @@ Pogo keyboard and touchpad support, and a minimal NixOS stage 2 example.
 HONOR does not maintain it. Some changes are board-specific and remain outside
 upstream Linux.
 
-**Start with an offline build.** The public target uses an inherited display
-framebuffer and omits the tablet's boot integration, firmware, calibration
-and personal desktop. There is no flashable image. Keep the base DTB off
+**Start with the [preview build](docs/build.md).** Its base device tree
+uses an inherited framebuffer. The preview omits boot integration,
+firmware, calibration and the personal desktop. There is no flashable image. Keep the base DTB off
 a working tablet. See [boot and partition formats](docs/boot-layout.md)
 for the integrated system and how the artifacts relate to one another.
 
@@ -94,11 +94,12 @@ the test conditions, open issues and details of each build.
 | Directory | Contents |
 | --- | --- |
 | [board](board/) | Base DTS, PMIC and PHY wiring, optional radio, audio, camera and DisplayPort fragments |
-| [kernel](kernel/) | [Ordered patches](kernel/series), preview configuration, [source checksums](kernel/files.sha256) and [credits](kernel/CREDITS) |
+| [kernel](kernel/) | [Ordered patches](kernel/series), preview and daily configurations, [source checksums](kernel/files.sha256) and [credits](kernel/CREDITS) |
+| [stage1](stage1/) | Early userspace, read-only slot check, NixOS root selection and local initramfs builder |
 | [u-boot](u-boot/) | BM01 source, board defconfig, AArch64 build, menu preview and host tests |
 | [pogo](pogo/) | UART relay client, UHID keyboard and touchpad, cover and display handling |
 | [nixos](nixos/) | Minimal stage 2, optional desktop modules, USB handoff and offline tests |
-| [tools](tools/) | Source preparation, builds, DT wiring checks, mock tests and optional diagnostics |
+| [tools](tools/) | Source preparation, builds, DT checks, tests and [offline ext4 assembly](tools/volume.py) |
 
 For attribution, redistribution and the firmware boundary, see
 [licensing by directory](LICENSE.md).

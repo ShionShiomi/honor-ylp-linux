@@ -14,11 +14,13 @@ patch series, build and verification record.
 | December 26 integration main | `73bf9633966db8c3dbb13d8d37c6e3176692f41d` |
 | December 26 first boot | `c982f3df48048aaba125f1a5ae72f0c21b1d289f` |
 | December 26 desktop update | `1c8cf98c4f331c778fecd9986b4a138ecfd9199d` |
+| Tagged source release | [v0.1.0](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.0) |
 | Previous public snapshot | [`b6285505`](https://github.com/ydog0654/honor-ylp-linux/commit/b6285505c6e4542c720fe7c3f3e8f4fc02424c3e) |
 
 The port and integration hashes identify snapshots in separate repositories.
-Only the [upstream commit](../kernel/upstream) is needed to build this
-export. The [series](../kernel/series) records the apply order, including
+To prepare the Linux source, use this checkout and the [upstream
+commit](../kernel/upstream). The [daily build](local-build.md) also requires
+local board inputs. The [series](../kernel/series) records the apply order, including
 the historical gap before 0004. The order matters. Use the complete series
 and the matching [board files](../board/) together.
 
@@ -187,7 +189,9 @@ stream. An explicit OUTPUT format change resends the input properties.
 
 On the integrated tablet, FFmpeg selected Iris through V4L2 M2M for H.264,
 HEVC, VP9 and AV1. All four 24-frame NV12 hashes matched the reference
-outputs. App transitions and sustained playback remain unverified.
+outputs. A [later foreground test](hardware.md#v010) observed HEVC
+Surface import after one episode change. Sustained playback and decoder
+selection across apps remain open.
 
 ## Dual-PHY USB role switching
 
@@ -277,6 +281,14 @@ in the Linux series.
 
 ## Public verification
 
+### v0.1.0 through 0097
+
+The [release replay](#v010) matched all 605 kernel entries. A clean
+checkout of the release also passed the 57 checks in the [media
+manifest](../nixos/media/files.sha256). The [tablet results](hardware.md#v010)
+use the integrated boot files and desktop. The counts below belong to
+earlier snapshots.
+
 ### Audit snapshot through 0094
 
 All **93 patches** applied to the pinned Linux v7.4 tree. All **598**
@@ -285,7 +297,7 @@ main sources byte for byte. The integration used targeted ARM64 builds
 and driver replays. The public export reused those checks and did not
 repeat a full kernel build or boot the preview.
 
-The [media manifest](../nixos/media/files.sha256) covers 35 files.
+The [media manifest at 88223ca](https://github.com/ydog0654/honor-ylp-linux/blob/88223ca40e1b6b56c2217cda63dbeca0267867d4/nixos/media/files.sha256) covered 35 files.
 The optional ALSA plugin was checked on x86-64 with PipeWire 1.6.12.
 The UCM patch reproduced the integrated HiFi changes. The two desktop
 modules evaluated together for AArch64, retaining camera and fallback
@@ -343,7 +355,7 @@ storage and HID paths. Integration fixtures exercised 64 role cycles,
 runtime and system PM and transient UDC removal during NCM setup. Host
 power, data rates, network return and wake were not tested in this public
 snapshot. Later integrated-device results are recorded in
-[hardware status](hardware.md#latest-integrated-daily-use-results-2026-12-25).
+[hardware status](hardware.md#integrated-system-status).
 
 ### Display snapshot (4d2c466)
 
@@ -358,7 +370,7 @@ did not include a full kernel link or a tablet run.
 ### Previous snapshot (80da415)
 
 A clean replay of 71 patches and 21 board files against the upstream pin
-matched [470 SHA-256 entries](../kernel/files.sha256). A separate Git
+matched [470 SHA-256 entries](https://github.com/ydog0654/honor-ylp-linux/blob/80da415fd71f85886d5d0a528baf5a351a47153c/kernel/files.sha256). A separate Git
 index replay matched the entire Linux port tree except its local
 contributor instructions. The preview keeps its own release suffix
 and embeds no firmware.

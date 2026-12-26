@@ -4,12 +4,14 @@
 
 <a id="latest-integrated-daily-use-results-2026-12-25"></a>
 
-## Integrated system status (2026-12-26)
+<a id="integrated-system-status-2026-12-26"></a>
 
-The [daily build](#december-26-daily-build) ran on a YLP-W00 VB with the
-integrated boot chain, device tree, firmware, modules and desktop. This
-table combines results from several builds on that tablet. The
-[public source preview](sources.md) has offline coverage only.
+## Integrated system status
+
+The table combines evidence from several integrated builds on one
+YLP-W00 VB. See [v0.1.0](#v010) for the release boot and media tests
+and [December 26](#december-26-daily-build) for the earlier daily build.
+The [public preview target](build.md) has offline coverage only.
 
 | Area | Observed on the integrated device | Remaining limits |
 | --- | --- | --- |
@@ -20,8 +22,8 @@ table combines results from several builds on that tablet. The
 | [Audio](#audio) | Three-channel capture, automatic processing and release with DP unplugged. Earlier low-volume V9 playback. | Speech quality, array synchronization, calibrated audio, analog headsets and PCM40 recovery after a temperature-read rejection. |
 | USB-C | NCM peripheral at 480 Mbps. USB 3.0 storage mounted at a negotiated link rate of 5 Gbps. | An insertion produced a USB 2 path error. USB 2-only Host, both orientations, role changes and 10 Gbps await further testing. |
 | [DisplayPort Alt Mode](#displayport-alt-mode) | Implemented and checked offline. | No on-device negotiation, external picture or sound verified. |
-| Power and suspend | [Battery-only wake](#battery-only-resume) and overnight suspend succeeded; about 135 mW average estimated from the battery gauge. | Exact wake failure mechanism, deep-resource state and repeatability remain open. Peak charge negotiation not characterized. |
-| [Android apps and video](#screen-on-power-and-video) | Droidloom ran on the tablet. The pinned Codec2 process matched the tested fix. Earlier HEVC 8/10-bit ByteBuffer output matched reference samples. | Surface output, HDR, application decoder selection and net power savings remain unverified. |
+| Power and suspend | [Earlier battery-only tests](#battery-only-resume) included an overnight run estimated at 135 mW. The audit build resumed on a power-key press after 255 seconds. | No new standby power estimate. [PCIe L2 timeout](#v010) remains open. Early wakes stopped after rollback according to the owner. |
+| [Video and Android apps](#v010) | mpv and Firefox used Iris for H.264. One foreground HEVC stream used Surface import in Droidloom. Earlier [ByteBuffer tests](#screen-on-power-and-video) matched 8/10-bit samples. | Apps can still choose software decoding. HDR, sustained playback and net power savings across workloads remain unverified. |
 | [Cameras](#cameras) | Three RAW streams tested separately, main autofocus, CPU software ISP and PipeWire. GNOME Snapshot switched sources and saved three photos. | Flash disabled. ISP parameters estimated. Full calibration, camera resume and long-run tests pending. |
 | Backlight efficiency | Manual brightness and [Medium CABL](integration.md#optional-desktop-sources) demonstrated. | Savings vary with content. Brightness restoration across different saved levels needs further testing. |
 
@@ -53,8 +55,9 @@ The public source excludes Droidloom and proprietary media dependencies.
 Earlier suspend tests logged a PCIe L2 timeout (state `0x12`). An
 experimental reset change broke Wi-Fi resume and is excluded. Some earlier
 USB-connected runs woke early. The owner observed no recurrence after
-rollback. The wake source was not established. DisplayPort Alt Mode, USB 10 Gbps and Linux B/B2 boot remain
-unverified on hardware. Camera flash stays disabled.
+rollback. The wake source was not established. DisplayPort Alt Mode,
+USB 10 Gbps and Linux B/B2 boot remain unverified on hardware. Camera
+flash stays disabled.
 
 ### December 26 daily build
 
@@ -128,8 +131,8 @@ the external display works.
 
 ## Subsystem tests
 
-The following tests used several Linux 7.4 builds on 2026-12-26. Short
-Linux revisions identify the kernel for each test.
+These tests span several Linux 7.4 builds. The audit build used Linux
+`0589aabe9`. The [release boot](#v010) used `b8205657a`.
 
 ### Cameras
 
@@ -139,7 +142,12 @@ three sensors. A temporary [libcamera 0.8.0 build](../nixos/media/camera/)
 corrected the earlier mosaic and mounting metadata on that kernel.
 The front preview was upright in landscape and the visible magenta cast
 disappeared. The updated driver and board sources provide the corrected
-metadata directly. That kernel still needs an on-device boot test.
+metadata directly.
+
+The later audit kernel booted with those changes. Each sensor delivered
+four RGB888 frames through the CPU SoftISP, and closing each stream
+restored all 12 monitored power states. The photo and autofocus results
+below came from the earlier isolated session.
 
 A single GNOME Snapshot 51.0 process switched from front to main to
 macro and back to main on an isolated PipeWire graph. Full RGB decoding
@@ -216,17 +224,21 @@ The test script stopped on exit code 1. PipeWire 1.6.12's `pw-cat`
 exits its main loop on SIGINT and returns zero only after drain. The
 sample and release observations come from that same run. A SoundWire
 parity warning appeared at startup. Its connection to capture is unknown.
-Speech quality, physical synchronization, application-specific routing
-and end-to-end latency remain open.
+
+On the audit build, two more recording cycles each delivered 65,536
+processed samples and closed the PCM. Both clients returned 1 after
+SIGINT. Speech quality, physical synchronization, application-specific
+routing and end-to-end latency remain open.
 
 **Speakers.** On `d9832d7e8`, the six-speaker output passed left/right
 checks and a low-volume comparison with the effect off, V8 and V9.
 Mode changes, mute and short-stream cleanup worked. One USB-connected
 suspend resumed with V9 active. The integrated desktop subsequently
 switched the default to V9 Standard, retaining the existing limits and
-protection. A virtual sink verified the new default. Its first physical
-playback after boot, individual speaker response and high-volume
-performance remain unverified.
+protection. A virtual sink verified the new default. The audit build
+subsequently played a 48 kHz stereo stream through the protected
+six-speaker path and released it. Individual speaker response and
+high-volume performance remain unverified.
 
 ### Screen-on power and video
 
@@ -247,12 +259,13 @@ each, using NV12 for Main and P010 for Main 10. Both reached end of
 stream. The test restored the original service. It did not establish
 Surface or HDR output, nor a change in how often apps use the decoder.
 
-The later integrated desktop pins the repaired Codec2 service to its
+The December 26 desktop pinned the repaired Codec2 service to its
 matching Droidloom 0.1.0-73 runtime, image and base. Both the installed
 file and running process matched `c875610f` without an override. The
 update check rejected mismatched package sets offline. No live upgrade,
 Android app decoding or Surface comparison ran in this check. The public
-repository omits the service binary and desktop updater.
+repository omits the service binary and desktop updater. See [v0.1.0](#v010)
+for later foreground playback and Surface import.
 
 ### DisplayPort Alt Mode
 
@@ -363,7 +376,7 @@ Earlier integrated builds also returned from two USB-connected cycles.
 The power key and RTC runs recorded 82.190066 s and 74.999254 s of APSS
 residency respectively. Those builds used an earlier userspace writer.
 The dual-PHY peripheral connected at 480 Mbps in either orientation.
-The [later Host test](#integrated-system-status-2026-12-26)
+The [later Host test](#integrated-system-status)
 established 5 Gbps mass-storage enumeration.
 
 ## Dual DSI display

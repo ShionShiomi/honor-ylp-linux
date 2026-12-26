@@ -3,7 +3,7 @@
 [中文](#中文) · [Getting started](docs/getting-started.md) · [Current hardware status](docs/hardware.md) · [Licensing](LICENSE.md)
 
 Contributions to this independent YLP-W00 Linux port are welcome.
-Read the [source-preview boundary](docs/getting-started.md) before
+Read the [build and deployment limits](docs/getting-started.md#3-understand-the-outputs) before
 attempting hardware integration.
 
 ## Report an issue

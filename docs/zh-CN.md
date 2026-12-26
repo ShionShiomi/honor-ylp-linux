@@ -2,7 +2,7 @@
 
 [English](../README.md) · [快速开始](getting-started.md#中文快速开始) · [硬件状态](hardware.md) · [启动链与分区](boot-layout.zh-CN.md) · [完整构建依赖](full-build.zh-CN.md) · [贡献指南](../CONTRIBUTING.md#中文) · [更新记录](../CHANGELOG.md)
 
-**YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · v0.1.0 源码发布版**
+**YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · [v0.1.0 源码发布版](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.0)**
 
 本项目为独立社区适配，并非荣耀官方项目。公开仓提供内核补丁、设备树、独立 U-Boot 移植、Pogo 键盘与触控板支持及最小 NixOS 第二阶段示例。
 
@@ -30,10 +30,11 @@ cd "$HOME/honor-ylp-linux" && tools/preview.sh "$HOME/ylp-preview" full
 
 早期审计卷拔线挂起约 255 秒后短按唤醒正常，缺少电量端点，无法据此估算待机功耗。机主确认回退后未再提前唤醒，历史唤醒源未定。PCIe L2 超时单独跟踪。DP、USB 10 Gbps 和 B/B2 启动待实机确认，闪光灯保持禁用。
 
-
 [GNOME 亮度模块](../nixos/desktop/brightness.nix)默认启用 Medium 内容自适应背光（CABL），可用 `services.ylp-cabl.enable = false;` 关闭。集成系统在 165 Hz、亮度请求 1052/4095 的静态桌面实测整机节电 0.350 W（7.65%），机主未发现画面异常。收益随内容和亮度变化。最小预览系统不加载该桌面模块。
 
 ### 2026-12-26 更新
+
+以下记录按当时的集成版本列出，另注明后续审计结果。正式卷的首启范围见 [v0.1.0 实测](hardware.md#v010)。
 
 [BM01 启动管理器](boot-layout.zh-CN.md#bm01-菜单)已在集成版平板上从 Linux A 进入 NixOS 桌面。机主另行确认能唤出菜单、移动选项并用电源键确认。选择 Linux A/B 不切换 Android 槽位。菜单默认项只在本轮启动有效，重启恢复封装预设值。公开仓可[构建 ELF 并预览菜单](../u-boot/README.md#build-and-preview)。Linux B、B2 救援、菜单 Fastboot、Shell 和电源动作仍限离线验证。
 
@@ -41,11 +42,11 @@ cd "$HOME/honor-ylp-linux" && tools/preview.sh "$HOME/ylp-preview" full
 
 [补丁与版本](sources.md#board-driver-audit)记录了新增的七组修复。当时含三摄改动的公开源码从 Linux v7.4 重放 94 份补丁，600 项文件与内核 main 一致。[公开构建](build.md#joint-camera-and-audio-checks)可选 `YLP_JOINT=1`，仅做离线验证。以下实测涵盖多次集成构建，所需固件、校准和个人桌面另行配套。
 
-- [三摄](hardware.md#cameras)均通过 RAW10 采集、CPU SoftISP 和 PipeWire 输出。横屏方向与三路 BGGR 色序已修正。主摄报告合焦。GNOME Snapshot 在留用内核的临时视频会话中切换三路并分别拍照，三张横图均可解码，前摄正立且偏紫消失。关闭、重开再退出后资源恢复。[可选相机模块和调校](../nixos/media/camera/)保留估算标记。新内核、正常桌面门户、持流休眠和实拍标定待验，闪光灯延期并保持禁用。
-- [三麦](hardware.md#audio)与 DP 音频共卡。采用[可选的 PipeWire 1.6.12 与 UCM 修正](build.md#optional-dp-audio)后，无外屏时普通录音可启用三路 48 kHz 输入和单声道增强输出。主动中断后确认硬件已释放。脚本对 `pw-cat` 退出码的断言失败，原始回读保留，未复录。音质和物理同步待验。
-- [六扬声器](hardware.md#audio)通过低音量试听及一次插线休眠恢复。集成桌面默认开启 V9，保留原有保护。默认开启后的首次实体输出仍待核验。
+- [三摄](hardware.md#cameras)均通过 RAW10 采集、CPU SoftISP 和 PipeWire 输出。横屏方向与三路 BGGR 色序已修正。主摄报告合焦。GNOME Snapshot 在留用内核的临时视频会话中切换三路并分别拍照，三张横图均可解码，前摄正立且偏紫消失。关闭、重开再退出后资源恢复。[可选相机模块和调校](../nixos/media/camera/)保留估算标记。后续审计内核已启动，各传感器通过 CPU SoftISP 输出 4 帧，关闭后 12 项电源状态均恢复。正常桌面门户、持流休眠和实拍标定待验。
+- [三麦](hardware.md#audio)与 DP 音频共卡。采用[可选的 PipeWire 1.6.12 与 UCM 修正](build.md#optional-dp-audio)后，无外屏时普通录音可启用三路 48 kHz 输入和单声道增强输出。主动中断后确认硬件已释放。该次脚本因 `pw-cat` 退出码为 1 而停止。后续审计卷完成两轮录停，每轮获得 65,536 个增强样本，PCM 均关闭。音质和物理同步待验。
+- [六扬声器](hardware.md#audio)通过低音量试听及一次插线休眠恢复。集成桌面默认开启 V9，保留原有保护。后续审计卷通过 48 kHz 双声道播放及释放，未单独评价每个扬声器的听感。
 - [亮屏与视频](hardware.md#december-26-daily-build)在 165 Hz、亮度 483、CABL Medium 下，USB 供电时整机估算空闲 3.880 W，无声 H.264 硬解不渲染 3.852 W。差值处于波动范围，无法据此量化硬解增量。
-- [Droidloom 0.1.0-73](hardware.md#screen-on-power-and-video) 的修复版 Codec2 已随集成桌面固定，运行进程与安装文件一致。HEVC 8/10 位逐样本对照来自此前的 ByteBuffer 测试，应用选路、Surface 和 HDR 待验。
+- [Droidloom 0.1.0-73](hardware.md#screen-on-power-and-video) 当时的 Codec2 运行进程与安装文件一致。HEVC 8/10 位逐样本对照来自此前的 ByteBuffer 测试。后续 [Surface 实测](hardware.md#v010)仅覆盖一次前台换集，HDR 待验。
 - [USB-C DP Alt Mode](hardware.md#displayport-alt-mode)已实现并完成离线检查，外屏协商、画面、双声道音频、USB 共存、热插拔和休眠恢复均待实机验收。
 
 ### 2026-12-25 更新
@@ -54,13 +55,13 @@ cd "$HOME/honor-ylp-linux" && tools/preview.sh "$HOME/ylp-preview" full
 - [触控服务](../nixos/readiness/touch.nix)随显示管理器拉起，保留面板和输入流就绪检查。两次启动对照中，触控上报从 17.46 秒提前至 5.94 秒，早于登录界面的 6.50 秒。
 - GNOME Shell 51.1 直接复用二进制包，仅覆盖亮度脚本，处理内屏缺少 EDID 时保存亮度报错的问题。修正服务对会话 `PATH` 的覆盖后，重启实测 GIO 可见应用从 11 个恢复到 31 个，含“设置”。亮度脚本通过保存和重载回放，不同亮度跨重启恢复仍待复核。
 
-以下为同一台 YLP-W00 VB 集成系统的历次实机结果：
+### 历次集成系统实测摘要
 
 - NixOS 已能从原生 UFS 启动，MCQ 和挂起恢复有实测。
 - 3200×2136 原生双 DSI 显示、120/165 Hz、Wayland 硬件加速。
 - 触控、Pogo 键盘与触控板、无线、扬声器、双声道录音和视频硬解。
 - USB-C 双角色，NCM 外设模式及 USB Host U 盘 5 Gbps 链路已实测（并非吞吐量）。
-- 拔线 s2idle 唤醒成功，过夜 7 小时 15 分钟掉电 2 个百分点，按约 49 Wh 名义容量估算平均 135 mW。
+- [早期集成版](hardware.md#overnight-standby)拔线 s2idle 唤醒成功，过夜 7 小时 15 分钟掉电 2 个百分点，按约 49 Wh 名义容量估算平均 135 mW。
 - 机主确认集成版 Droidloom 实机测试通过。
 
 PCM40 在温度读取被拒后的自然恢复、显示稳定性、睡眠重复性和 USB 兼容性仍待观察。详见[硬件状态与实测证据](hardware.md)。

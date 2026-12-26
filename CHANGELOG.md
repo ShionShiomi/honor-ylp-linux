@@ -2,13 +2,12 @@
 
 [Overview](README.md) · [中文导览](docs/zh-CN.md) · [Hardware evidence](docs/hardware.md) · [Source and patch history](docs/sources.md)
 
-This log summarizes public source milestones, not installable-image
-releases. Dates refer to source publication history. Integrated-device
-results are identified separately in the hardware document.
+This log tracks source releases. Dates use UTC+8. See the
+[hardware notes](docs/hardware.md) for the integrated tablet results.
 
 ## v0.1.0 · 2026-12-27
 
-First tagged source release for YLP-W00 VB. Integrated tablet builds
+[First tagged source release](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.0) for YLP-W00 VB. Integrated tablet builds
 require [additional local inputs](docs/full-build.md).
 
 - Publish the [daily build process](docs/local-build.md), including the
@@ -17,8 +16,6 @@ require [additional local inputs](docs/full-build.md).
   All 605 kernel manifest entries match the integrated port.
 - Add [optional FFmpeg, mpv and Firefox recipes](nixos/media/iris/).
   Document [on-device video results and known suspend issues](docs/hardware.md#v010).
-
-
 - Add the [camera desktop module](nixos/media/camera/) and
   [kernel patch 0095](kernel/0095-ylp-camera-experience.patch).
   Correct the fixed BGGR modes and landscape orientation. Document the
@@ -60,7 +57,7 @@ require [additional local inputs](docs/full-build.md).
   with PipeWire 1.6.12 so the microphone remains available without an
   external display. Check DP output state before suspend.
 - Record the [integrated daily build](docs/hardware.md#december-26-daily-build),
-  [post-root confirmation](docs/boot-layout.md#boot-success-after-switching-root),
+  [post-root confirmation](docs/boot-layout.md#slot-checks-and-root-selection),
   connected suspend and wake, three-microphone capture and release,
   GLES, Iris, power measurements and the running Codec2 revision.
 
@@ -128,8 +125,9 @@ Earlier development and exact per-subsystem changes are recorded in
 
 ## 中文索引
 
-- 12 月 26 日同步[全板驱动审计](docs/sources.md#board-driver-audit)和 [MM3/MM5 共卡修正](docs/build.md#optional-dp-audio)。更新[切根后的启动确认](docs/boot-layout.zh-CN.md#切根后的启动确认)、日用卷挂起恢复、硬解功耗与 Codec2 进程核对结果。
+- 12 月 27 日发布 [v0.1.0](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.0)。提供[日用配置、第一阶段和离线制卷入口](docs/local-build.md)，合入驱动审计修复和 Iris 视频优化。见[正式卷首启与视频实测](docs/hardware.md#v010)。
 
+- 12 月 26 日同步[全板驱动审计](docs/sources.md#board-driver-audit)和 [MM3/MM5 共卡修正](docs/build.md#optional-dp-audio)。更新[切根后的启动确认](docs/boot-layout.zh-CN.md#槽位检查与根系统选择)、日用卷挂起恢复、硬解功耗与 Codec2 进程核对结果。
 - 12 月 26 日发布 [BM01 启动管理器](docs/boot-layout.zh-CN.md#bm01-菜单)、版本清单和主机菜单预览。集成版默认 A 启动和菜单基本交互实测通过。
 - 12 月 26 日增加[三麦自动录音处理](docs/build.md#automatic-microphone-processing)。主机验证自动启停，平板验证无外屏时的采集和释放。
 - 12 月 26 日合入三摄、三麦、扬声器 V9、亮屏优化和 DP 外接显示相关适配。各项[实测范围](docs/zh-CN.md#2026-12-26-更新)分开记录，DP 仍待实机验收。

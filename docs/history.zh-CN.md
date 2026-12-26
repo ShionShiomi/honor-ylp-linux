@@ -17,21 +17,11 @@
 
 ## 离线复核
 
-在安装 Git 和 Nix 的 x86-64 Linux 主机上，从仓库根目录运行。把 `/path/to/linux-git` 换成包含[指定提交](../kernel/upstream)的 Linux 仓库。没有本地仓库时可按[构建说明](build.md)获取上游源码。
+本节数据对应旧版 [43a422c](https://github.com/ydog0654/honor-ylp-linux/blob/43a422c0c9fde52a4354965acbe1b8d797cf5d03/README.md)。当前版本请按[构建说明](build.md)或[平板原生构建指南](tablet-build.zh-CN.md)操作。
 
-```sh
-nix-shell --pure
-work=$(mktemp -d)
-tools/prepare.sh /path/to/linux-git "$work/linux"
-tools/test.sh
-tools/build.sh "$work/linux" "$work/obj" check
-tools/build.sh "$work/linux" "$work/obj" full
-```
-
-- `prepare.sh` 按[清单](../kernel/series)重放 78 个补丁，复制板级 DTS，并核对 [471 个文件的摘要](../kernel/files.sha256)。
+- 当时的 `prepare.sh` 按[清单](https://github.com/ydog0654/honor-ylp-linux/blob/43a422c0c9fde52a4354965acbe1b8d797cf5d03/kernel/series)重放 78 份补丁，复制板级 DTS，并核对 [471 项文件摘要](https://github.com/ydog0654/honor-ylp-linux/blob/43a422c0c9fde52a4354965acbe1b8d797cf5d03/kernel/files.sha256)。
 - `test.sh` 在主机上用临时文件、模拟事件和本地套接字运行 8 个脚本，不连接平板。
-- `check` 编译 67 个内核对象和基础 DTB，另核对双无线、RTC、USB2 双角色、双 PHY 和 MCQ 接线。`full` 继续链接内核、树内模块和 2 个外部 Pogo 模块。
-- 离开内核构建环境后可用 `nix-instantiate nixos -A rootfs` 求值最小 NixOS。该示例不启动桌面、远程登录或平板专属服务。
+- [当时的构建脚本](https://github.com/ydog0654/honor-ylp-linux/blob/43a422c0c9fde52a4354965acbe1b8d797cf5d03/tools/build.sh)列出 68 个内核对象和基础 DTB，另核对双无线、RTC、USB2 双角色、双 PHY 和 MCQ 接线。`full` 继续链接内核、树内模块和 2 个外部 Pogo 模块。
 
 ## U-Boot 源码
 
