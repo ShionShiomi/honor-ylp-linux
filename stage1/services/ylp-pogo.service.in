@@ -1,0 +1,17 @@
+[Unit]
+Description=YLP-W00 Pogo keyboard and touchpad
+Requires=ylp-serial.service ylp-sensors.service
+After=systemd-udevd.service ylp-serial.service ylp-sensors.service
+ConditionPathExists=/run/ylp-usb-handoff
+
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+
+[Service]
+WorkingDirectory=/run/ylp/pogo
+UMask=0077
+Restart=on-failure
+RestartSec=2s
+RestartPreventExitStatus=78
+ExecStartPre=@SHA256SUM@ --quiet --strict -c SHA256SUMS
+ExecStart=@PYTHON3@ -EBs /run/ylp/pogo/auto.py @INSMOD@
