@@ -1,0 +1,107 @@
+diff --git a/android/media/droidloom-v4l2-c2/V4l2Decoder.cpp b/android/media/droidloom-v4l2-c2/V4l2Decoder.cpp
+index c075e54dd52782a88228b1c2ad6841a7272ec23a..88e851ea3df6383bea7c62c59513fae1c8ff1385 100644
+--- a/android/media/droidloom-v4l2-c2/V4l2Decoder.cpp
++++ b/android/media/droidloom-v4l2-c2/V4l2Decoder.cpp
+@@ -17,6 +17,7 @@
+ #include <chrono>
+ #include <cinttypes>
+ #include <cstring>
++#include <optional>
+ #include <thread>
+ #include <utility>
+
+@@ -592,32 +593,37 @@ void V4l2Decoder::process(const std::unique_ptr<C2Work>& work,
+     const bool eos = (work->input.flags & C2FrameData::FLAG_END_OF_STREAM) != 0;
+     const bool isCsd = (work->input.flags & C2FrameData::FLAG_CODEC_CONFIG) != 0;
+
+-    std::vector<uint8_t> inputData;
+-    if (!work->input.buffers.empty()) {
+-        const auto& buf = work->input.buffers[0];
+-        const auto& blocks = buf->data().linearBlocks();
+-        if (!blocks.empty()) {
+-            C2ReadView rview = blocks[0].map().get();
+-            if (rview.error() != C2_OK) {
+-                work->result = rview.error();
+-                work->workletsProcessed = 1u;
+-                return;
+-            }
+-            if (rview.capacity() > 0) {
+-                inputData.assign(rview.data(), rview.data() + rview.capacity());
+-            }
++    std::optional<C2ConstLinearBlock> input;
++    if (!work->input.buffers.empty() && work->input.buffers.front()) {
++        const auto& blocks = work->input.buffers.front()->data().linearBlocks();
++        if (!blocks.empty() && blocks.front().size()) {
++            input.emplace(blocks.front());
+         }
+     }
+
++    // Keep only the block while waiting for a slot. Do not hold a mapping
++    // across polling, client callbacks or QBUF.
++    const auto readInput = [&](const auto& copy) {
++        C2ReadView view = input->map().get();
++        if (view.error() != C2_OK || view.capacity() != input->size() || !view.data()) {
++            failWork(work, view.error() != C2_OK ? view.error() : C2_CORRUPTED);
++            return false;
++        }
++        copy(view.data(), view.capacity());
++        return true;
++    };
++
+     if (isCsd) {
+         // Only H.264/HEVC carry in-band Annex-B parameter sets in FLAG_CODEC_CONFIG.
+         // VP9 WebM CodecPrivate and AV1 av1C boxes are container metadata and must not
+         // be prepended to bitstream frames.
+         const bool isAnnexBCodec = (mDecIntf->codec() == DecoderCodec::AVC ||
+                                     mDecIntf->codec() == DecoderCodec::HEVC);
+-        if (isAnnexBCodec && !inputData.empty()) {
+-            mCsdPending.insert(mCsdPending.end(), inputData.begin(), inputData.end());
+-            mCsdSaved.insert(mCsdSaved.end(), inputData.begin(), inputData.end());
++        if (isAnnexBCodec && input) {
++            if (!readInput([&](const uint8_t* data, size_t size) {
++                    mCsdPending.insert(mCsdPending.end(), data, data + size);
++                    mCsdSaved.insert(mCsdSaved.end(), data, data + size);
++                })) return;
+             mNeedCsdPrepend = false;
+         }
+         work->worklets.front()->output.flags = static_cast<C2FrameData::flags_t>(0);
+@@ -625,7 +631,7 @@ void V4l2Decoder::process(const std::unique_ptr<C2Work>& work,
+         return;
+     }
+
+-    if (inputData.empty()) {
++    if (!input) {
+         if (eos) {
+             drainHardware(pool, &work);
+             if (mErrorSignalled) return;
+@@ -668,19 +674,22 @@ void V4l2Decoder::process(const std::unique_ptr<C2Work>& work,
+     // Only AVC/HEVC populate the CSD buffers. Keep them until QBUF succeeds.
+     const auto& prefix = mNeedCsdPrepend ? mCsdSaved : mCsdPending;
+     const size_t capacity = std::min<size_t>(outMb.length, UINT32_MAX);
+-    if (prefix.size() > capacity || inputData.size() > capacity - prefix.size()) {
++    const size_t inputSize = input->size();
++    if (prefix.size() > capacity || inputSize > capacity - prefix.size()) {
+         ALOGE("V4L2 OUTPUT too small: csd=%zu input=%zu capacity=%zu",
+-              prefix.size(), inputData.size(), capacity);
++              prefix.size(), inputSize, capacity);
+         work->result = C2_BAD_VALUE;
+         work->workletsProcessed = 1u;
+         return;
+     }
+-    auto* dst = static_cast<uint8_t*>(outMb.addr);
+-    if (!prefix.empty()) {
+-        std::memcpy(dst, prefix.data(), prefix.size());
+-    }
+-    std::memcpy(dst + prefix.size(), inputData.data(), inputData.size());
+-    const size_t copyLen = prefix.size() + inputData.size();
++    if (!readInput([&](const uint8_t* data, size_t size) {
++            auto* dst = static_cast<uint8_t*>(outMb.addr);
++            if (!prefix.empty()) {
++                std::memcpy(dst, prefix.data(), prefix.size());
++            }
++            std::memcpy(dst + prefix.size(), data, size);
++        })) return;
++    const size_t copyLen = prefix.size() + inputSize;
+
+     const uint64_t frameIndex = work->input.ordinal.frameIndex.peeku();
+     if (!mDev.qbuf(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, outMb.index,

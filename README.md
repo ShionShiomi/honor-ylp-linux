@@ -1,6 +1,6 @@
 # Mainline Linux on HONOR MagicPad 3 Pro
 
-**YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · [v0.1.0 source release](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.0)**
+**YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · [v0.1.1 source release](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.1)**
 
 [中文导览](docs/zh-CN.md) · [Getting started](docs/getting-started.md) · [Hardware status](docs/hardware.md) · [Build](docs/build.md) · [Full-system input checklist](docs/full-build.md) · [Boot layout](docs/boot-layout.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
@@ -23,6 +23,17 @@ Check the [local firmware map](docs/firmware.md) and board dependencies first.
 update guide](docs/tablet-build.md) or [中文平板构建说明](docs/tablet-build.zh-CN.md).
 The default preview uses the same pinned tools and Kbuild targets on
 AArch64 and x86-64 Linux.
+
+## Changes in v0.1.1
+
+The [Droidloom Codec2 patch series](nixos/media/droidloom/) fixes a Surface
+buffer stall during hardware playback. The source release includes the
+finite-pool regression tests. The Android runtime and build inputs remain
+external. The kernel and boot components are unchanged.
+
+The [internal speaker volume curve](nixos/media/speaker/) gives finer
+control at low levels. Digital gain at 20% is 8.72 dB lower. The upper
+half of the slider is unchanged.
 
 ## Hardware status at v0.1.0
 

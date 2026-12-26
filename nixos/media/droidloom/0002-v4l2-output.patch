@@ -1,0 +1,220 @@
+diff --git a/android/media/droidloom-c2/DecoderInterface.cpp b/android/media/droidloom-c2/DecoderInterface.cpp
+index 59a3ec3e5280db262bc4083f45ca9ed6f5762c9f..ea298133ecc595c9d0e6db3c56317dd151e2ce07 100644
+--- a/android/media/droidloom-c2/DecoderInterface.cpp
++++ b/android/media/droidloom-c2/DecoderInterface.cpp
+@@ -357,8 +357,12 @@ DecoderIntf::DecoderIntf(const std::shared_ptr<C2ReflectorHelper>& reflector,
+ }
+
+-void DecoderIntf::setPictureSize(uint32_t w, uint32_t h) {
++c2_status_t DecoderIntf::setPictureSize(uint32_t w, uint32_t h) {
+     C2StreamPictureSizeInfo::output size(0u, w, h);
+     std::vector<std::unique_ptr<C2SettingResult>> failures;
+-    config({ &size }, C2_MAY_BLOCK, &failures);
++    const c2_status_t status = config({ &size }, C2_MAY_BLOCK, &failures);
++    if (status != C2_OK) {
++        return status;
++    }
++    return failures.empty() && size.width == w && size.height == h ? C2_OK : C2_BAD_VALUE;
+ }
+
+diff --git a/android/media/droidloom-c2/DecoderInterface.h b/android/media/droidloom-c2/DecoderInterface.h
+index 59fbf7803630b9d6d2391e45756191f5888436d4..18b359f34d72f5dadb0993ed0e5f4d89ba97a04c 100644
+--- a/android/media/droidloom-c2/DecoderInterface.h
++++ b/android/media/droidloom-c2/DecoderInterface.h
+@@ -37,5 +37,5 @@ public:
+     std::shared_ptr<C2StreamColorAspectsInfo::output> colorAspects() const { return mColorAspects; }
+
+-    void setPictureSize(uint32_t w, uint32_t h);
++    c2_status_t setPictureSize(uint32_t w, uint32_t h);
+     void setOutputDelay(uint32_t frames);
+     void setCodedColorAspects(const C2StreamColorAspectsInfo::input& aspects);
+diff --git a/android/media/droidloom-v4l2-c2/V4l2Decoder.cpp b/android/media/droidloom-v4l2-c2/V4l2Decoder.cpp
+index 32ce28f52f9ec79407b791cffbdb0881884b8713..5f4756aa62ace9cdc9c5c9ce2bf5d48e64896bc9 100644
+--- a/android/media/droidloom-v4l2-c2/V4l2Decoder.cpp
++++ b/android/media/droidloom-v4l2-c2/V4l2Decoder.cpp
+@@ -19,4 +19,5 @@
+ #include <cstring>
+ #include <thread>
++#include <utility>
+
+ #include <log/log.h>
+@@ -30,4 +31,13 @@ constexpr uint32_t kMinInputBufferSize = 2 * 1024 * 1024;
+ constexpr uint32_t kOutputBufferCount = 8;
+
++void failWork(const std::unique_ptr<C2Work>& work, c2_status_t status) {
++    auto& output = work->worklets.front()->output;
++    output.flags = static_cast<C2FrameData::flags_t>(0);
++    output.ordinal = work->input.ordinal;
++    output.buffers.clear();
++    work->result = status;
++    work->workletsProcessed = 1u;
++}
++
+ }  // namespace
+
+@@ -110,4 +120,19 @@ void V4l2Decoder::closeV4l2() {
+ }
+
++void V4l2Decoder::failSession(const std::unique_ptr<C2Work>* currentWork) {
++    // Fatal queue errors require a reset. Stop polling before returning work.
++    mErrorSignalled = true;
++    auto outstanding = std::move(mInFlightIndices);
++    closeV4l2();
++    if (currentWork && *currentWork && (*currentWork)->workletsProcessed == 0u) {
++        failWork(*currentWork, C2_CORRUPTED);
++    }
++    for (uint64_t index : outstanding) {
++        finishPending(index, [](const std::unique_ptr<C2Work>& w) {
++            failWork(w, C2_CORRUPTED);
++        });
++    }
++}
++
+ bool V4l2Decoder::setupCaptureQueue() {
+     if (mCaptureStreaming) {
+@@ -205,4 +230,7 @@ void V4l2Decoder::onRelease() {
+
+ c2_status_t V4l2Decoder::onFlush() {
++    if (mErrorSignalled) {
++        return C2_CORRUPTED;
++    }
+     if (!mInitialized) {
+         return C2_OK;
+@@ -290,5 +318,5 @@ bool V4l2Decoder::handleEvents(const std::shared_ptr<C2BlockPool>& pool,
+             if (!setupCaptureQueue()) {
+                 ALOGE("Failed to configure capture queue on SOURCE_CHANGE");
+-                mErrorSignalled = true;
++                failSession(currentWork);
+                 return false;
+             }
+@@ -305,4 +333,21 @@ void V4l2Decoder::deliverDecodedFrame(const DequeuedBuffer& dq,
+     mInFlightIndices.erase(frameIndex);
+
++    // Once CAPTURE has been dequeued, drain cannot recover this work.
++    // Finish either the synchronous work or the pending one, exactly once.
++    const auto complete = [&](const auto& fill) {
++        if (currentWork && *currentWork &&
++            (*currentWork)->input.ordinal.frameIndex.peeku() == frameIndex &&
++            (*currentWork)->workletsProcessed == 0u) {
++            fill(*currentWork);
++        } else if (!finishPending(frameIndex, fill)) {
++            ALOGV("No work for decoded frame %" PRIu64 " (flushed/dropped)", frameIndex);
++        }
++    };
++    const auto fail = [&](c2_status_t status) {
++        complete([status](const std::unique_ptr<C2Work>& w) {
++            failWork(w, status);
++        });
++    };
++
+     const uint32_t outW = mCaptureLayout.cropWidth ? mCaptureLayout.cropWidth : mCaptureLayout.width;
+     const uint32_t outH = mCaptureLayout.cropHeight ? mCaptureLayout.cropHeight : mCaptureLayout.height;
+@@ -325,4 +370,8 @@ void V4l2Decoder::deliverDecodedFrame(const DequeuedBuffer& dq,
+     if (err != C2_OK || !block) {
+         ALOGE("fetchGraphicBlock(%ux%u, fmt=0x%x) failed: %d", outW, outH, halFmt, err);
++        if (err == C2_BLOCKING) {
++            err = C2_TIMED_OUT;
++        }
++        fail(err == C2_OK ? C2_NO_MEMORY : err);
+         return;
+     }
+@@ -334,21 +383,25 @@ void V4l2Decoder::deliverDecodedFrame(const DequeuedBuffer& dq,
+     if (!ok) {
+         ALOGE("Failed to copy decoded frame into C2GraphicBlock");
++        fail(view.error() == C2_OK ? C2_CORRUPTED : view.error());
+         return;
+     }
+
+-    bool sizeChanged = (outW != mReportedWidth || outH != mReportedHeight);
+-    if (sizeChanged) {
+-        mReportedWidth = outW;
+-        mReportedHeight = outH;
+-        mDecIntf->setPictureSize(outW, outH);
+-    }
+-
+     std::shared_ptr<C2Buffer> outBuf = createGraphicBuffer(block, C2Rect(outW, outH));
+-    auto colorAspects = mDecIntf->colorAspects();
+-    if (colorAspects) {
+-        outBuf->setInfo(colorAspects);
++    if (!outBuf) {
++        fail(C2_NO_MEMORY);
++        return;
+     }
+-
+-    auto fillWork = [outBuf, sizeChanged, outW, outH](const std::unique_ptr<C2Work>& w) {
++    complete([this, outBuf, outW, outH](const std::unique_ptr<C2Work>& w) {
++        const bool sizeChanged = (outW != mReportedWidth || outH != mReportedHeight);
++        if (sizeChanged) {
++            const c2_status_t status = mDecIntf->setPictureSize(outW, outH);
++            if (status != C2_OK) {
++                failWork(w, status);
++                return;
++            }
++        }
++        if (auto colorAspects = mDecIntf->colorAspects()) {
++            outBuf->setInfo(colorAspects);
++        }
+         auto& worklet = w->worklets.front();
+         worklet->output.flags = static_cast<C2FrameData::flags_t>(
+@@ -360,16 +413,10 @@ void V4l2Decoder::deliverDecodedFrame(const DequeuedBuffer& dq,
+             worklet->output.configUpdate.push_back(
+                     std::make_unique<C2StreamPictureSizeInfo::output>(0u, outW, outH));
++            mReportedWidth = outW;
++            mReportedHeight = outH;
+         }
+         w->workletsProcessed = 1u;
+         w->result = C2_OK;
+-    };
+-
+-    if (currentWork && *currentWork &&
+-        (*currentWork)->input.ordinal.frameIndex.peeku() == frameIndex &&
+-        (*currentWork)->workletsProcessed == 0u) {
+-        fillWork(*currentWork);
+-    } else if (!finishPending(frameIndex, fillWork)) {
+-        ALOGV("Decoded frameIndex %" PRIu64 " had no pending work (flushed/dropped)", frameIndex);
+-    }
++    });
+ }
+
+@@ -439,4 +486,7 @@ void V4l2Decoder::drainHardware(const std::shared_ptr<C2BlockPool>& pool,
+     while (!gotLast && std::chrono::steady_clock::now() < deadline) {
+         handleEvents(pool, currentWork);
++        if (mErrorSignalled) {
++            return;
++        }
+         bool progressed = false;
+         while (drainCaptureOnce(pool, currentWork, &gotLast)) {
+@@ -539,4 +589,7 @@ void V4l2Decoder::process(const std::unique_ptr<C2Work>& work,
+     while (outIdx < 0 && std::chrono::steady_clock::now() < waitDeadline) {
+         handleEvents(pool, &work);
++        if (mErrorSignalled) {
++            return;
++        }
+         bool gotLast = false;
+         while (drainCaptureOnce(pool, &work, &gotLast)) {
+@@ -577,7 +630,5 @@ void V4l2Decoder::process(const std::unique_ptr<C2Work>& work,
+     if (!mDev.qbuf(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, outMb.index,
+                    static_cast<uint32_t>(copyLen), frameIndex)) {
+-        mErrorSignalled = true;
+-        work->result = C2_CORRUPTED;
+-        work->workletsProcessed = 1u;
++        failSession(&work);
+         return;
+     }
+@@ -631,5 +682,5 @@ c2_status_t V4l2Decoder::drain(drain_mode_t /*mode*/,
+                                const std::shared_ptr<C2BlockPool>& pool) {
+     drainHardware(pool, nullptr);
+-    return C2_OK;
++    return mErrorSignalled ? C2_CORRUPTED : C2_OK;
+ }
+
+diff --git a/android/media/droidloom-v4l2-c2/V4l2Decoder.h b/android/media/droidloom-v4l2-c2/V4l2Decoder.h
+index d4e50abe9e418e4d4b86475bd8fc69244d2f95ce..d4468ca7c69bfd770d836f4ce810e2e171848674 100644
+--- a/android/media/droidloom-v4l2-c2/V4l2Decoder.h
++++ b/android/media/droidloom-v4l2-c2/V4l2Decoder.h
+@@ -47,4 +47,5 @@ private:
+     bool initV4l2();
+     void closeV4l2();
++    void failSession(const std::unique_ptr<C2Work>* currentWork);
+     bool setupCaptureQueue();
+     void reclaimOutputBuffers();

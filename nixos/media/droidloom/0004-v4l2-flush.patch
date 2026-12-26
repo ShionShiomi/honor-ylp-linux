@@ -1,0 +1,103 @@
+diff --git a/android/media/droidloom-v4l2-c2/V4l2Decoder.cpp b/android/media/droidloom-v4l2-c2/V4l2Decoder.cpp
+index dc8b08d5036bc57e5b71788d16b01141cf7cac73..97064fadca75127c932b4261e6b6d048df6e9d8e 100644
+--- a/android/media/droidloom-v4l2-c2/V4l2Decoder.cpp
++++ b/android/media/droidloom-v4l2-c2/V4l2Decoder.cpp
+@@ -105,15 +105,22 @@ bool V4l2Decoder::initV4l2() {
+     return true;
+ }
+
++bool V4l2Decoder::stopQueue(uint32_t type, bool& streaming) {
++    if (!streaming) return true;
++    streaming = false;
++    if (mDev.streamOff(type)) return true;
++
++    // The driver may still own the queued buffers. Retire this file and
++    // unmap in closeV4l2(), without attempting to reuse either queue.
++    ALOGE("VIDIOC_STREAMOFF(type=%u) failed: %s", type, strerror(errno));
++    mDev.close();
++    mCaptureStreaming = mOutputStreaming = false;
++    return false;
++}
++
+ void V4l2Decoder::closeV4l2() {
+-    if (mCaptureStreaming) {
+-        mDev.streamOff(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+-        mCaptureStreaming = false;
+-    }
+-    if (mOutputStreaming) {
+-        mDev.streamOff(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+-        mOutputStreaming = false;
+-    }
++    stopQueue(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, mCaptureStreaming);
++    stopQueue(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, mOutputStreaming);
+     mDev.releaseBufsMmap(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, &mCaptureBufs);
+     mDev.releaseBufsMmap(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, &mOutputBufs);
+     mDev.close();
+@@ -138,9 +145,8 @@ void V4l2Decoder::failSession(const std::unique_ptr<C2Work>* currentWork) {
+ }
+
+ bool V4l2Decoder::setupCaptureQueue() {
+-    if (mCaptureStreaming) {
+-        mDev.streamOff(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+-        mCaptureStreaming = false;
++    if (!stopQueue(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, mCaptureStreaming)) {
++        return false;
+     }
+     mDev.releaseBufsMmap(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, &mCaptureBufs);
+
+@@ -243,13 +249,13 @@ c2_status_t V4l2Decoder::onFlush() {
+     if (!mInitialized) {
+         return C2_OK;
+     }
+-    if (mCaptureStreaming) {
+-        mDev.streamOff(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+-        mCaptureStreaming = false;
+-    }
+-    if (mOutputStreaming) {
+-        mDev.streamOff(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+-        mOutputStreaming = false;
++    const auto abortFlush = [this]() {
++        failSession(nullptr);
++        return C2_CORRUPTED;
++    };
++    if (!stopQueue(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, mCaptureStreaming) ||
++        !stopQueue(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, mOutputStreaming)) {
++        return abortFlush();
+     }
+     for (auto& mb : mOutputBufs) {
+         mb.queued = false;
+@@ -263,19 +269,19 @@ c2_status_t V4l2Decoder::onFlush() {
+     mSurfaceFallback = false;
+
+     if (!mDev.streamOn(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)) {
+-        return C2_CORRUPTED;
++        return abortFlush();
+     }
+     mOutputStreaming = true;
+
+     if (mCaptureConfigured && !mCaptureBufs.empty()) {
+         for (auto& mb : mCaptureBufs) {
+             if (!mDev.qbuf(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, mb.index, 0, 0)) {
+-                return C2_CORRUPTED;
++                return abortFlush();
+             }
+             mb.queued = true;
+         }
+         if (!mDev.streamOn(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)) {
+-            return C2_CORRUPTED;
++            return abortFlush();
+         }
+         mCaptureStreaming = true;
+     }
+diff --git a/android/media/droidloom-v4l2-c2/V4l2Decoder.h b/android/media/droidloom-v4l2-c2/V4l2Decoder.h
+index ec8e395c10e05f817b3b7b193a0c9510f287e9ae..5a9dbf42e8172de54deb8c3cca889db2eade720b 100644
+--- a/android/media/droidloom-v4l2-c2/V4l2Decoder.h
++++ b/android/media/droidloom-v4l2-c2/V4l2Decoder.h
+@@ -45,6 +45,7 @@ protected:
+
+ private:
+     bool initV4l2();
++    bool stopQueue(uint32_t type, bool& streaming);
+     void closeV4l2();
+     void failSession(const std::unique_ptr<C2Work>* currentWork);
+     bool setupCaptureQueue();

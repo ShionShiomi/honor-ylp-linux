@@ -9,6 +9,7 @@ patch series, build and verification record.
 | --- | --- |
 | Linux v7.4 | `87b69755cfd30f028f8f8822a7f1ea88036f7d88` |
 | Linux port used for the 96 patches and v0.1.0 daily build | `b8205657a9acdb4f9c740253a7dc2d4f5453a3ab` |
+| Integration main for v0.1.1 (userspace) | `445037c3ce24159baee12bec3795010a6e3ae298` |
 | Integration main for v0.1.0 | `9465565b725bfc495c888963967bc386a3e30ea2` |
 | Linux port for the earlier December 26 daily volume | `b41cb1985ed040a81ea99d34623e2721ada804cc` |
 | December 26 integration main | `73bf9633966db8c3dbb13d8d37c6e3176692f41d` |
@@ -281,11 +282,18 @@ in the Linux series.
 
 ## Public verification
 
+### v0.1.1 media update
+
+The [Codec2 patch series](../nixos/media/droidloom/) reproduced the ARM64
+service used on the tablet. The [speaker plugin](../nixos/media/speaker/)
+passed its native tests on ARM64 and x86-64. The current [media manifest](../nixos/media/files.sha256)
+covers both sets of sources. This release reuses the Linux port from v0.1.0.
+
 ### v0.1.0 through 0097
 
 The [release replay](#v010) matched all 605 kernel entries. A clean
-checkout of the release also passed the 57 checks in the [media
-manifest](../nixos/media/files.sha256). The [tablet results](hardware.md#v010)
+checkout of the release also passed the 57 checks in its [media
+manifest](https://github.com/ydog0654/honor-ylp-linux/blob/v0.1.0/nixos/media/files.sha256). The [tablet results](hardware.md#v010)
 use the integrated boot files and desktop. The counts below belong to
 earlier snapshots.
 

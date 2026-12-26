@@ -1,0 +1,81 @@
+diff --git a/android/media/droidloom-v4l2-c2/V4l2Decoder.cpp b/android/media/droidloom-v4l2-c2/V4l2Decoder.cpp
+index 1dfd814b131941691211bb2aa34103e7c2ead9d9..32ce28f52f9ec79407b791cffbdb0881884b8713 100644
+--- a/android/media/droidloom-v4l2-c2/V4l2Decoder.cpp
++++ b/android/media/droidloom-v4l2-c2/V4l2Decoder.cpp
+@@ -63,5 +63,10 @@ bool V4l2Decoder::initV4l2() {
+     const uint32_t initH = std::max(mDecIntf->height(), 240u);
+
+-    mDev.subscribeEvent(V4L2_EVENT_SOURCE_CHANGE);
++    // CAPTURE is only configured in response to SOURCE_CHANGE.
++    if (!mDev.subscribeEvent(V4L2_EVENT_SOURCE_CHANGE)) {
++        ALOGE("Failed to subscribe to V4L2 SOURCE_CHANGE");
++        closeV4l2();
++        return false;
++    }
+     mDev.subscribeEvent(V4L2_EVENT_EOS);
+
+@@ -490,5 +495,10 @@ void V4l2Decoder::process(const std::unique_ptr<C2Work>& work,
+         if (!blocks.empty()) {
+             C2ReadView rview = blocks[0].map().get();
+-            if (rview.error() == C2_OK && rview.capacity() > 0) {
++            if (rview.error() != C2_OK) {
++                work->result = rview.error();
++                work->workletsProcessed = 1u;
++                return;
++            }
++            if (rview.capacity() > 0) {
+                 inputData.assign(rview.data(), rview.data() + rview.capacity());
+             }
+@@ -524,22 +534,4 @@ void V4l2Decoder::process(const std::unique_ptr<C2Work>& work,
+     }
+
+-    // Prepend buffered CSD to the first real frame (or first frame after flush).
+-    std::vector<uint8_t> payload;
+-    if (!mCsdPending.empty()) {
+-        payload.reserve(mCsdPending.size() + inputData.size());
+-        payload.insert(payload.end(), mCsdPending.begin(), mCsdPending.end());
+-        payload.insert(payload.end(), inputData.begin(), inputData.end());
+-        mCsdPending.clear();
+-    } else if (mNeedCsdPrepend && !mCsdSaved.empty() &&
+-               (mDecIntf->codec() == DecoderCodec::AVC ||
+-                mDecIntf->codec() == DecoderCodec::HEVC)) {
+-        payload.reserve(mCsdSaved.size() + inputData.size());
+-        payload.insert(payload.end(), mCsdSaved.begin(), mCsdSaved.end());
+-        payload.insert(payload.end(), inputData.begin(), inputData.end());
+-        mNeedCsdPrepend = false;
+-    } else {
+-        payload = std::move(inputData);
+-    }
+-
+     // Wait for a free V4L2 OUTPUT slot while draining ready CAPTURE frames & events.
+     int outIdx = findFreeOutputBuffer();
+@@ -565,6 +557,20 @@ void V4l2Decoder::process(const std::unique_ptr<C2Work>& work,
+
+     MmapBuffer& outMb = mOutputBufs[outIdx];
+-    const size_t copyLen = std::min(payload.size(), outMb.length);
+-    std::memcpy(outMb.addr, payload.data(), copyLen);
++    // Only AVC/HEVC populate the CSD buffers. Keep them until QBUF succeeds.
++    const auto& prefix = mNeedCsdPrepend ? mCsdSaved : mCsdPending;
++    const size_t capacity = std::min<size_t>(outMb.length, UINT32_MAX);
++    if (prefix.size() > capacity || inputData.size() > capacity - prefix.size()) {
++        ALOGE("V4L2 OUTPUT too small: csd=%zu input=%zu capacity=%zu",
++              prefix.size(), inputData.size(), capacity);
++        work->result = C2_BAD_VALUE;
++        work->workletsProcessed = 1u;
++        return;
++    }
++    auto* dst = static_cast<uint8_t*>(outMb.addr);
++    if (!prefix.empty()) {
++        std::memcpy(dst, prefix.data(), prefix.size());
++    }
++    std::memcpy(dst + prefix.size(), inputData.data(), inputData.size());
++    const size_t copyLen = prefix.size() + inputData.size();
+
+     const uint64_t frameIndex = work->input.ordinal.frameIndex.peeku();
+@@ -576,4 +582,6 @@ void V4l2Decoder::process(const std::unique_ptr<C2Work>& work,
+         return;
+     }
++    mCsdPending.clear();
++    mNeedCsdPrepend = false;
+     outMb.queued = true;
+     mInFlightIndices.insert(frameIndex);

@@ -5,6 +5,17 @@
 This log tracks source releases. Dates use UTC+8. See the
 [hardware notes](docs/hardware.md) for the integrated tablet results.
 
+## v0.1.1 · 2026-12-27
+
+- Fix a Droidloom HEVC playback stall by deferring optional CAPTURE refills
+  when the Surface pool is full. Preserve the driver's minimum queue depth.
+- Publish the [nine Codec2 patches, source checksums, build recipe and
+  regression tests](nixos/media/droidloom/). Android platform inputs are external.
+- Ease the [internal speaker curve](nixos/media/speaker/) at low volume.
+  Gain is unchanged from half travel through full scale. Include the LADSPA
+  plugin and its regression test in the media build.
+- Keep the v0.1.0 kernel, firmware requirements and boot layout unchanged.
+
 ## v0.1.0 · 2026-12-27
 
 [First tagged source release](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.0) for YLP-W00 VB. Integrated tablet builds

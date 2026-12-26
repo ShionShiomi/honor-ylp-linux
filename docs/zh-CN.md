@@ -2,13 +2,19 @@
 
 [English](../README.md) · [快速开始](getting-started.md#中文快速开始) · [硬件状态](hardware.md) · [启动链与分区](boot-layout.zh-CN.md) · [完整构建依赖](full-build.zh-CN.md) · [贡献指南](../CONTRIBUTING.md#中文) · [更新记录](../CHANGELOG.md)
 
-**YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · [v0.1.0 源码发布版](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.0)**
+**YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · [v0.1.1 源码发布版](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.1)**
 
 本项目为独立社区适配，并非荣耀官方项目。公开仓提供内核补丁、设备树、独立 U-Boot 移植、Pogo 键盘与触控板支持及最小 NixOS 第二阶段示例。
 
 **本仓不提供可直接刷入的镜像。** 实机日用系统采用另外集成的引导封装、组合设备树、第一阶段早期用户态、固件、校准及完整桌面环境。公开基础设备树保留继承的帧缓冲，默认关闭原生显示、PCIe0 和 ADSP。请勿把公开构建产物直接替换实机启动文件。
 
 [日用离线构建](local-build.md)提供内核、组合板树、配套模块、[第一阶段](../stage1/README.md)及四文件封装入口。请先核对[固件来源](firmware.md)和额外板级依赖。
+
+## v0.1.1 更新
+
+新增 [Droidloom Codec2 补丁及回归测试](../nixos/media/droidloom/)，修复硬解时 Surface 缓冲不足导致的输出超时。实机播放跨越一次换集，未再观察到原有单核空转。完整 Android 环境需自行提供。本版沿用原内核和引导组件。
+
+[内置扬声器音量曲线](../nixos/media/speaker/)降低前 20% 的增幅。音量从 6% 调到 12% 时，增益变化由 12.04 dB 缩小至 8.41 dB。20% 处的数字增益比旧版低 8.72 dB，50% 及以上保持不变。未调整外接音频设备。
 
 ## 平板本地编译
 

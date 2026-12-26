@@ -1,0 +1,100 @@
+diff --git a/android/media/droidloom-v4l2-c2/V4l2Decoder.cpp b/android/media/droidloom-v4l2-c2/V4l2Decoder.cpp
+index 97064fadca75127c932b4261e6b6d048df6e9d8e..48694c4bdc3aca9d05f6228d045059dd418c60dd 100644
+--- a/android/media/droidloom-v4l2-c2/V4l2Decoder.cpp
++++ b/android/media/droidloom-v4l2-c2/V4l2Decoder.cpp
+@@ -513,10 +513,16 @@ void V4l2Decoder::finishRemainingAsDropped() {
+
+ void V4l2Decoder::drainHardware(const std::shared_ptr<C2BlockPool>& pool,
+                                 const std::unique_ptr<C2Work>* currentWork) {
+-    if (!mInitialized || !mOutputStreaming) {
++    // An empty stream has no CAPTURE queue and cannot produce LAST.
++    if (!mInitialized || !mOutputStreaming ||
++        (!mCaptureStreaming && mInFlightIndices.empty())) {
++        return;
++    }
++    if (!mDev.decCmd(V4L2_DEC_CMD_STOP)) {
++        ALOGE("DEC_CMD_STOP failed: %s", strerror(errno));
++        failSession(currentWork);
+         return;
+     }
+-    mDev.decCmd(V4L2_DEC_CMD_STOP);
+
+     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+     bool gotLast = false;
+@@ -537,25 +543,35 @@ void V4l2Decoder::drainHardware(const std::shared_ptr<C2BlockPool>& pool,
+             break;
+         }
+         if (!progressed) {
+-            int revents = mDev.pollEvents(POLLIN | POLLPRI, 25);
+-            if (revents < 0) {
++            // Before SOURCE_CHANGE only events are possible. Asking for
++            // data with both queues empty makes v4l2-m2m return POLLERR.
++            int revents = mDev.pollEvents(mCaptureStreaming ? POLLIN | POLLPRI : POLLPRI, 25);
++            if (revents < 0 || (revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                 break;
+             }
+         }
+     }
+-    finishRemainingAsDropped();
++    if (!gotLast) {
++        ALOGE("V4L2 drain ended without LAST");
++        failSession(currentWork);
++        return;
++    }
+
+-    // Restart decoder state after EOS drain so it stays usable after flush.
+-    if (mCaptureStreaming) {
+-        for (auto& mb : mCaptureBufs) {
+-            if (!mb.queued) {
+-                if (mDev.qbuf(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, mb.index, 0, 0)) {
+-                    mb.queued = true;
+-                }
++    for (auto& mb : mCaptureBufs) {
++        if (!mb.queued) {
++            if (!mDev.qbuf(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, mb.index, 0, 0)) {
++                failSession(currentWork);
++                return;
+             }
++            mb.queued = true;
+         }
+-        mDev.decCmd(V4L2_DEC_CMD_START);
+     }
++    if (!mDev.decCmd(V4L2_DEC_CMD_START)) {
++        ALOGE("DEC_CMD_START failed: %s", strerror(errno));
++        failSession(currentWork);
++        return;
++    }
++    finishRemainingAsDropped();
+ }
+
+ void V4l2Decoder::process(const std::unique_ptr<C2Work>& work,
+@@ -567,8 +583,7 @@ void V4l2Decoder::process(const std::unique_ptr<C2Work>& work,
+     work->worklets.front()->output.buffers.clear();
+
+     if (mErrorSignalled || (!mInitialized && !initV4l2())) {
+-        work->result = C2_CORRUPTED;
+-        work->workletsProcessed = 1u;
++        failWork(work, C2_CORRUPTED);
+         return;
+     }
+
+@@ -611,6 +626,7 @@ void V4l2Decoder::process(const std::unique_ptr<C2Work>& work,
+     if (inputData.empty()) {
+         if (eos) {
+             drainHardware(pool, &work);
++            if (mErrorSignalled) return;
+             work->worklets.front()->output.flags = C2FrameData::FLAG_END_OF_STREAM;
+             work->workletsProcessed = 1u;
+         } else {
+@@ -705,6 +721,11 @@ void V4l2Decoder::process(const std::unique_ptr<C2Work>& work,
+
+     if (eos) {
+         drainHardware(pool, &work);
++        if (mErrorSignalled) {
++            // A frame in this work may have completed before START failed.
++            failWork(work, C2_CORRUPTED);
++            return;
++        }
+         if (work->workletsProcessed == 0u) {
+             work->worklets.front()->output.flags = C2FrameData::FLAG_END_OF_STREAM;
+             work->workletsProcessed = 1u;

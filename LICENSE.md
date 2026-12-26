@@ -42,7 +42,8 @@ notices, copyright lines and SPDX identifiers with each file.
   GPL-2.0-only. The diagnostic helper has no separate license declaration.
 * **nixos/media/** — The microphone array, PipeWire bridge and voice
   engine and automatic routing test use [MIT](LICENSES/MIT). The speaker
-  and voice filters, their C tests and the voice filter's graph and package
+  volume plugin, speaker and voice filters, their C tests, the volume
+  package and the voice filter's graph and package
   use [LGPL-2.1-or-later](LICENSES/LGPL-2.1). The desktop module, test
   shell, library build expression, session control, RAW camera utility and
   standalone build expression use GPL-2.0-only. AudioReach
@@ -62,6 +63,10 @@ notices, copyright lines and SPDX identifiers with each file.
   of each patched file, including LGPL-2.1-or-later in the V4L2 sources.
   The Firefox expression specifies GPL-2.0-only. The other Nix expressions
   carry no separate license declaration. See the [build notes](nixos/media/iris/).
+* **nixos/media/droidloom/** — The patches modify Android files bearing
+  the [Apache 2.0](LICENSES/Apache-2.0) notice of the 2026 Denial OS /
+  Droidloom Contributors. The separate build and test fixtures have no
+  standalone license declaration.
 * **Other nixos/ files** — The USB compatibility module, its mock and test script,
   the brightness test and the Python helpers and tests carrying SPDX
   identifiers specify GPL-2.0-only. Other files, including the desktop

@@ -1,0 +1,12 @@
+{
+  "nodes": [
+    { "type":"ladspa", "name":"left", "plugin":"ylp_media", "label":"ylp_media" },
+    { "type":"ladspa", "name":"right", "plugin":"ylp_media", "label":"ylp_media" }
+  ],
+  "inputs":["left:In","right:In"],
+  "outputs":["left:Out","right:Out"],
+  "capture.volumes":[
+    { "control":"left:Volume", "scale":"cubic" },
+    { "control":"right:Volume", "scale":"cubic" }
+  ]
+}

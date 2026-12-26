@@ -1,0 +1,578 @@
+diff --git a/android/media/droidloom-c2/DecoderInterface.cpp b/android/media/droidloom-c2/DecoderInterface.cpp
+index ea298133ecc595c9d0e6db3c56317dd151e2ce07..1b6e5ec5db7ff3c1d94e375256214bf8c6925379 100644
+--- a/android/media/droidloom-c2/DecoderInterface.cpp
++++ b/android/media/droidloom-c2/DecoderInterface.cpp
+@@ -133,9 +133,14 @@ const char* decoderMediaType(DecoderCodec codec) {
+ DecoderIntf::DecoderIntf(const std::shared_ptr<C2ReflectorHelper>& reflector,
+                          DecoderCodec codec)
++    : DecoderIntf(reflector, Capabilities{codec, false}) {}
++
++DecoderIntf::DecoderIntf(const std::shared_ptr<C2ReflectorHelper>& reflector,
++                         Capabilities caps)
+     : InterfaceBase(reflector,
+-                    decoderComponentName(codec),
++                    decoderComponentName(caps.codec),
+                     C2Component::KIND_DECODER,
+-                    decoderMediaType(codec)),
+-      mCodec(codec) {
++                    decoderMediaType(caps.codec)),
++      mCodec(caps.codec),
++      mSupportsP010(caps.p010 && caps.codec != DecoderCodec::AVC) {
+     addZeroPrivateBuffers();
+     addZeroReferences();
+@@ -176,5 +181,5 @@ DecoderIntf::DecoderIntf(const std::shared_ptr<C2ReflectorHelper>& reflector,
+             .build());
+
+-    switch (codec) {
++    switch (mCodec) {
+         case DecoderCodec::AVC:
+             addParameter(
+@@ -291,8 +296,32 @@ DecoderIntf::DecoderIntf(const std::shared_ptr<C2ReflectorHelper>& reflector,
+             { C2ChromaOffsetStruct::ITU_YUV_420_0() }, 0u, 8u, C2Color::YUV_420);
+     reflector->addStructDescriptors<C2ChromaOffsetStruct>();
+-    addParameter(
+-            DefineParam(mColorInfo, C2_PARAMKEY_CODED_COLOR_INFO)
+-            .withConstValue(defaultColorInfo)
+-            .build());
++    if (mSupportsP010) {
++        addParameter(
++                DefineParam(mColorInfo, C2_PARAMKEY_CODED_COLOR_INFO)
++                .withDefault(defaultColorInfo)
++                .withFields({
++                    C2F(mColorInfo, m.bitDepth).oneOf({8u, 10u}),
++                    C2F(mColorInfo, m.subsampling).oneOf({C2Color::YUV_420}),
++                    C2ParamFieldValuesBuilder<uint32_t>(
++                            C2ParamField(mColorInfo.get(), &mColorInfo->m.locations)).equalTo(1u),
++                    C2F(mColorInfo, m.locations[0].x).oneOf({0.f}),
++                    C2F(mColorInfo, m.locations[0].y).oneOf({0.5f}),
++                })
++                .withSetter(+[](bool, const C2P<C2StreamColorInfo::output>& old,
++                                C2P<C2StreamColorInfo::output>& me) -> C2R {
++                    if (me.v.flexCount() != 1) return C2R::Corrupted();
++                    if (!me.F(me.v.m.bitDepth).supportsAtAll(me.v.m.bitDepth)) {
++                        me.set().m.bitDepth = old.v.m.bitDepth;
++                        return C2SettingResultBuilder::BadValue(me.F(me.v.m.bitDepth));
++                    }
++                    me.set().m.subsampling = C2Color::YUV_420;
++                    me.set().m.locations[0] = C2ChromaOffsetStruct::ITU_YUV_420_0();
++                    return C2R::Ok();
++                })
++                .build());
++    } else {
++        addParameter(DefineParam(mColorInfo, C2_PARAMKEY_CODED_COLOR_INFO)
++                .withConstValue(defaultColorInfo).build());
++    }
+
+     addParameter(
+@@ -350,9 +379,61 @@ DecoderIntf::DecoderIntf(const std::shared_ptr<C2ReflectorHelper>& reflector,
+             .build());
+
+-    addParameter(
+-            DefineParam(mPixelFormat, C2_PARAMKEY_PIXEL_FORMAT)
+-            .withConstValue(new C2StreamPixelFormatInfo::output(
+-                    0u, HAL_PIXEL_FORMAT_YCBCR_420_888))
+-            .build());
++    auto pixel = std::make_shared<C2StreamPixelFormatInfo::output>(
++            0u, HAL_PIXEL_FORMAT_YCBCR_420_888);
++    if (mSupportsP010) {
++        addParameter(DefineParam(mPixelFormat, C2_PARAMKEY_PIXEL_FORMAT)
++                .withDefault(pixel)
++                .withFields({C2F(mPixelFormat, value).oneOf({
++                    HAL_PIXEL_FORMAT_YCBCR_420_888, HAL_PIXEL_FORMAT_YCBCR_P010,
++                    HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED})})
++                .withSetter(Setter<decltype(*mPixelFormat)>::StrictValueWithNoDeps)
++                .build());
++    } else {
++        addParameter(DefineParam(mPixelFormat, C2_PARAMKEY_PIXEL_FORMAT)
++                .withConstValue(pixel).build());
++    }
++}
++
++uint32_t DecoderIntf::pixelFormat() const {
++    auto guard = lock();
++    return mPixelFormat->value;
++}
++
++c2_status_t DecoderIntf::config(const std::vector<C2Param*>& params, c2_blocking_t mayBlock,
++                                std::vector<std::unique_ptr<C2SettingResult>>* failures,
++                                bool updateParams, std::vector<std::shared_ptr<C2Param>>* changes) {
++    // A strict C2 setter can replace a flexible parameter even when it returns
++    // an error. Reject the wrong shape before the helper installs a proposal.
++    if (mSupportsP010) {
++        for (const auto* p : params) {
++            if (p && p->type() == C2StreamColorInfo::output::PARAM_TYPE) {
++                const auto* color = C2StreamColorInfo::output::From(p);
++                if (!color || color->flexCount() != 1 ||
++                    (color->m.bitDepth != 8 && color->m.bitDepth != 10)) return C2_BAD_VALUE;
++            }
++        }
++    }
++    return InterfaceBase::config(params, mayBlock, failures, updateParams, changes);
++}
++
++c2_status_t DecoderIntf::setOutputFormat(
++        uint32_t format, uint32_t codedDepth, std::vector<std::unique_ptr<C2Param>>* updates) {
++    C2StreamPixelFormatInfo::output pixel(0u, format);
++    auto color = C2StreamColorInfo::output::AllocUnique(
++            {C2ChromaOffsetStruct::ITU_YUV_420_0()}, 0u, codedDepth, C2Color::YUV_420);
++    if (!color) return C2_NO_MEMORY;
++    auto outPixel = updates ? C2Param::Copy(pixel) : nullptr;
++    if (updates && !outPixel) return C2_NO_MEMORY;
++    std::vector<std::unique_ptr<C2SettingResult>> failures;
++    c2_status_t status = config({&pixel, color.get()}, C2_MAY_BLOCK, &failures);
++    if (status != C2_OK) return status;
++    if (!failures.empty() || pixel.value != format || color->m.bitDepth != codedDepth) {
++        return C2_BAD_VALUE;
++    }
++    if (updates) {
++        updates->push_back(std::move(outPixel));
++        updates->push_back(std::move(color));
++    }
++    return C2_OK;
+ }
+
+diff --git a/android/media/droidloom-c2/DecoderInterface.h b/android/media/droidloom-c2/DecoderInterface.h
+index 18b359f34d72f5dadb0993ed0e5f4d89ba97a04c..21229a290a4645e8001bd020b198af46acba8fe0 100644
+--- a/android/media/droidloom-c2/DecoderInterface.h
++++ b/android/media/droidloom-c2/DecoderInterface.h
+@@ -28,4 +28,9 @@ const char* decoderMediaType(DecoderCodec codec);
+ class DecoderIntf : public InterfaceBase {
+ public:
++    struct Capabilities {
++        DecoderCodec codec;
++        bool p010;
++    };
++    DecoderIntf(const std::shared_ptr<C2ReflectorHelper>& reflector, Capabilities caps);
+     DecoderIntf(const std::shared_ptr<C2ReflectorHelper>& reflector, DecoderCodec codec);
+     ~DecoderIntf() override = default;
+@@ -38,4 +43,12 @@ public:
+
+     c2_status_t setPictureSize(uint32_t w, uint32_t h);
++    bool supportsP010() const { return mSupportsP010; }
++    uint32_t pixelFormat() const;
++    c2_status_t config(const std::vector<C2Param*>& params, c2_blocking_t mayBlock,
++                       std::vector<std::unique_ptr<C2SettingResult>>* failures,
++                       bool updateParams = true,
++                       std::vector<std::shared_ptr<C2Param>>* changes = nullptr) override;
++    c2_status_t setOutputFormat(uint32_t format, uint32_t codedDepth,
++                               std::vector<std::unique_ptr<C2Param>>* updates);
+     void setOutputDelay(uint32_t frames);
+     void setCodedColorAspects(const C2StreamColorAspectsInfo::input& aspects);
+@@ -43,4 +56,5 @@ public:
+ private:
+     DecoderCodec mCodec;
++    const bool mSupportsP010;
+     std::shared_ptr<C2ComponentAttributesSetting> mAttrib;
+     std::shared_ptr<C2PortActualDelayTuning::output> mActualOutputDelay;
+diff --git a/android/media/droidloom-v4l2-c2/Service.cpp b/android/media/droidloom-v4l2-c2/Service.cpp
+index c2c77ce8f1c18fed5cc0aba001f5f5588a384fdc..98c3da0d6e0e9ae40d04ddc854c2472699d62a40 100644
+--- a/android/media/droidloom-v4l2-c2/Service.cpp
++++ b/android/media/droidloom-v4l2-c2/Service.cpp
+@@ -23,7 +23,8 @@ namespace droidloom::v4l2c2 {
+ namespace {
+
+-void addDecoder(c2::Store& store, DecoderCodec codec) {
++void addDecoder(c2::Store& store, DecoderCodec codec, bool p010) {
+     store.addComponent<DecoderIntf>(
+-            C2Component::KIND_DECODER, decoderComponentName(codec), decoderMediaType(codec), codec,
++            C2Component::KIND_DECODER, decoderComponentName(codec), decoderMediaType(codec),
++            DecoderIntf::Capabilities{codec, p010},
+             [](const std::shared_ptr<DecoderIntf>& intf, c2_node_id_t id) {
+                 return std::make_shared<V4l2Decoder>(intf, id);
+@@ -40,12 +41,18 @@ void addEncoder(c2::Store& store, EncoderCodec codec) {
+
+ void registerSupportedCodecs(c2::Store& store) {
+-    auto decFmts = probeDeviceFormats(kDecoderDevicePath, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+-    auto hasDec = [&](uint32_t fourcc) {
+-        return std::find(decFmts.begin(), decFmts.end(), fourcc) != decFmts.end();
+-    };
+-    if (hasDec(V4L2_PIX_FMT_H264)) addDecoder(store, DecoderCodec::AVC);
+-    if (hasDec(V4L2_PIX_FMT_HEVC)) addDecoder(store, DecoderCodec::HEVC);
+-    if (hasDec(V4L2_PIX_FMT_VP9)) addDecoder(store, DecoderCodec::VP9);
+-    if (hasDec(V4L2_PIX_FMT_AV1)) addDecoder(store, DecoderCodec::AV1);
++    V4l2Device decoder;
++    if (decoder.open(kDecoderDevicePath)) {
++        const auto formats = decoder.enumFormats(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
++        const bool p010 = decoder.supportsFormat(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
++                                                 V4L2_PIX_FMT_P010);
++        decoder.close();
++        for (auto codec : {DecoderCodec::AVC, DecoderCodec::HEVC,
++                           DecoderCodec::VP9, DecoderCodec::AV1}) {
++            const uint32_t fourcc = decoderV4l2Fourcc(codec);
++            if (std::find(formats.begin(), formats.end(), fourcc) != formats.end()) {
++                addDecoder(store, codec, p010);
++            }
++        }
++    }
+
+     auto encFmts = probeDeviceFormats(kEncoderDevicePath, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+diff --git a/android/media/droidloom-v4l2-c2/V4l2Decoder.cpp b/android/media/droidloom-v4l2-c2/V4l2Decoder.cpp
+index 5f4756aa62ace9cdc9c5c9ce2bf5d48e64896bc9..dc8b08d5036bc57e5b71788d16b01141cf7cac73 100644
+--- a/android/media/droidloom-v4l2-c2/V4l2Decoder.cpp
++++ b/android/media/droidloom-v4l2-c2/V4l2Decoder.cpp
+@@ -30,4 +30,7 @@ namespace {
+ constexpr uint32_t kMinInputBufferSize = 2 * 1024 * 1024;
+ constexpr uint32_t kOutputBufferCount = 8;
++constexpr uint32_t kP010 = HAL_PIXEL_FORMAT_YCBCR_P010;
++constexpr uint32_t kYuv420 = HAL_PIXEL_FORMAT_YCBCR_420_888;
++constexpr uint32_t kSurface = HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED;
+
+ void failWork(const std::unique_ptr<C2Work>& work, c2_status_t status) {
+@@ -146,15 +149,18 @@ bool V4l2Decoder::setupCaptureQueue() {
+         return false;
+     }
+-    uint32_t targetFmt = V4L2_PIX_FMT_NV12;
+-    if (current.pixelFormat == V4L2_PIX_FMT_P010 || current.pixelFormat == V4L2_PIX_FMT_QC10C) {
+-        if (mDev.supportsFormat(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, V4L2_PIX_FMT_P010)) {
+-            targetFmt = V4L2_PIX_FMT_P010;
+-        }
+-    }
++    // The interface reports actual output after the first frame. Preserve the
++    // client's preference across flushes and in-band format changes.
++    if (!mRequestedFormat) mRequestedFormat = mDecIntf->pixelFormat();
++    const bool tenBit = current.pixelFormat == V4L2_PIX_FMT_P010 ||
++                        current.pixelFormat == V4L2_PIX_FMT_QC10C;
++    const uint32_t targetFmt = tenBit && mDecIntf->supportsP010()
++            ? V4L2_PIX_FMT_P010 : V4L2_PIX_FMT_NV12;
+
+     if (!mDev.setFormat(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, targetFmt,
+-                        current.width, current.height, 0, &mCaptureLayout)) {
++                        current.width, current.height, 0, &mCaptureLayout) ||
++        mCaptureLayout.pixelFormat != targetFmt) {
+         return false;
+     }
++    mSurfaceFallback = false;
+
+     v4l2_rect crop = {};
+@@ -214,13 +220,15 @@ c2_status_t V4l2Decoder::onStop() {
+     closeV4l2();
+     mCsdPending.clear();
+-    return C2_OK;
++    mCsdSaved.clear();
++    mNeedCsdPrepend = false;
++    mReportedWidth = mReportedHeight = 0;
++    mReportedFormat = mReportedDepth = 0;
++    const uint32_t request = std::exchange(mRequestedFormat, 0u);
++    return request && mDecIntf->supportsP010()
++            ? mDecIntf->setOutputFormat(request, 8u, nullptr) : C2_OK;
+ }
+
+ void V4l2Decoder::onReset() {
+-    closeV4l2();
+-    mCsdPending.clear();
+-    mCsdSaved.clear();
+-    mNeedCsdPrepend = false;
+-    mErrorSignalled = false;
++    mErrorSignalled = onStop() != C2_OK;
+ }
+
+@@ -253,4 +261,5 @@ c2_status_t V4l2Decoder::onFlush() {
+     mCsdPending.clear();
+     mNeedCsdPrepend = !mCsdSaved.empty();
++    mSurfaceFallback = false;
+
+     if (!mDev.streamOn(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)) {
+@@ -353,5 +362,6 @@ void V4l2Decoder::deliverDecodedFrame(const DequeuedBuffer& dq,
+     const uint32_t outH = mCaptureLayout.cropHeight ? mCaptureLayout.cropHeight : mCaptureLayout.height;
+     const bool isP010 = (mCaptureLayout.pixelFormat == V4L2_PIX_FMT_P010);
+-    const uint32_t halFmt = isP010 ? HAL_PIXEL_FORMAT_YCBCR_P010 : HAL_PIXEL_FORMAT_YCBCR_420_888;
++    uint32_t halFmt = isP010 && mRequestedFormat != kYuv420 && !mSurfaceFallback
++            ? kP010 : kYuv420;
+
+     std::shared_ptr<C2GraphicBlock> block;
+@@ -360,12 +370,14 @@ void V4l2Decoder::deliverDecodedFrame(const DequeuedBuffer& dq,
+     for (int tries = 0; tries < 250 && err == C2_BLOCKING; ++tries) {
+         err = pool->fetchGraphicBlock(outW, outH, halFmt, usage, &block);
++        if (halFmt == kP010 && mRequestedFormat == kSurface &&
++            (err == C2_BAD_VALUE || err == C2_CANNOT_DO || err == C2_OMITTED)) {
++            halFmt = kYuv420;
++            block.reset();
++            err = pool->fetchGraphicBlock(outW, outH, halFmt, usage, &block);
++        }
+         if (err == C2_BLOCKING) {
+             std::this_thread::sleep_for(std::chrono::milliseconds(2));
+         }
+     }
+-    if (err != C2_OK && isP010) {
+-        // Fallback to 8-bit YUV420 if P010 allocation is unsupported by consumer.
+-        err = pool->fetchGraphicBlock(outW, outH, HAL_PIXEL_FORMAT_YCBCR_420_888, usage, &block);
+-    }
+     if (err != C2_OK || !block) {
+         ALOGE("fetchGraphicBlock(%ux%u, fmt=0x%x) failed: %d", outW, outH, halFmt, err);
+@@ -377,13 +389,19 @@ void V4l2Decoder::deliverDecodedFrame(const DequeuedBuffer& dq,
+     }
+
+-    C2GraphicView view = block->map().get();
+-    const uint8_t* src = static_cast<const uint8_t*>(mCaptureBufs[dq.index].addr) + dq.dataOffset;
+-    bool ok = isP010 ? copyP010ToGraphicView(src, mCaptureLayout, &view)
+-                     : copyNv12ToGraphicView(src, mCaptureLayout, &view);
+-    if (!ok) {
+-        ALOGE("Failed to copy decoded frame into C2GraphicBlock");
+-        fail(view.error() == C2_OK ? C2_CORRUPTED : view.error());
++    const auto& mb = mCaptureBufs[dq.index];
++    if (!mb.addr || dq.dataOffset >= mb.length) {
++        fail(C2_CORRUPTED);
+         return;
+     }
++    const auto* src = static_cast<const uint8_t*>(mb.addr) + dq.dataOffset;
++    {
++        C2GraphicView view = block->map().get();
++        if (!copyDecodedFrame(src, mb.length - dq.dataOffset, mCaptureLayout,
++                              &view, halFmt == kP010)) {
++            ALOGE("Failed to copy decoded frame into C2GraphicBlock");
++            fail(view.error() == C2_OK ? C2_CORRUPTED : view.error());
++            return;
++        }
++    }
+
+     std::shared_ptr<C2Buffer> outBuf = createGraphicBuffer(block, C2Rect(outW, outH));
+@@ -392,5 +410,5 @@ void V4l2Decoder::deliverDecodedFrame(const DequeuedBuffer& dq,
+         return;
+     }
+-    complete([this, outBuf, outW, outH](const std::unique_ptr<C2Work>& w) {
++    complete([this, outBuf, outW, outH, isP010, halFmt](const std::unique_ptr<C2Work>& w) {
+         const bool sizeChanged = (outW != mReportedWidth || outH != mReportedHeight);
+         if (sizeChanged) {
+@@ -401,8 +419,21 @@ void V4l2Decoder::deliverDecodedFrame(const DequeuedBuffer& dq,
+             }
+         }
++        auto& worklet = w->worklets.front();
++        const uint32_t depth = isP010 ? 10u : 8u;
++        if (mDecIntf->supportsP010() &&
++            (halFmt != mReportedFormat || depth != mReportedDepth)) {
++            const auto status = mDecIntf->setOutputFormat(
++                    halFmt, depth, &worklet->output.configUpdate);
++            if (status != C2_OK) {
++                failWork(w, status);
++                return;
++            }
++            mReportedFormat = halFmt;
++            mReportedDepth = depth;
++        }
++        mSurfaceFallback = isP010 && mRequestedFormat == kSurface && halFmt == kYuv420;
+         if (auto colorAspects = mDecIntf->colorAspects()) {
+             outBuf->setInfo(colorAspects);
+         }
+-        auto& worklet = w->worklets.front();
+         worklet->output.flags = static_cast<C2FrameData::flags_t>(
+                 w->input.flags & C2FrameData::FLAG_END_OF_STREAM);
+diff --git a/android/media/droidloom-v4l2-c2/V4l2Decoder.h b/android/media/droidloom-v4l2-c2/V4l2Decoder.h
+index d4468ca7c69bfd770d836f4ce810e2e171848674..ec8e395c10e05f817b3b7b193a0c9510f287e9ae 100644
+--- a/android/media/droidloom-v4l2-c2/V4l2Decoder.h
++++ b/android/media/droidloom-v4l2-c2/V4l2Decoder.h
+@@ -82,4 +82,8 @@ private:
+     uint32_t mReportedWidth = 0;
+     uint32_t mReportedHeight = 0;
++    uint32_t mRequestedFormat = 0;
++    uint32_t mReportedFormat = 0;
++    uint32_t mReportedDepth = 0;
++    bool mSurfaceFallback = false;
+     uint32_t mMinCaptureBufs = 6;
+     std::set<uint64_t> mInFlightIndices;
+diff --git a/android/media/droidloom-v4l2-c2/V4l2Device.cpp b/android/media/droidloom-v4l2-c2/V4l2Device.cpp
+index bc22d23fc4c9fd0fd398613780e79f01ed32e7bf..490259874739a21d9c4dc00247fa05f41d12b77f 100644
+--- a/android/media/droidloom-v4l2-c2/V4l2Device.cpp
++++ b/android/media/droidloom-v4l2-c2/V4l2Device.cpp
+@@ -379,31 +379,87 @@ std::vector<uint32_t> probeDeviceFormats(const char* path, uint32_t bufType) {
+ }
+
+-bool copyNv12ToGraphicView(const uint8_t* src, const PlaneLayout& layout, C2GraphicView* dst) {
+-    if (!src || !dst || dst->error() != C2_OK) {
++bool copyDecodedFrame(const uint8_t* src, size_t capacity, const PlaneLayout& layout,
++                      C2GraphicView* view, bool outputP010) {
++    if (!src || !view || view->error() != C2_OK) return false;
++    const bool inputP010 = layout.pixelFormat == V4L2_PIX_FMT_P010;
++    if (!inputP010 && (layout.pixelFormat != V4L2_PIX_FMT_NV12 || outputP010)) return false;
++
++    const auto& pl = view->layout();
++    auto dst = view->data();
++    if (!dst || pl.type != C2PlanarLayout::TYPE_YUV || pl.numPlanes != 3) return false;
++    const size_t w = layout.cropWidth;
++    const size_t h = layout.cropHeight;
++    const size_t sampleBytes = inputP010 ? 2u : 1u;
++    const size_t srcStride = layout.bytesPerLine;
++    const size_t srcScanlines = layout.height;
++    if (!w || !h || w > view->width() || h > view->height() || !srcStride ||
++        ((w | h | layout.cropLeft | layout.cropTop) & 1) ||
++        w + layout.cropLeft > layout.width || h + layout.cropTop > srcScanlines ||
++        (w + layout.cropLeft) * sampleBytes > srcStride ||
++        srcScanlines + (layout.cropTop + h) / 2 > capacity / srcStride) {
+         return false;
+     }
+-    const C2PlanarLayout pl = dst->layout();
+-    if (pl.type != C2PlanarLayout::TYPE_YUV || pl.numPlanes < 3) {
+-        ALOGE("Unexpected output graphic layout type=%u planes=%u", pl.type, pl.numPlanes);
+-        return false;
++    for (unsigned i = 0; i < 3; ++i) {
++        const auto& p = pl.planes[i];
++        if (!dst[i] || p.rowInc <= 0 || p.colInc <= 0 ||
++            p.bitDepth != (outputP010 ? 10u : 8u) ||
++            p.allocatedDepth != (outputP010 ? 16u : 8u) ||
++            p.rightShift != (outputP010 ? 6u : 0u) ||
++            (outputP010 && p.endianness == C2PlaneInfo::BIG_END) ||
++            static_cast<size_t>(p.rowInc) < (i ? w / 2 : w) * p.colInc) {
++            return false;
++        }
++    }
++    const uint8_t* srcY = src + layout.cropTop * srcStride + layout.cropLeft * sampleBytes;
++    const uint8_t* srcUV = src + (srcScanlines + layout.cropTop / 2) * srcStride +
++                            layout.cropLeft * sampleBytes;
++    uint8_t* dstY = dst[C2PlanarLayout::PLANE_Y];
++    uint8_t* dstU = dst[C2PlanarLayout::PLANE_U];
++    uint8_t* dstV = dst[C2PlanarLayout::PLANE_V];
++    const size_t dstYRow = pl.planes[C2PlanarLayout::PLANE_Y].rowInc;
++    const size_t dstURow = pl.planes[C2PlanarLayout::PLANE_U].rowInc;
++    const size_t dstVRow = pl.planes[C2PlanarLayout::PLANE_V].rowInc;
++    const size_t dstYCol = pl.planes[C2PlanarLayout::PLANE_Y].colInc;
++    const size_t dstUCol = pl.planes[C2PlanarLayout::PLANE_U].colInc;
++    const size_t dstVCol = pl.planes[C2PlanarLayout::PLANE_V].colInc;
++
++    const size_t cw = w / 2;
++    const size_t ch = h / 2;
++    if (outputP010) {
++        if (dstYCol != 2 || dstUCol != 4 || dstVCol != 4 ||
++            dstV != dstU + 2 || dstURow != dstVRow) {
++            return false;
++        }
++        // Direct P010 -> P010 copy
++        for (uint32_t y = 0; y < h; ++y) {
++            std::memcpy(dstY + y * dstYRow, srcY + y * srcStride, w * 2);
++        }
++        for (uint32_t y = 0; y < ch; ++y) {
++            std::memcpy(dstU + y * dstURow, srcUV + y * srcStride, cw * 4);
++        }
++        return true;
+     }
+
+-    const uint32_t w = std::min(layout.cropWidth, dst->width());
+-    const uint32_t h = std::min(layout.cropHeight, dst->height());
+-    const uint32_t srcStride = layout.bytesPerLine ? layout.bytesPerLine : layout.width;
+-    const uint32_t srcScanlines = layout.height;
+-    const uint8_t* srcY = src + static_cast<size_t>(layout.cropTop) * srcStride + layout.cropLeft;
+-    const uint8_t* srcUV = src + static_cast<size_t>(srcScanlines) * srcStride +
+-                           static_cast<size_t>(layout.cropTop / 2) * srcStride +
+-                           (layout.cropLeft & ~1u);
+-
+-    uint8_t* dstY = dst->data()[C2PlanarLayout::PLANE_Y];
+-    uint8_t* dstU = dst->data()[C2PlanarLayout::PLANE_U];
+-    uint8_t* dstV = dst->data()[C2PlanarLayout::PLANE_V];
+-    const int32_t dstYRow = pl.planes[C2PlanarLayout::PLANE_Y].rowInc;
+-    const int32_t dstURow = pl.planes[C2PlanarLayout::PLANE_U].rowInc;
+-    const int32_t dstVRow = pl.planes[C2PlanarLayout::PLANE_V].rowInc;
+-    const int32_t dstUCol = pl.planes[C2PlanarLayout::PLANE_U].colInc;
+-    const int32_t dstVCol = pl.planes[C2PlanarLayout::PLANE_V].colInc;
++    if (dstYCol != 1) return false;
++    if (inputP010) {
++        // Only an explicitly negotiated 8-bit destination may lose precision.
++        for (uint32_t y = 0; y < h; ++y) {
++            const uint8_t* sy = srcY + y * srcStride;
++            uint8_t* dy = dstY + y * dstYRow;
++            for (uint32_t x = 0; x < w; ++x) {
++                dy[x] = sy[2 * x + 1];
++            }
++        }
++        for (uint32_t y = 0; y < ch; ++y) {
++            const uint8_t* suv = srcUV + y * srcStride;
++            uint8_t* du = dstU + y * dstURow;
++            uint8_t* dv = dstV + y * dstVRow;
++            for (uint32_t x = 0; x < cw; ++x) {
++                du[x * dstUCol] = suv[4 * x + 1];
++                dv[x * dstVCol] = suv[4 * x + 3];
++            }
++        }
++        return true;
++    }
+
+     for (uint32_t y = 0; y < h; ++y) {
+@@ -411,6 +467,4 @@ bool copyNv12ToGraphicView(const uint8_t* src, const PlaneLayout& layout, C2Grap
+     }
+
+-    const uint32_t cw = (w + 1) / 2;
+-    const uint32_t ch = (h + 1) / 2;
+     if (dstUCol == 2 && dstVCol == 2 && dstV == dstU + 1 && dstURow == dstVRow) {
+         // Direct NV12 copy
+@@ -453,67 +507,4 @@ bool copyNv12ToGraphicView(const uint8_t* src, const PlaneLayout& layout, C2Grap
+ }
+
+-bool copyP010ToGraphicView(const uint8_t* src, const PlaneLayout& layout, C2GraphicView* dst) {
+-    if (!src || !dst || dst->error() != C2_OK) {
+-        return false;
+-    }
+-    const C2PlanarLayout pl = dst->layout();
+-    if (pl.type != C2PlanarLayout::TYPE_YUV || pl.numPlanes < 3) {
+-        return false;
+-    }
+-
+-    const uint32_t w = std::min(layout.cropWidth, dst->width());
+-    const uint32_t h = std::min(layout.cropHeight, dst->height());
+-    const uint32_t srcStride = layout.bytesPerLine ? layout.bytesPerLine : layout.width * 2;
+-    const uint32_t srcScanlines = layout.height;
+-    const uint8_t* srcY = src + static_cast<size_t>(layout.cropTop) * srcStride + layout.cropLeft * 2;
+-    const uint8_t* srcUV = src + static_cast<size_t>(srcScanlines) * srcStride +
+-                           static_cast<size_t>(layout.cropTop / 2) * srcStride +
+-                           (layout.cropLeft & ~1u) * 2;
+-
+-    uint8_t* dstY = dst->data()[C2PlanarLayout::PLANE_Y];
+-    uint8_t* dstU = dst->data()[C2PlanarLayout::PLANE_U];
+-    uint8_t* dstV = dst->data()[C2PlanarLayout::PLANE_V];
+-    const int32_t dstYRow = pl.planes[C2PlanarLayout::PLANE_Y].rowInc;
+-    const int32_t dstURow = pl.planes[C2PlanarLayout::PLANE_U].rowInc;
+-    const int32_t dstVRow = pl.planes[C2PlanarLayout::PLANE_V].rowInc;
+-    const int32_t dstYCol = pl.planes[C2PlanarLayout::PLANE_Y].colInc;
+-    const int32_t dstUCol = pl.planes[C2PlanarLayout::PLANE_U].colInc;
+-    const int32_t dstVCol = pl.planes[C2PlanarLayout::PLANE_V].colInc;
+-
+-    if (dstYCol == 2 && dstUCol == 4 && dstVCol == 4 && dstV == dstU + 2) {
+-        // Direct P010 -> P010 copy
+-        for (uint32_t y = 0; y < h; ++y) {
+-            std::memcpy(dstY + y * dstYRow, srcY + y * srcStride, w * 2);
+-        }
+-        const uint32_t ch = (h + 1) / 2;
+-        const uint32_t cw = (w + 1) / 2;
+-        for (uint32_t y = 0; y < ch; ++y) {
+-            std::memcpy(dstU + y * dstURow, srcUV + y * srcStride, cw * 4);
+-        }
+-        return true;
+-    }
+-
+-    // Fallback: downconvert 10-bit P010 to 8-bit YUV420 (take top 8 bits of 16-bit LE samples)
+-    for (uint32_t y = 0; y < h; ++y) {
+-        const uint16_t* sy = reinterpret_cast<const uint16_t*>(srcY + y * srcStride);
+-        uint8_t* dy = dstY + y * dstYRow;
+-        for (uint32_t x = 0; x < w; ++x) {
+-            dy[x] = static_cast<uint8_t>(sy[x] >> 8);
+-        }
+-    }
+-    const uint32_t ch = (h + 1) / 2;
+-    const uint32_t cw = (w + 1) / 2;
+-    for (uint32_t y = 0; y < ch; ++y) {
+-        const uint16_t* suv = reinterpret_cast<const uint16_t*>(srcUV + y * srcStride);
+-        uint8_t* du = dstU + y * dstURow;
+-        uint8_t* dv = dstV + y * dstVRow;
+-        for (uint32_t x = 0; x < cw; ++x) {
+-            du[x * dstUCol] = static_cast<uint8_t>(suv[2 * x] >> 8);
+-            dv[x * dstVCol] = static_cast<uint8_t>(suv[2 * x + 1] >> 8);
+-        }
+-    }
+-    return true;
+-}
+-
+ static inline uint8_t clampU8(int32_t v) {
+     return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
+diff --git a/android/media/droidloom-v4l2-c2/V4l2Device.h b/android/media/droidloom-v4l2-c2/V4l2Device.h
+index 9008661927bda88c7015100dc347e8d38346187b..fca50c822f344c80e6a16c7ef905b63df9860ab5 100644
+--- a/android/media/droidloom-v4l2-c2/V4l2Device.h
++++ b/android/media/droidloom-v4l2-c2/V4l2Device.h
+@@ -120,9 +120,7 @@ private:
+ std::vector<uint32_t> probeDeviceFormats(const char* path, uint32_t bufType);
+
+-// Copy decoded V4L2 NV12 (1-plane, UV at bytesPerLine * alignedHeight) into C2GraphicView.
+-bool copyNv12ToGraphicView(const uint8_t* src, const PlaneLayout& layout, C2GraphicView* dst);
+-
+-// Copy decoded V4L2 P010 (1-plane, UV at bytesPerLine * alignedHeight) into C2GraphicView.
+-bool copyP010ToGraphicView(const uint8_t* src, const PlaneLayout& layout, C2GraphicView* dst);
++// Copy linear NV12/P010 CAPTURE into the negotiated graphic layout.
++bool copyDecodedFrame(const uint8_t* src, size_t capacity, const PlaneLayout& layout,
++                      C2GraphicView* view, bool outputP010);
+
+ // Convert C2GraphicView (RGBA/RGBX or YUV420) into V4L2 NV12 (1-plane, UV at bytesPerLine * alignedHeight).

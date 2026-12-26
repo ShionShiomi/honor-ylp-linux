@@ -50,7 +50,8 @@ This boot check reused the earlier playback evidence.
 
 Iris and the GPU reached runtime suspend after the native playback tests.
 The tablet used temporary player and service overrides for those tests.
-The public source excludes Droidloom and proprietary media dependencies.
+The v0.1.0 release excluded Droidloom. The [v0.1.1 patches](../nixos/media/droidloom/)
+cover the Codec2 service. The Android runtime and proprietary dependencies remain external.
 
 Earlier suspend tests logged a PCIe L2 timeout (state `0x12`). An
 experimental reset change broke Wi-Fi resume and is excluded. Some earlier
