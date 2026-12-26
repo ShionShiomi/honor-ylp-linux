@@ -25,6 +25,31 @@ table combines results from several builds on that tablet. The
 | [Cameras](#cameras) | Three RAW streams tested separately, main autofocus, CPU software ISP and PipeWire. GNOME Snapshot switched sources and saved three photos. | Flash disabled. ISP parameters estimated. Full calibration, camera resume and long-run tests pending. |
 | Backlight efficiency | Manual brightness and [Medium CABL](integration.md#optional-desktop-sources) demonstrated. | Savings vary with content. Brightness restoration across different saved levels needs further testing. |
 
+### v0.1.0
+
+The integrated release kernel combines the audit and video work. Its
+four-file daily volume matched the tested video volume byte for byte.
+These results come from the recorded integration runs on a single tablet.
+The [public preview](build.md) is a separate offline target.
+
+| Test | Observation | Limits |
+| --- | --- | --- |
+| mpv 0.42.0 | H.264 1080p30, Iris V4L2 M2M to DRM PRIME. No dropped frames in either the copy or direct path. | One 20-second window per path. The 0.621 W lower mean for direct import applies to that comparison alone. |
+| Firefox 162.0.2 | Both FFmpeg variants used Iris. Short diagnostics showed surface handoff on both. | The integrated browser had an additional decoder filter. The [public recipe](../nixos/media/iris/) keeps bundled decoders available. No reliable power difference. |
+| Droidloom | One foreground HEVC stream used NV12 Surface import after an episode change. | The first video could still use software decoding. Compatibility copies remain possible. No end-to-end zero-copy claim. |
+| Earlier audit build | At 165 Hz, 25% brightness and Medium CABL, screen-on idle averaged about 4.75 W over 120 seconds while connected to USB. | Estimated from input and battery readings. No battery-life projection. |
+| Earlier unplugged suspend | Manual s2idle lasted 255 seconds. One power-key press restored the screen, unlock and touch. | Missing battery endpoints preclude a new standby power estimate. The overnight result below predates this release. |
+
+Iris and the GPU reached runtime suspend after the native playback tests.
+The tablet used temporary player and service overrides for those tests.
+The public source excludes Droidloom and proprietary media dependencies.
+
+Earlier suspend tests logged a PCIe L2 timeout (state `0x12`). An
+experimental reset change broke Wi-Fi resume and is excluded. Some
+USB-connected runs woke early. The evidence does not establish the wake
+source. DisplayPort Alt Mode, USB 10 Gbps and Linux B/B2 boot remain
+unverified on hardware. Camera flash stays disabled.
+
 ### December 26 daily build
 
 The [paired main revisions](sources.md) reproduced the **entire 64 MiB

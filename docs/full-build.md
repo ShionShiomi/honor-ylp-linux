@@ -3,8 +3,8 @@
 [中文版](full-build.zh-CN.md) · [Public build](build.md) · [Boot layout](boot-layout.md) · [Integration](integration.md)
 
 This document distinguishes a clean-checkout source build from a complete
-YLP-W00 VB installation. It describes the public source preview at the
-December 26, 2026 integrated daily milestone, not a new deployment test.
+YLP-W00 VB installation. It describes the public v0.1.0 source release
+and the additional inputs used for the integrated daily build.
 **A clone alone cannot yet reproduce the complete integrated tablet.**
 An installer, a flashable image and the proprietary inputs are not provided.
 

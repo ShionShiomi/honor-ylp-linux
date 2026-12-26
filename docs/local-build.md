@@ -3,12 +3,12 @@
 [English inventory](full-build.md) · [中文依赖表](full-build.zh-CN.md) · [Firmware / 固件](firmware.md) · [Licensing / 许可](../LICENSE.md)
 
 Start with the [public preview](build.md) if you have no local inputs.
-The commands below use the camera revision of Linux v7.4. The kernel
+The commands below use the v0.1.0 port of Linux v7.4. The kernel
 revision for the December 26 retained volume is older. No command here
 installs a system or selects a boot slot. Keep all outputs private.
 
-无同板输入时先按[预览构建](build.md)验证公开代码。下列步骤使用 v7.4 三摄版
-源码，早于三摄集成的留用卷另有其内核版本。以下命令只生成普通文件，不接触
+无同板输入时先按[预览构建](build.md)验证公开代码。下列步骤使用 v0.1.0 发布的
+Linux v7.4 适配源码，12 月 26 日早期留用卷的内核版本另列。以下命令只生成普通文件，不接触
 平板。所有输出留在仓库外的私有目录。
 
 ## 1. Linux

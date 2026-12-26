@@ -6,7 +6,18 @@ This log summarizes public source milestones, not installable-image
 releases. Dates refer to source publication history. Integrated-device
 results are identified separately in the hardware document.
 
-## Unreleased
+## v0.1.0 · 2026-12-27
+
+First tagged source release for YLP-W00 VB. Integrated tablet builds
+require [additional local inputs](docs/full-build.md).
+
+- Publish the [daily build process](docs/local-build.md), including the
+  combined board tree, 37 early modules, stage 1 and offline ext4 packer.
+- Complete the driver audit and Iris/MSM changes in [0096 and 0097](docs/sources.md#v010).
+  All 605 kernel manifest entries match the integrated port.
+- Add [optional FFmpeg, mpv and Firefox recipes](nixos/media/iris/).
+  Document [on-device video results and known suspend issues](docs/hardware.md#v010).
+
 
 - Add the [camera desktop module](nixos/media/camera/) and
   [kernel patch 0095](kernel/0095-ylp-camera-experience.patch).

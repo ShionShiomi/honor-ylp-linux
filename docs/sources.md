@@ -8,13 +8,13 @@ patch series, build and verification record.
 | Input | Revision |
 | --- | --- |
 | Linux v7.4 | `87b69755cfd30f028f8f8822a7f1ea88036f7d88` |
-| Linux port used for the current 94 patches | `b3fb17068142719921658aa117e573086894b03d` |
-| Source of the local build inputs and recipes | `c5ed0a0419ed9b3027036537b01fb30e33e6e946` |
-| Linux port used for the retained daily volume | `b41cb1985ed040a81ea99d34623e2721ada804cc` |
-| Integration main used to produce the daily volume | `73bf9633966db8c3dbb13d8d37c6e3176692f41d` |
-| First boot of the same volume | `c982f3df48048aaba125f1a5ae72f0c21b1d289f` |
-| Desktop update paired with the volume | `1c8cf98c4f331c778fecd9986b4a138ecfd9199d` |
-| Previous public snapshot | [`5663524a`](https://github.com/ydog0654/honor-ylp-linux/commit/5663524a5c7b9c6f247cfee2a62e6bc21cbdb468) |
+| Linux port used for the 96 patches and v0.1.0 daily build | `b8205657a9acdb4f9c740253a7dc2d4f5453a3ab` |
+| Integration main for v0.1.0 | `9465565b725bfc495c888963967bc386a3e30ea2` |
+| Linux port for the earlier December 26 daily volume | `b41cb1985ed040a81ea99d34623e2721ada804cc` |
+| December 26 integration main | `73bf9633966db8c3dbb13d8d37c6e3176692f41d` |
+| December 26 first boot | `c982f3df48048aaba125f1a5ae72f0c21b1d289f` |
+| December 26 desktop update | `1c8cf98c4f331c778fecd9986b4a138ecfd9199d` |
+| Previous public snapshot | [`b6285505`](https://github.com/ydog0654/honor-ylp-linux/commit/b6285505c6e4542c720fe7c3f3e8f4fc02424c3e) |
 
 The port and integration hashes identify snapshots in separate repositories.
 Only the [upstream commit](../kernel/upstream) is needed to build this
@@ -23,6 +23,19 @@ the historical gap before 0004. The order matters. Use the complete series
 and the matching [board files](../board/) together.
 
 ## What changed
+
+### v0.1.0
+
+[0096](../kernel/0096-ylp-driver-lifetimes.patch) groups the driver audit
+fixes. [0097](../kernel/0097-ylp-video-power.patch) carries the Iris and MSM
+video changes. Replaying the 96 patches in order and adding the 42 board
+files reproduced all 605 entries in the [kernel manifest](../kernel/files.sha256).
+This compares source files. It does not compare complete system images.
+
+The [local build](local-build.md) now covers the daily configuration,
+board composition, early modules, stage 1 and offline volume assembly.
+The [Iris recipes](../nixos/media/iris/) use a separate desktop Nixpkgs
+pin. See [hardware evidence](hardware.md#v010) for what ran on the tablet.
 
 The base is the final Linux 7.4 release. Patch 0012 keeps the upstream
 GPIO checks. Patch 0014 uses the upstream RPMh message encoding and
@@ -236,8 +249,8 @@ calibration data and Droidloom Codec2 service remain separate.
 [0095](../kernel/0095-ylp-camera-experience.patch) updates the three fixed
 RAW10 formats, exposure control ordering, CAMSS stream ownership and
 media links. The board sources use landscape orientation. The LED and
-V4L2 flash paths remain disabled on this board. The public series now
-contains 94 patches and the Linux file manifest has 600 entries.
+V4L2 flash paths remain disabled on this board. At that milestone the series
+contained 94 patches and the Linux file manifest had 600 entries.
 
 ## Board driver audit
 

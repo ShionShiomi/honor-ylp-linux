@@ -1,6 +1,6 @@
 # Mainline Linux on HONOR MagicPad 3 Pro
 
-**YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · source preview**
+**YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · v0.1.0 source release**
 
 [中文导览](docs/zh-CN.md) · [Getting started](docs/getting-started.md) · [Hardware status](docs/hardware.md) · [Build](docs/build.md) · [Full-system input checklist](docs/full-build.md) · [Boot layout](docs/boot-layout.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
@@ -24,12 +24,12 @@ update guide](docs/tablet-build.md) or [中文平板构建说明](docs/tablet-bu
 The default preview uses the same pinned tools and Kbuild targets on
 AArch64 and x86-64 Linux.
 
-## Current hardware status (2026-12-26)
+## Hardware status at v0.1.0
 
-The [latest integrated build](docs/hardware.md#december-26-daily-build)
-booted on one tablet and resumed from USB-connected sleep. The daily
-volume rebuilt from main matches the full volume read back from that
-tablet. The public preview has only been tested offline.
+The [v0.1.0 integration](docs/hardware.md#v010) combines the audited
+drivers, three-camera support and Iris video changes on one YLP-W00 VB.
+The public preview target has offline coverage. See [source revisions
+and replay](docs/sources.md) for the relationship between the two.
 
 The following results span several builds on the same YLP-W00 VB.
 
@@ -53,14 +53,14 @@ The following results span several builds on the same YLP-W00 VB.
   On the December 25 test boot, touch input was ready before the login shell.
 - USB-C dual role, including 480 Mbps NCM peripheral and 5 Gbps Host
   mass storage (negotiated USB link rate, not disk throughput).
-- Battery-only s2idle wake, including an overnight 7 h 15 min run with
+- Earlier battery-only s2idle wake, including an overnight 7 h 15 min run with
   83% → 81% indicated charge (about **135 mW** estimated average).
-- [GLES rendering and Iris decoding](docs/hardware.md#december-26-daily-build).
-  The 1080p30 H.264 test decoded 1,500 frames without rendering.
-  Charging noise obscured the power difference from screen-on idle.
-- [Droidloom](docs/hardware.md#screen-on-power-and-video) now runs the
-  pinned Codec2 fix on the integrated desktop. Earlier tests compared
-  HEVC 8-bit and 10-bit ByteBuffer output with reference samples.
+- [Video playback](docs/hardware.md#v010) on the integrated desktop used
+  Iris for H.264 in mpv and Firefox. See the [optional FFmpeg and player
+  recipes](nixos/media/iris/). A separate Droidloom test confirmed HEVC
+  Surface import after an episode change. Apps can still use software decoding.
+- PCIe link shutdown timed out during suspend. Some USB-connected tests
+  woke early. The wake source remains unresolved.
 
 **[DisplayPort Alt Mode](docs/hardware.md#displayport-alt-mode) is implemented
 and awaits hardware testing.** See [hardware status](docs/hardware.md) for

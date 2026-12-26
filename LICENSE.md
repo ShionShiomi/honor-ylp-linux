@@ -58,6 +58,10 @@ notices, copyright lines and SPDX identifiers with each file.
   `acp.c` uses MIT (Wim Taymans, 2020). `alsa-ucm.c` and `alsa-ucm.h` use
   LGPL-2.1-or-later (Wolfson Microelectronics PLC, 2011, and Feng Wei,
   Freescale, 2012). The ALSA plugin follows upstream LGPL terms.
+* **nixos/media/iris/** — Keep the FFmpeg 9.1 terms and copyright notices
+  of each patched file, including LGPL-2.1-or-later in the V4L2 sources.
+  The Firefox expression specifies GPL-2.0-only. The other Nix expressions
+  carry no separate license declaration. See the [build notes](nixos/media/iris/).
 * **Other nixos/ files** — The USB compatibility module, its mock and test script,
   the brightness test and the Python helpers and tests carrying SPDX
   identifiers specify GPL-2.0-only. Other files, including the desktop

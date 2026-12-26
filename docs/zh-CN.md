@@ -2,7 +2,7 @@
 
 [English](../README.md) · [快速开始](getting-started.md#中文快速开始) · [硬件状态](hardware.md) · [启动链与分区](boot-layout.zh-CN.md) · [完整构建依赖](full-build.zh-CN.md) · [贡献指南](../CONTRIBUTING.md#中文) · [更新记录](../CHANGELOG.md)
 
-**YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · 源码预览**
+**YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · v0.1.0 源码发布版**
 
 本项目为独立社区适配，并非荣耀官方项目。公开仓提供内核补丁、设备树、独立 U-Boot 移植、Pogo 键盘与触控板支持及最小 NixOS 第二阶段示例。
 
@@ -20,6 +20,15 @@ cd "$HOME/honor-ylp-linux" && tools/preview.sh "$HOME/ylp-preview" full
 
 ## 当前功能概览
 
+### v0.1.0 首版
+
+[发布版源码](sources.md#v010)从 Linux v7.4 顺序应用 96 份补丁，加入 42 份板级文件后，605 项摘要与集成内核一致。公开仓提供日用配置、组合板树、早期模块、第一阶段和离线制卷入口。完整日用系统仍需自行合法准备固件、校准和系统配置。
+
+[同板实测](hardware.md#v010)覆盖 mpv 的 DRM PRIME 导入和 Firefox 的 H.264 硬解。Droidloom 换集后观察到一次前台 HEVC Surface 导入，首条视频仍可能软解。[可选播放组件](../nixos/media/iris/)保留软件回退。公开 Firefox 配方保留内置解码器，未包含实测环境的额外过滤器。
+
+早期审计卷拔线挂起约 255 秒后短按唤醒正常，缺少电量端点，无法据此估算待机功耗。PCIe L2 超时和接线提前唤醒仍待排查。DP、USB 10 Gbps 和 B/B2 启动待实机确认，闪光灯保持禁用。
+
+
 [GNOME 亮度模块](../nixos/desktop/brightness.nix)默认启用 Medium 内容自适应背光（CABL），可用 `services.ylp-cabl.enable = false;` 关闭。集成系统在 165 Hz、亮度请求 1052/4095 的静态桌面实测整机节电 0.350 W（7.65%），机主未发现画面异常。收益随内容和亮度变化。最小预览系统不加载该桌面模块。
 
 ### 2026-12-26 更新
@@ -28,7 +37,7 @@ cd "$HOME/honor-ylp-linux" && tools/preview.sh "$HOME/ylp-preview" full
 
 **[日用整卷已在同板验收](hardware.md#december-26-daily-build)。** 项目 `73bf9633` 与 Linux `b41cb1985` 从 main 制出的 64 MiB 卷与平板整卷回读逐字节一致，保留原卷和已验收的桌面 `21b65db6`。接线状态下正常挂起 86.743 秒，短按电源键后亮屏，解锁和触控正常。内核与 PCM40 各完成一个周期，原 USB 口重新枚举，UFS MCQ 无故障。未测本版整夜待机。
 
-[补丁与版本](sources.md#board-driver-audit)记录了新增的七组修复。含后续三摄改动，公开源码从 Linux v7.4 重放 94 份补丁，600 项文件与内核 main 一致。[公开构建](build.md#joint-camera-and-audio-checks)可选 `YLP_JOINT=1`，仅做离线验证。以下实测涵盖多次集成构建，所需固件、校准和个人桌面另行配套。
+[补丁与版本](sources.md#board-driver-audit)记录了新增的七组修复。当时含三摄改动的公开源码从 Linux v7.4 重放 94 份补丁，600 项文件与内核 main 一致。[公开构建](build.md#joint-camera-and-audio-checks)可选 `YLP_JOINT=1`，仅做离线验证。以下实测涵盖多次集成构建，所需固件、校准和个人桌面另行配套。
 
 - [三摄](hardware.md#cameras)均通过 RAW10 采集、CPU SoftISP 和 PipeWire 输出。横屏方向与三路 BGGR 色序已修正。主摄报告合焦。GNOME Snapshot 在留用内核的临时视频会话中切换三路并分别拍照，三张横图均可解码，前摄正立且偏紫消失。关闭、重开再退出后资源恢复。[可选相机模块和调校](../nixos/media/camera/)保留估算标记。新内核、正常桌面门户、持流休眠和实拍标定待验，闪光灯延期并保持禁用。
 - [三麦](hardware.md#audio)与 DP 音频共卡。采用[可选的 PipeWire 1.6.12 与 UCM 修正](build.md#optional-dp-audio)后，无外屏时普通录音可启用三路 48 kHz 输入和单声道增强输出。主动中断后确认硬件已释放。脚本对 `pw-cat` 退出码的断言失败，原始回读保留，未复录。音质和物理同步待验。
