@@ -59,8 +59,8 @@ The following results span several builds on the same YLP-W00 VB.
   Iris for H.264 in mpv and Firefox. See the [optional FFmpeg and player
   recipes](nixos/media/iris/). A separate Droidloom test confirmed HEVC
   Surface import after an episode change. Apps can still use software decoding.
-- PCIe link shutdown timed out during suspend. Some USB-connected tests
-  woke early. The wake source remains unresolved.
+- PCIe link shutdown timed out during suspend. The owner reported no further
+  early wakes after reverting the diagnostic build.
 
 **[DisplayPort Alt Mode](docs/hardware.md#displayport-alt-mode) is implemented
 and awaits hardware testing.** See [hardware status](docs/hardware.md) for

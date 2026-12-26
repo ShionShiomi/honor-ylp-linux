@@ -45,9 +45,9 @@ The tablet used temporary player and service overrides for those tests.
 The public source excludes Droidloom and proprietary media dependencies.
 
 Earlier suspend tests logged a PCIe L2 timeout (state `0x12`). An
-experimental reset change broke Wi-Fi resume and is excluded. Some
-USB-connected runs woke early. The evidence does not establish the wake
-source. DisplayPort Alt Mode, USB 10 Gbps and Linux B/B2 boot remain
+experimental reset change broke Wi-Fi resume and is excluded. Some earlier
+USB-connected runs woke early. The owner observed no recurrence after
+rollback. The wake source was not established. DisplayPort Alt Mode, USB 10 Gbps and Linux B/B2 boot remain
 unverified on hardware. Camera flash stays disabled.
 
 ### December 26 daily build
