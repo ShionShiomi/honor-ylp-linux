@@ -28,6 +28,47 @@ before = dict(cycle=8, loops=1, resume=0, rc=0)
 after = dict(before, cycle=9)
 
 
+def check_displays():
+    dark = ns["dark"]
+    with TemporaryDirectory() as tmp:
+        base = Path(tmp)
+
+        def connector(name, enabled, dpms):
+            output = base/"drm"/name
+            output.mkdir(parents=True, exist_ok=True)
+            (output/"enabled").write_text(enabled+"\n")
+            (output/"dpms").write_text(dpms+"\n")
+
+        panel = base/"backlight/ylp-panel"
+        panel.mkdir(parents=True)
+        (panel/"bl_power").write_text("4\n")
+        (panel/"actual_brightness").write_text("0\n")
+        connector("card1-DSI-1", "disabled", "Off")
+        assert dark(base)
+        connector("card10-DP-1", "enabled", "On")
+        assert dark(base)
+        connector("card1-DP-1", "enabled", "Off")
+        connector("card1-DP-2", "disabled", "On")
+        assert dark(base)
+        connector("card1-DP-2", "enabled", "On")
+        assert not dark(base)
+        connector("card1-DP-2", "disabled", "Off")
+        assert dark(base)
+        connector("card1-DP-1", "enabled", "unknown")
+        try:
+            dark(base)
+        except RuntimeError as exc:
+            assert "invalid DP status" in str(exc)
+        else:
+            raise AssertionError("accepted an invalid DP state")
+        connector("card1-DP-1", "disabled", "Off")
+        connector("card1-DSI-1", "enabled", "On")
+        assert not dark(base)
+        connector("card1-DSI-1", "disabled", "Off")
+        (panel/"actual_brightness").write_text("1\n")
+        assert not dark(base)
+
+
 def check(expected, *, lock=True, off=0, busy=False, failed=False, error=False,
           unlock=False, receipt=after, seconds=60, rejected=False, handshake=False,
           count=1, held=False, old_module=False, late_busy=False, stale=False,
@@ -125,6 +166,7 @@ def check(expected, *, lock=True, off=0, busy=False, failed=False, error=False,
                 assert not now[0]
 
 
+check_displays()
 check("returned", off=2.5)
 check("returned", active=True)
 for case in [dict(lock=False), dict(off=9), dict(busy=True), dict(failed=True), dict(error=True),
@@ -143,4 +185,4 @@ check("unknown", receipt=dict(after, cycle=10))
 check("precheck-rejected", stale=True)
 for case in (dict(count=0), dict(count=2), dict(held=True), dict(new_fault=True)):
     check("pcm-failed", **case)
-print("PASS GNOME policy, display, lock, PCM40 ownership, capture veto, rejection, rollback and resume latch")
+print("PASS GNOME policy, DSI/DP blanking, lock, PCM40 ownership, capture veto, rejection, rollback and resume latch")

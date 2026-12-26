@@ -1,0 +1,118 @@
+--- a/spa/plugins/alsa/acp/alsa-ucm.h
++++ b/spa/plugins/alsa/acp/alsa-ucm.h
+@@ -288,8 +288,9 @@
+ };
+
+ struct pa_alsa_ucm_profile_context {
+     pa_alsa_ucm_verb *verb;
++    bool optional_playback;
+ };
+
+ struct pa_alsa_ucm_port_data {
+     pa_alsa_ucm_config *ucm;
+--- a/spa/plugins/alsa/acp/alsa-ucm.c
++++ b/spa/plugins/alsa/acp/alsa-ucm.c
+@@ -2534,27 +2534,65 @@
+         pa_alsa_close(&m->input_pcm);
+     }
+ }
+
+-static void ucm_mapping_jack_probe(pa_alsa_mapping *m, pa_hashmap *mixers) {
++static snd_mixer_elem_t *ucm_mapping_jack_probe(pa_alsa_mapping *m, pa_hashmap *mixers) {
+     snd_mixer_t *mixer_handle;
+     pa_alsa_ucm_mapping_context *context = &m->ucm_context;
+     pa_alsa_ucm_device *dev;
+-    bool has_control;
++    snd_mixer_elem_t *elem;
+
+     dev = context->ucm_device;
+     if (!dev->jack || !dev->jack->mixer_device_name)
+-        return;
++        return NULL;
+
+     mixer_handle = pa_alsa_open_mixer_by_name(mixers, dev->jack->mixer_device_name, true);
+     if (!mixer_handle) {
+         pa_log_error("Unable to determine open mixer device '%s' for jack %s", dev->jack->mixer_device_name, dev->jack->name);
+-        return;
+-    }
+-
+-    has_control = pa_alsa_mixer_find_card(mixer_handle, &dev->jack->alsa_id, 0) != NULL;
+-    pa_alsa_jack_set_has_control(dev->jack, has_control);
++        return NULL;
++    }
++
++    elem = pa_alsa_mixer_find_card(mixer_handle, &dev->jack->alsa_id, 0);
++    pa_alsa_jack_set_has_control(dev->jack, elem != NULL);
+     pa_log_info("UCM jack %s has_control=%d", dev->jack->name, dev->jack->has_control);
++    return elem;
++}
++
++/* MM5 cannot prepare until the DP link is trained. Use the fixed stereo
++ * mapping and the real jack for discovery. The sink still opens the real
++ * PCM and must pass hw_params and prepare when playback is requested. */
++static bool ylp_unplugged_dp(pa_alsa_profile *p, pa_alsa_mapping *m) {
++    pa_alsa_ucm_device *dev = m->ucm_context.ucm_device;
++    pa_alsa_ucm_config *ucm = m->ucm_context.ucm;
++    const char *pcm = m->device_strings[0];
++    snd_mixer_elem_t *elem;
++    snd_hctl_elem_t **hctl;
++    snd_ctl_elem_value_t *value;
++
++    if (!dev || !dev->jack || m->split || pa_idxset_size(p->output_mappings) != 1 ||
++        pa_idxset_isempty(p->input_mappings) || !pa_streq(dev->jack->name, "DP0") ||
++        dev->playback_channels != 2 || dev->playback_rate != 48000)
++        return false;
++    if (ucm->alib_prefix && pa_startswith(pcm, ucm->alib_prefix))
++        pcm += strlen(ucm->alib_prefix);
++    if (!pa_streq(pcm, "hw:YLPW00Mic1,4"))
++        return false;
++
++    elem = ucm_mapping_jack_probe(m, ucm->mixers);
++    if (!elem)
++        return false;
++    hctl = snd_mixer_elem_get_private(elem);
++    snd_ctl_elem_value_alloca(&value);
++    if (!hctl || !*hctl || snd_hctl_elem_read(*hctl, value) < 0)
++        return false;
++    /* Keep capture available after an unplug even when booted with DP. */
++    p->ucm_context.optional_playback = true;
++    if (snd_ctl_elem_value_get_boolean(value, 0))
++        return false;
++    if (!dev->eld_mixer_device_name)
++        dev->eld_mixer_device_name = pa_xstrdup(dev->jack->mixer_device_name);
++    dev->eld_device = 4;
++    return true;
+ }
+
+ static void ucm_probe_profile_set(pa_alsa_ucm_config *ucm, pa_alsa_profile_set *ps) {
+     void *state;
+@@ -2583,8 +2621,11 @@
+                 continue;
+             }
+
+             if (m->split && !m->split->leader)
++                continue;
++
++            if (ylp_unplugged_dp(p, m))
+                 continue;
+
+             m->output_pcm = mapping_open_pcm(ucm, m, SND_PCM_STREAM_PLAYBACK, false);
+             if (!m->output_pcm) {
+@@ -2624,9 +2665,9 @@
+
+         pa_log_debug("Profile %s supported.", p->name);
+
+         PA_IDXSET_FOREACH(m, p->output_mappings, idx)
+-            if (!PA_UCM_IS_MODIFIER_MAPPING(m))
++            if (!p->ucm_context.optional_playback && !PA_UCM_IS_MODIFIER_MAPPING(m))
+                 ucm_mapping_jack_probe(m, ucm->mixers);
+
+         PA_IDXSET_FOREACH(m, p->input_mappings, idx)
+             if (!PA_UCM_IS_MODIFIER_MAPPING(m))
+--- a/spa/plugins/alsa/acp/acp.c
++++ b/spa/plugins/alsa/acp/acp.c
+@@ -923 +923,3 @@
+-		if (has_output_port && has_input_port && found_available_output_port && found_available_input_port)
++		/* The jack controls the optional sink, never an independent input. */
++		if (has_output_port && has_input_port && found_available_input_port &&
++		    (found_available_output_port || profile->ucm_context.optional_playback))

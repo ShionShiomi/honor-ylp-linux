@@ -44,7 +44,19 @@ def dark(root=Path("/sys/class")):
     if (enabled not in {"enabled", "disabled"} or dpms not in {"On", "Off"}
             or power not in {0, 4} or brightness < 0):
         raise RuntimeError("invalid display status")
-    return (enabled, dpms, power, brightness) == ("disabled", "Off", 4, 0)
+    if (enabled, dpms, power, brightness) != ("disabled", "Off", 4, 0):
+        return False
+
+    # A connected dock may stay attached while its DP output is blanked.
+    card = displays[0].name.removesuffix("-DSI-1")
+    for output in displays[0].parent.glob(f"{card}-DP-*"):
+        enabled = (output/"enabled").read_text().strip()
+        dpms = (output/"dpms").read_text().strip()
+        if enabled not in {"enabled", "disabled"} or dpms not in {"On", "Standby", "Suspend", "Off"}:
+            raise RuntimeError("invalid DP status")
+        if enabled == "enabled" and dpms == "On":
+            return False
+    return True
 
 
 def speaker():

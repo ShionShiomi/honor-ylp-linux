@@ -1,0 +1,25 @@
+diff --git a/YLP-W00-Mic1/HiFi.conf b/YLP-W00-Mic1/HiFi.conf
+index 33ae93fa..377a0472 100644
+--- a/YLP-W00-Mic1/HiFi.conf
++++ b/YLP-W00-Mic1/HiFi.conf
+@@ -87,14 +87,18 @@ If.dp {
+         Control "name='DISPLAY_PORT_RX_0 Audio Mixer MultiMedia5'"
+     }
+     True {
+-        SectionDevice."HDMI0" {
+-            Comment "USB-C DisplayPort audio"
++        # SPA may enumerate PCM formats before selecting a port. This
++        # virtual graph edge enables open. Playback still needs a trained link.
++        SectionVerb {
+             EnableSequence [
+                 cset "name='DISPLAY_PORT_RX_0 Audio Mixer MultiMedia5' 1"
+             ]
+             DisableSequence [
+                 cset "name='DISPLAY_PORT_RX_0 Audio Mixer MultiMedia5' 0"
+             ]
++        }
++        SectionDevice."HDMI0" {
++            Comment "USB-C DisplayPort audio"
+             Value {
+                 PlaybackPCM "hw:YLPW00Mic1,4"
+                 PlaybackChannels 2
