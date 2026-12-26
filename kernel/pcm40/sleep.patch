@@ -1,15 +1,15 @@
 --- a/pcm.h
 +++ b/pcm.h
-@@ -51 +51,2 @@
+@@ -57 +57,2 @@
 -static unsigned int blocked36;
 +static unsigned int blocked36;
 +static bool sleep_held36;
-@@ -421 +422 @@
+@@ -443 +444 @@
 -		if (blocked36 || READ_ONCE(fault36) || !READ_ONCE(armed36))
 +		if (sleep_held36 || blocked36 || READ_ONCE(fault36) || !READ_ONCE(armed36))
-@@ -449,0 +451,2 @@
+@@ -471,0 +473,2 @@
 +#include "sleep.h"
 +
-@@ -488 +491 @@
+@@ -510 +513 @@
 -	rc = snd_card_register(card);
 +	rc = register_sleep_card36(pcm, card);
