@@ -1,0 +1,447 @@
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index f373f76..3d45590 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -49,6 +49,8 @@
+ #include "libcamera/internal/v4l2_subdevice.h"
+ #include "libcamera/internal/v4l2_videodevice.h"
+ 
++#include "ylp_lens.h"
++
+ namespace libcamera {
+ 
+ LOG_DEFINE_CATEGORY(SimplePipeline)
+@@ -361,6 +363,7 @@ public:
+ 	std::unique_ptr<Converter> converter_;
+ 	std::unique_ptr<SoftwareIsp> swIsp_;
+ 	SimpleFrames frameInfo_;
++	YlpLens lens_;
+ 
+ 	Rectangle scalerCrop_;
+ 
+@@ -666,6 +669,8 @@ int SimpleCameraData::init()
+ 	}
+ 
+ 	properties_ = sensor_->properties();
++	if (swIsp_)
++		lens_.discover(sensor_.get(), controlInfo_);
+ 
+ 	/* Find the first subdev that can generate a frame start signal, if any. */
+ 	frameStartEmitter_ = nullptr;
+@@ -943,9 +948,12 @@ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
+ 		}
+ 	}
+ 
+-	if (request)
++	if (request) {
+ 		request->_d()->metadata().set(controls::SensorTimestamp,
+ 					      buffer->metadata().timestamp);
++		if (!lens_.process(buffer, request->controls(), request->_d()->metadata()))
++			LOG(SimplePipeline, Error) << "GT9772 AF stopped for this session";
++	}
+ 
+ 	/*
+ 	 * Queue the captured and the request buffer to the converter or Software
+@@ -1642,6 +1650,8 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 			data->rawStream_ = &data->streams_[i];
+ 	}
+ 
++	/* RAW-only keeps the existing ylp-camera --focus writer. */
++	data->lens_.reset();
+ 	if (outputCfgs.empty())
+ 		return 0;
+ 
+@@ -1656,7 +1666,10 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 	} else {
+ 		ipa::softisp::IPAConfigInfo configInfo;
+ 		configInfo.sensorControls = data->sensor_->controls();
+-		return data->swIsp_->configure(inputCfg, outputCfgs, configInfo, &data->controlInfo_);
++		ret = data->swIsp_->configure(inputCfg, outputCfgs, configInfo, &data->controlInfo_);
++		if (!ret)
++			data->lens_.configure(inputCfg, data->controlInfo_);
++		return ret;
+ 	}
+ }
+ 
+@@ -1714,6 +1727,7 @@ int SimplePipelineHandler::start(Camera *camera, [[maybe_unused]] const ControlL
+ 	}
+ 
+ 	video->bufferReady.connect(data, &SimpleCameraData::imageBufferReady);
++	data->lens_.start(controls);
+ 
+ 	data->delayedCtrls_->reset();
+ 	if (frameStartEmitter) {
+@@ -1766,6 +1780,7 @@ void SimplePipelineHandler::stopDevice(Camera *camera)
+ 							 &DelayedControls::applyControls);
+ 	}
+ 
++	data->lens_.stop();
+ 	if (data->useConversion_) {
+ 		if (data->converter_)
+ 			data->converter_->stop();
+diff --git b/src/libcamera/pipeline/simple/ylp_af.h b/src/libcamera/pipeline/simple/ylp_af.h
+new file mode 100644
+index 0000000..6bb2ab1
+--- /dev/null
++++ b/src/libcamera/pipeline/simple/ylp_af.h
+@@ -0,0 +1,216 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* YLP-W00 M190. Only the limits come from the module calibration. */
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <span>
++#include <utility>
++
++#include <libcamera/control_ids.h>
++#include <libcamera/controls.h>
++
++namespace libcamera {
++
++class YlpAf
++{
++public:
++	static void advertise(ControlInfoMap &info)
++	{
++		using namespace controls;
++		ControlInfoMap::Map map(info.begin(), info.end());
++		/* PipeWire explicitly looks for Continuous in the values list. */
++		map[&AfMode] = ControlInfo(std::span(AfModeValues).subspan(1),
++					  static_cast<int32_t>(AfModeContinuous));
++		map[&AfTrigger] = ControlInfo(AfTriggerValues);
++		map[&AfPause] = ControlInfo(AfPauseValues);
++		info = ControlInfoMap(std::move(map), controls::controls);
++	}
++
++	/* Same-colour differences, as in ylp-camera --focus. Use a central
++	 * window common to the sensor and the cropped SoftISP preview. */
++	static double contrast(std::span<const uint8_t> raw, unsigned int stride)
++	{
++		if (stride < 4208 * 5 / 4 || raw.size() < 3120ULL * stride)
++			return -1;
++		uint64_t energy = 0, light = 0;
++		for (unsigned int y = 1040; y < 2080; y += 4) {
++			const auto *row = raw.data() + y * stride;
++			for (unsigned int x = 4208 / 12; x < 4208 / 6; ++x) {
++				const auto *group = row + x * 5;
++				for (unsigned int i = 0; i < 2; ++i) {
++					int a = group[i], b = group[i + 2];
++					energy += (a - b) * (a - b);
++					light += a * a + b * b;
++				}
++			}
++		}
++		return static_cast<double>(energy) / std::max<uint64_t>(1, light);
++	}
++
++	void start(int lo, int hi, unsigned int depth, const ControlList *initial)
++	{
++		*this = YlpAf{};
++		lo_ = lo;
++		hi_ = hi;
++		/* Flush queued input plus one transition frame after a move. */
++		transition_ = depth + 1;
++		scan();
++		if (initial)
++			apply(*initial);
++	}
++
++	/* The independent writer parks on suspend. Keep the application mode,
++	 * honour a pending pause and never replay a faulted command. */
++	void resume()
++	{
++		if (fault_)
++			return;
++		if (mode_ == controls::AfModeContinuous || state_ == controls::AfStateScanning)
++			scan();
++		else
++			state_ = controls::AfStateIdle;
++	}
++
++	template<class Measure, class Move>
++	bool frame(const ControlList &request, ControlList &metadata, Measure measure, Move move)
++	{
++		using namespace controls;
++		bool ok = true;
++		if (!fault_) {
++			apply(request);
++			if (pause_ != AfPauseStatePaused && state_ != AfStateIdle)
++				ok = advance(measure, move);
++			if (!ok) {
++				fault_ = true;
++				state_ = AfStateFailed;
++			}
++			if (pause_ == AfPauseStatePausing && state_ != AfStateScanning)
++				pause_ = AfPauseStatePaused;
++		}
++		metadata.set(AfMode, mode_);
++		metadata.set(AfState, state_);
++		if (mode_ == AfModeContinuous)
++			metadata.set(AfPauseState, pause_);
++		return ok;
++	}
++
++private:
++	void apply(const ControlList &ctrls)
++	{
++		using namespace controls;
++		auto mode = ctrls.get(AfMode);
++		if (mode && (*mode == AfModeAuto || *mode == AfModeContinuous) && *mode != mode_) {
++			mode_ = *mode;
++			pause_ = AfPauseStateRunning;
++			if (mode_ == AfModeContinuous)
++				scan();
++			else
++				state_ = AfStateIdle;
++		}
++		if (mode_ == AfModeAuto) {
++			auto trigger = ctrls.get(AfTrigger);
++			if (trigger == AfTriggerStart && state_ != AfStateScanning)
++				scan();
++			else if (trigger == AfTriggerCancel && state_ == AfStateScanning)
++				state_ = AfStateIdle;
++			return;
++		}
++		auto pause = ctrls.get(AfPause);
++		if (pause == AfPauseResume)
++			pause_ = AfPauseStateRunning;
++		else if (pause == AfPauseImmediate)
++			pause_ = AfPauseStatePaused;
++		else if (pause == AfPauseDeferred && pause_ == AfPauseStateRunning)
++			pause_ = state_ == AfStateScanning ? AfPauseStatePausing : AfPauseStatePaused;
++	}
++
++	void append(int p)
++	{
++		auto end = points_.begin() + count_;
++		if (p >= lo_ && p <= hi_ && std::find(points_.begin(), end, p) == end)
++			points_[count_++] = p;
++	}
++
++	void scan()
++	{
++		state_ = controls::AfStateScanning;
++		count_ = index_ = skip_ = 0;
++		peak_ = -1;
++		floor_ = 2;
++		refined_ = false;
++		for (int i = 0; i <= 6; ++i)
++			append(lo_ + (hi_ - lo_) * i / 6);
++	}
++
++	template<class Measure, class Move>
++	bool advance(Measure measure, Move move)
++	{
++		using namespace controls;
++		if (state_ != AfStateScanning && mode_ == AfModeAuto)
++			return true;
++		if (skip_) {
++			--skip_;
++			return true;
++		}
++		if (state_ == AfStateScanning && !index_) {
++			skip_ = transition_;
++			return move(points_[index_++]);
++		}
++
++		const double score = measure();
++		if (score < 0 || !std::isfinite(score))
++			return false;
++
++		/* Uncalibrated hysteresis. Static scenes do not keep sweeping. */
++		if (state_ != AfStateScanning) {
++			skip_ = 5;
++			bool changed = std::abs(score - reference_) > std::max(0.0001, 0.35 * reference_);
++			changes_ = changed ? changes_ + 1 : 0;
++			if (changes_ == 3)
++				scan();
++			return true;
++		}
++
++		/* Only report success on a fresh frame after returning to the peak. */
++		if (index_ > count_) {
++			state_ = peak_ > std::max(0.0001, floor_ * 1.06) && score >= 0.7 * peak_
++				       ? AfStateFocused : AfStateFailed;
++			reference_ = score;
++			changes_ = 0;
++			skip_ = 15;
++			return true;
++		}
++
++		floor_ = std::min(floor_, score);
++		if (score > peak_) {
++			peak_ = score;
++			best_ = points_[index_ - 1];
++		}
++
++		if (index_ == count_ && !refined_) {
++			refined_ = true;
++			int step = std::max(1, (hi_ - lo_) / 12);
++			append(best_ - step);
++			append(best_ + step);
++		}
++		int target = index_ == count_ ? best_ : points_[index_];
++		++index_;
++		skip_ = transition_;
++		return move(target);
++	}
++
++	int32_t mode_ = controls::AfModeContinuous;
++	int32_t state_ = controls::AfStateIdle;
++	int32_t pause_ = controls::AfPauseStateRunning;
++	int lo_ = 0, hi_ = 0, best_ = 0;
++	unsigned int transition_ = 0, skip_ = 0, changes_ = 0;
++	std::array<int, 9> points_{};
++	unsigned int count_ = 0, index_ = 0;
++	double peak_ = 0, floor_ = 0, reference_ = 0;
++	bool refined_ = false, fault_ = false;
++};
++
++} /* namespace libcamera */
+diff --git b/src/libcamera/pipeline/simple/ylp_lens.h b/src/libcamera/pipeline/simple/ylp_lens.h
+new file mode 100644
+index 0000000..459ba58
+--- /dev/null
++++ b/src/libcamera/pipeline/simple/ylp_lens.h
+@@ -0,0 +1,138 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++#pragma once
++
++#include <memory>
++#include <sys/ioctl.h>
++
++#include <linux/dma-buf.h>
++
++#include <libcamera/stream.h>
++
++#include "libcamera/internal/camera_lens.h"
++#include "libcamera/internal/camera_sensor.h"
++#include "libcamera/internal/mapped_framebuffer.h"
++#include "libcamera/internal/media_device.h"
++
++#include "ylp_af.h"
++
++namespace libcamera {
++
++class YlpLens
++{
++public:
++	void discover(CameraSensor *sensor, ControlInfoMap &info)
++	{
++		if (sensor->entity()->device()->driver() != "qcom-camss" ||
++		    sensor->model() != "ov13b10" || !sensor->focusLens() ||
++		    sensor->focusLens()->model() != "gt9772")
++			return;
++
++		/* Follow the firmware's lens-focus link, never a global subdev number. */
++		const MediaEntity *found = nullptr;
++		for (auto *entity : sensor->entity()->ancillaryEntities()) {
++			if (entity->function() != MEDIA_ENT_F_LENS)
++				continue;
++			if (found || !entity->name().starts_with("gt9772 ") ||
++			    !entity->name().ends_with("-000c"))
++				return;
++			found = entity;
++		}
++		if (!found)
++			return;
++		const ControlInfo &range = sensor->focusLens()->controls().at(V4L2_CID_FOCUS_ABSOLUTE);
++		lo_ = range.min().get<int32_t>();
++		hi_ = range.max().get<int32_t>();
++		if (lo_ <= 0 || hi_ > 1023 || lo_ >= hi_)
++			return;
++		entity_ = found;
++		YlpAf::advertise(info);
++	}
++
++	void configure(const StreamConfiguration &cfg, ControlInfoMap &info)
++	{
++		auto bayer = BayerFormat::fromPixelFormat(cfg.pixelFormat);
++		if (!entity_ || cfg.size != Size(4208, 3120) || bayer.bitDepth != 10 ||
++		    bayer.packing != BayerFormat::Packing::CSI2 || cfg.stride < 5260)
++			return;
++		stride_ = cfg.stride;
++		depth_ = cfg.bufferCount;
++		/* The IPA replaces the control map on configure. */
++		YlpAf::advertise(info);
++	}
++
++	void reset()
++	{
++		stop();
++		stride_ = 0;
++	}
++
++	void start(const ControlList *initial)
++	{
++		if (!stride_)
++			return;
++		af_.start(lo_, hi_, depth_, initial);
++		active_ = true;
++	}
++
++	void stop()
++	{
++		active_ = false;
++		writer_.reset();
++	}
++
++	void pause() { stop(); }
++	void resume()
++	{
++		if (stride_) {
++			af_.resume();
++			active_ = true;
++		}
++	}
++
++	bool process(FrameBuffer *buffer, const ControlList &request, ControlList &metadata)
++	{
++		if (!active_)
++			return true;
++
++		bool ok = af_.frame(request, metadata, [&] {
++			if (buffer->planes().size() != 1 || buffer->metadata().planes().size() != 1 ||
++			    buffer->metadata().planes()[0].bytesused < stride_ * 3120ULL)
++				return -1.0;
++			MappedFrameBuffer map(buffer, MappedFrameBuffer::MapFlag::Read);
++			if (!map.isValid() || map.planes().size() != 1)
++				return -1.0;
++
++			int fd = buffer->planes()[0].fd.get();
++			dma_buf_sync sync{ DMA_BUF_SYNC_READ | DMA_BUF_SYNC_START };
++			if (ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync))
++				return -1.0;
++			double score = YlpAf::contrast(map.planes()[0], stride_);
++			sync.flags = DMA_BUF_SYNC_READ | DMA_BUF_SYNC_END;
++			return ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync) ? -1.0 : score;
++		}, [&](int dac) {
++			if (dac < lo_ || dac > hi_)
++				return false;
++			/* The discovery fd can outlive all clients. Never move on
++			 * it. GT9772 parks on last close of the actual writer. */
++			if (!writer_) {
++				writer_ = std::make_unique<CameraLens>(entity_);
++				if (writer_->init())
++					return false;
++			}
++			return writer_->setFocusPosition(dac) == 0;
++		});
++		if (!ok)
++			writer_.reset();
++		return ok;
++	}
++
++private:
++	const MediaEntity *entity_ = nullptr;
++	std::unique_ptr<CameraLens> writer_;
++	YlpAf af_;
++	int lo_ = 0, hi_ = 0;
++	unsigned int stride_ = 0, depth_ = 0;
++	bool active_ = false;
++};
++
++} /* namespace libcamera */

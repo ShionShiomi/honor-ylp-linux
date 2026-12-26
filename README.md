@@ -37,8 +37,9 @@ The following results span several builds on the same YLP-W00 VB.
 - Touch, Pogo keyboard and touchpad, wireless and hardware video decoding.
 - [Three cameras](docs/hardware.md#cameras) delivered RAW frames, software
   ISP output and PipeWire video. The main camera passed an autofocus scan.
-  GNOME Snapshot previewed the front camera. The flash stays disabled
-  and the software ISP uses an uncalibrated profile.
+  GNOME Snapshot switched between all three cameras and saved one
+  decodable image per camera. [SoftISP profiles](nixos/media/camera/)
+  use estimated parameters. The flash remains disabled.
 - [Three microphones and six speakers](docs/hardware.md#audio). A normal
   recording activated all three inputs with DP unplugged, delivered
   processed mono audio and released the hardware on stop. See the

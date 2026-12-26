@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: CC0-1.0
+# YLP-W00 rear c923qcp_m190; 4208x3120; 10.5 us/line; unity code 128.
+# Estimates for CPU SoftISP. No measured WB, CCM, black point or noise fit.
+%YAML 1.1
+---
+version: 1
+ylpModel: ov13b10
+calibration: estimated
+algorithms:
+  - BlackLevel:
+  - Awb:
+      algorithm: grey
+      useGainRatio: true
+      colourGains:
+        - ct: 3000
+          gains: [ 1.10, 2.45 ]
+        - ct: 5000
+          gains: [ 1.60, 1.70 ]
+        - ct: 6500
+          gains: [ 1.85, 1.35 ]
+  - Ccm:
+      ccms:
+        - ct: 3000
+          ccm: [  1.14, -0.11, -0.03,
+                 -0.04,  1.13, -0.09,
+                 -0.04, -0.16,  1.20 ]
+          offsets: [ 0, 0, 0 ]
+        - ct: 6500
+          ccm: [  1.20, -0.17, -0.03,
+                 -0.07,  1.12, -0.05,
+                 -0.02, -0.10,  1.12 ]
+          offsets: [ 0, 0, 0 ]
+  - Adjust:
+  - Agc:
+      relativeLuminanceTarget: 0.16
+      AeConstraintMode:
+        Normal:
+          upper:
+            qLo: 0.98
+            qHi: 1.0
+            yTarget: 0.84
+      AeExposureMode:
+        Normal:
+          exposureTime: [ 10000, 20000, 30000 ]
+          gain: [ 1.5, 3.0, 6.0 ]
+  - Denoise:
+      threshold1x: 4
+      threshold8x: 14
+...

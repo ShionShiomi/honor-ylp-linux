@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: CC0-1.0
+# YLP-W00 front c924min_m170; 1920x1200; 7.5 us/line; unity code 128.
+# Estimates for CPU SoftISP. No measured WB, CCM, black point or noise fit.
+%YAML 1.1
+---
+version: 1
+ylpModel: ov08x40
+calibration: estimated
+algorithms:
+  - BlackLevel:
+  - Awb:
+      algorithm: grey
+      useGainRatio: true
+      colourGains:
+        - ct: 3000
+          gains: [ 1.15, 2.30 ]
+        - ct: 5000
+          gains: [ 1.55, 1.65 ]
+        - ct: 6500
+          gains: [ 1.80, 1.40 ]
+  - Ccm:
+      ccms:
+        - ct: 3000
+          ccm: [  1.12, -0.09, -0.03,
+                 -0.05,  1.13, -0.08,
+                 -0.03, -0.14,  1.17 ]
+          offsets: [ 0, 0, 0 ]
+        - ct: 6500
+          ccm: [  1.17, -0.14, -0.03,
+                 -0.06,  1.12, -0.06,
+                 -0.02, -0.09,  1.11 ]
+          offsets: [ 0, 0, 0 ]
+  - Adjust:
+  - Agc:
+      relativeLuminanceTarget: 0.18
+      AeConstraintMode:
+        Normal:
+          upper:
+            qLo: 0.98
+            qHi: 1.0
+            yTarget: 0.88
+      AeExposureMode:
+        Normal:
+          exposureTime: [ 10000, 20000, 30000 ]
+          gain: [ 2.0, 4.0, 8.0 ]
+  - Denoise:
+      threshold1x: 5
+      threshold8x: 17
+...

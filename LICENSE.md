@@ -39,6 +39,10 @@ notices, copyright lines and SPDX identifiers with each file.
   standalone build expression use GPL-2.0-only. AudioReach
   topology input uses BSD-3-Clause. External dependencies, including
   the AudioReach macros, keep their own terms.
+  The libcamera patches follow the source files they modify. Added
+  libcamera code, C++ fixtures and the lifecycle script use
+  LGPL-2.1-or-later. The YAML profiles use CC0-1.0. The RAW measurement
+  tool and replay script use MIT.
   The optional DP Nix expressions specify GPL-2.0-only. The HiFi UCM
   delta has no separate license declaration. The ACP changes follow
   the [PipeWire 1.6.12 source files](https://gitlab.freedesktop.org/pipewire/pipewire/-/tree/1.6.12/spa/plugins/alsa/acp).

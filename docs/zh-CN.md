@@ -26,9 +26,9 @@ cd "$HOME/honor-ylp-linux" && tools/preview.sh "$HOME/ylp-preview" full
 
 **[日用整卷已在同板验收](hardware.md#december-26-daily-build)。** 项目 `73bf9633` 与 Linux `b41cb1985` 从 main 制出的 64 MiB 卷与平板整卷回读逐字节一致，保留原卷和已验收的桌面 `21b65db6`。接线状态下正常挂起 86.743 秒，短按电源键后亮屏，解锁和触控正常。内核与 PCM40 各完成一个周期，原 USB 口重新枚举，UFS MCQ 无故障。未测本版整夜待机。
 
-[补丁与版本](sources.md#board-driver-audit)记录了新增的七组修复。公开源码从 Linux v7.4 重放 93 份补丁，598 项文件与内核 main 一致。[公开构建](build.md#joint-camera-and-audio-checks)可选 `YLP_JOINT=1`，仅做离线验证。以下实测涵盖多次集成构建，所需固件、校准和个人桌面另行配套。
+[补丁与版本](sources.md#board-driver-audit)记录了新增的七组修复。含后续三摄改动，公开源码从 Linux v7.4 重放 94 份补丁，600 项文件与内核 main 一致。[公开构建](build.md#joint-camera-and-audio-checks)可选 `YLP_JOINT=1`，仅做离线验证。以下实测涵盖多次集成构建，所需固件、校准和个人桌面另行配套。
 
-- [三摄](hardware.md#cameras)均通过 RAW10 采集、CPU SoftISP 和 PipeWire 输出。主摄完成对比度自动对焦扫描，GNOME Snapshot 以前摄预览。未保存照片，软件 ISP 仍用未校准配置，闪光灯禁用。
+- [三摄](hardware.md#cameras)均通过 RAW10 采集、CPU SoftISP 和 PipeWire 输出。横屏方向与三路 BGGR 色序已修正。主摄报告合焦。GNOME Snapshot 在留用内核的临时视频会话中切换三路并分别拍照，三张横图均可解码，前摄正立且偏紫消失。关闭、重开再退出后资源恢复。[可选相机模块和调校](../nixos/media/camera/)保留估算标记。新内核、正常桌面门户、持流休眠和实拍标定待验，闪光灯延期并保持禁用。
 - [三麦](hardware.md#audio)与 DP 音频共卡。采用[可选的 PipeWire 1.6.12 与 UCM 修正](build.md#optional-dp-audio)后，无外屏时普通录音可启用三路 48 kHz 输入和单声道增强输出。主动中断后确认硬件已释放。脚本对 `pw-cat` 退出码的断言失败，原始回读保留，未复录。音质和物理同步待验。
 - [六扬声器](hardware.md#audio)通过低音量试听及一次插线休眠恢复。集成桌面默认开启 V9，保留原有保护。默认开启后的首次实体输出仍待核验。
 - [亮屏与视频](hardware.md#december-26-daily-build)在 165 Hz、亮度 483、CABL Medium 下，USB 供电时整机估算空闲 3.880 W，无声 H.264 硬解不渲染 3.852 W。差值处于波动范围，无法据此量化硬解增量。

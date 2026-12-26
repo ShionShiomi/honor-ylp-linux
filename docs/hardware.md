@@ -22,7 +22,7 @@ table combines results from several builds on that tablet. The
 | [DisplayPort Alt Mode](#displayport-alt-mode) | Implemented and checked offline. | No on-device negotiation, external picture or sound verified. |
 | Power and suspend | [Battery-only wake](#battery-only-resume) and overnight suspend succeeded; about 135 mW average estimated from the battery gauge. | Exact wake failure mechanism, deep-resource state and repeatability remain open. Peak charge negotiation not characterized. |
 | [Android apps and video](#screen-on-power-and-video) | Droidloom ran on the tablet. The pinned Codec2 process matched the tested fix. Earlier HEVC 8/10-bit ByteBuffer output matched reference samples. | Surface output, HDR, application decoder selection and net power savings remain unverified. |
-| [Cameras](#cameras) | Three RAW streams tested separately, main autofocus, CPU software ISP and PipeWire. GNOME Snapshot previewed the front camera. | Flash disabled. Uncalibrated ISP. No saved-photo, image-quality or long-run test. |
+| [Cameras](#cameras) | Three RAW streams tested separately, main autofocus, CPU software ISP and PipeWire. GNOME Snapshot switched sources and saved three photos. | Flash disabled. ISP parameters estimated. Full calibration, camera resume and long-run tests pending. |
 | Backlight efficiency | Manual brightness and [Medium CABL](integration.md#optional-desktop-sources) demonstrated. | Savings vary with content. Brightness restoration across different saved levels needs further testing. |
 
 ### December 26 daily build
@@ -102,6 +102,24 @@ Linux revisions identify the kernel for each test.
 
 ### Cameras
 
+With the integrated tablet running its retained kernel, red and blue
+targets confirmed BGGR at the current crop and flip settings on all
+three sensors. A temporary [libcamera 0.8.0 build](../nixos/media/camera/)
+corrected the earlier mosaic and mounting metadata on that kernel.
+The front preview was upright in landscape and the visible magenta cast
+disappeared. The updated driver and board sources provide the corrected
+metadata directly. That kernel still needs an on-device boot test.
+
+A single GNOME Snapshot 51.0 process switched from front to main to
+macro and back to main on an isolated PipeWire graph. Full RGB decoding
+succeeded for front (1600 × 900), main (1920 × 1080) and macro
+(1536 × 864) photos. Closing, reopening and closing again restored all
+12 monitored resource states. In a separate 72-frame sequence the main
+autofocus reported scanning for 60 frames and focused for 12. Lens
+position, near/far sharpness, color accuracy, the normal desktop portal
+and recovery of an active preview across suspend still need validation.
+The tuning parameters are estimated. The flash remains disabled.
+
 On the earlier integrated volume `cce3b163` with Linux `b41cb1985`,
 each camera delivered four 640 × 480 RGBA frames through PipeWire in
 sequence. All three returned to their prior device and PM state. The
@@ -123,7 +141,7 @@ A competing capture request returned `EBUSY`. The monitored resources
 returned to baseline after each stage. One early PHY initialization
 error was logged before all three paths bound and streamed.
 
-GNOME Snapshot 51.0 previewed the front camera. The test observed 72
+That earlier GNOME Snapshot 51.0 test previewed the front camera with 72
 Wayland buffer submissions. It did not save a photo or switch between
 cameras inside Snapshot. Libcamera 0.8.0 used its uncalibrated software
 ISP profile for all three sensors. Color accuracy, manual color

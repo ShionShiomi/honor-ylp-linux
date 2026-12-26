@@ -185,13 +185,22 @@ struct Capture {
 		const Size size = model == "ov13b10" ? Size(4208, 3120) :
 				  model == "ov08x40" ? Size(1920, 1200) : Size(1600, 1200);
 		cfg.size = size;
-		cfg.pixelFormat = model == "sc202cs" ? formats::SRGGB10_CSI2P : formats::SGRBG10_CSI2P;
-		auto fmt = cfg.pixelFormat;
+		// Both generations use identical packed bytes. Negotiate the
+		// actual kernel fourcc and report the measured mosaic separately.
+		const auto available = cfg.formats().pixelformats();
+		const auto legacy = model == "sc202cs" ? formats::SRGGB10_CSI2P
+						      : formats::SGRBG10_CSI2P;
+		const auto bggr = formats::SBGGR10_CSI2P;
+		const auto fmt = std::find(available.begin(), available.end(), bggr) != available.end()
+					 ? bggr : legacy;
+		check(std::find(available.begin(), available.end(), fmt) != available.end(),
+		      "unexpected RAW format");
+		cfg.pixelFormat = fmt;
 		check(config->validate() != CameraConfiguration::Invalid &&
 		      validLayout(cfg, size, fmt), "unsupported RAW layout");
 		check(!cam->configure(config.get()) && validLayout(cfg, size, fmt),
 		      "unexpected configured RAW layout");
-		std::cout << model << " " << cfg.toString() << " stride=" << cfg.stride << "\n";
+		std::cout << model << " " << cfg.toString() << " stride=" << cfg.stride << " mosaic=BGGR\n";
 		pool = std::make_unique<FrameBufferAllocator>(cam);
 		check(pool->allocate(cfg.stream()) >= 3, "need three RAW buffers");
 		for (const auto &buf : pool->buffers(cfg.stream())) {

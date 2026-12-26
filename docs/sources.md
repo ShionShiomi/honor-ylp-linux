@@ -225,8 +225,17 @@ and [DP](../board/kaanapali-honor-ylp-w00-dp.dts) trees plus the
 The [PCM40 cancellation fix](../kernel/pcm40/cancel-start.patch) applies to
 the separate speaker module. The [media components](../nixos/media/)
 include the camera utility, voice tools and filter, V9 filter and AudioReach
-topology source. The integrated desktop configuration, modified camera
-stack, device-specific tuning and Droidloom Codec2 service are separate.
+topology source. The [camera module](../nixos/media/camera/) includes the
+libcamera patches and estimated profiles. The private desktop configuration,
+calibration data and Droidloom Codec2 service remain separate.
+
+### Camera update after the board audit
+
+[0095](../kernel/0095-ylp-camera-experience.patch) updates the three fixed
+RAW10 formats, exposure control ordering, CAMSS stream ownership and
+media links. The board sources use landscape orientation. The LED and
+V4L2 flash paths remain disabled on this board. The public series now
+contains 94 patches and the Linux file manifest has 600 entries.
 
 ## Board driver audit
 

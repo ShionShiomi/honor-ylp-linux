@@ -1,0 +1,335 @@
+--- a/include/libcamera/internal/software_isp/debayer_params.h
++++ b/include/libcamera/internal/software_isp/debayer_params.h
+@@ -24,0 +25,2 @@
++	/* Use the padding before blackLevel on 64-bit platforms. */
++	uint32_t denoiseThreshold = 0;
+--- a/src/ipa/libipa/awb.cpp
++++ b/src/ipa/libipa/awb.cpp
+@@ -387 +387 @@
+-	state.automatic.colourTemperature = awbResult.colourTemperature;
++	state.automatic.colourTemperature = ct;
+--- a/src/ipa/libipa/awb_grey.cpp
++++ b/src/ipa/libipa/awb_grey.cpp
+@@ -55,0 +56,14 @@
++	useGainRatio_ = tuningData["useGainRatio"].get<bool>(false);
++	if (useGainRatio_) {
++		if (!colourGainCurve_ || gains.data().size() < 2)
++			return -EINVAL;
++
++		double previous = 0;
++		for (const auto &[ct, gain] : gains.data()) {
++			if (ct < 2500 || ct > 10000 || !(gain[0] >= 1 && gain[0] < 4) ||
++			    !(gain[1] >= 1 && gain[1] < 4) || gain[0] / gain[1] <= previous)
++				return -EINVAL;
++			previous = gain[0] / gain[1];
++		}
++	}
++
+@@ -80 +94 @@
+-	result.colourTemperature = estimateCCT(means);
++
+@@ -89,0 +104,24 @@
++	if (!useGainRatio_) {
++		result.colourTemperature = estimateCCT(means);
++		return result;
++	}
++
++	/* Invert the same line segments used by manual colour temperature.
++	 * With grey-world statistics the red/blue gain ratio is B/R.
++	 * Saturate outside the profile instead of extrapolating a CCT.
++	 */
++	const auto &curve = colourGainCurve_->data();
++	const double ratio = means.b() / std::max(means.r(), 0.001);
++	auto lower = curve.begin();
++	result.colourTemperature = curve.rbegin()->first;
++	for (auto upper = std::next(lower); upper != curve.end(); lower = upper++) {
++		const auto &a = lower->second;
++		const auto &b = upper->second;
++		if (ratio > b[0] / b[1])
++			continue;
++
++		const double delta = ratio * a[1] - a[0];
++		const double t = delta <= 0 ? 0 : delta / (delta + b[0] - ratio * b[1]);
++		result.colourTemperature = std::lround(lower->first + t * (upper->first - lower->first));
++		break;
++	}
+--- a/src/ipa/libipa/awb_grey.h
++++ b/src/ipa/libipa/awb_grey.h
+@@ -32,0 +33 @@
++	bool useGainRatio_ = false;
+--- a/src/ipa/softisp/algorithms/awb.cpp
++++ b/src/ipa/softisp/algorithms/awb.cpp
+@@ -161,0 +162,12 @@
++	/* Stats are subsampled. Report the applied values even between updates
++	 * and hold white balance in darkness or with no unsaturated samples.
++	 */
++	const auto &awb = frameContext.awb;
++	if (!awbStats.valid() || awbStats.rgbMeans().g() < 2.0) {
++		metadata.set(controls::AwbEnable, awb.autoEnabled);
++		metadata.set(controls::ColourGains, { static_cast<float>(awb.gains.r()),
++						      static_cast<float>(awb.gains.b()) });
++		metadata.set(controls::ColourTemperature, awb.colourTemperature);
++		return;
++	}
++
+--- /dev/null
++++ b/src/ipa/softisp/algorithms/denoise.cpp
+@@ -0,0 +1,73 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++
++#include "algorithm.h"
++
++#include <algorithm>
++#include <cmath>
++
++#include <libcamera/control_ids.h>
++
++#include "libcamera/internal/value_node.h"
++
++namespace libcamera::ipa::softisp::algorithms {
++
++using namespace controls::draft;
++
++/* Place after Agc to use the prepared analogue gain for this request. */
++class Denoise final : public Algorithm
++{
++public:
++	int init(IPAContext &context, const ValueNode &data) override
++	{
++		auto low = data["threshold1x"].get<uint32_t>();
++		auto high = data["threshold8x"].get<uint32_t>();
++		if (!low || !high || !*low || *low > *high || *high > 32)
++			return -EINVAL;
++
++		low_ = *low;
++		high_ = *high;
++		const std::array<ControlValue, 2> modes = {
++			NoiseReductionModeOff, NoiseReductionModeFast
++		};
++		context.ctrlMap[&NoiseReductionMode] = ControlInfo(modes, NoiseReductionModeFast);
++		return 0;
++	}
++
++	int configure(IPAContext &, const IPAConfigInfo &) override
++	{
++		mode_ = NoiseReductionModeFast;
++		return 0;
++	}
++
++	void queueRequest(IPAContext &, uint32_t, IPAFrameContext &fc,
++			  const ControlList &controls) override
++	{
++		if (auto mode = controls.get(NoiseReductionMode))
++			mode_ = *mode == NoiseReductionModeOff ? NoiseReductionModeOff
++							       : NoiseReductionModeFast;
++		fc.denoiseMode = mode_;
++	}
++
++	void prepare(IPAContext &, uint32_t, IPAFrameContext &fc,
++		     DebayerParams *params) override
++	{
++		const double gain = std::clamp(fc.agc.gain, 1.0, 8.0);
++		params->denoiseThreshold = fc.denoiseMode == NoiseReductionModeOff ? 0
++			: std::lround(low_ + (gain - 1.0) * (high_ - low_) / 7.0);
++	}
++
++	void process(IPAContext &, uint32_t, IPAFrameContext &fc,
++		     const SwIspStats *, ControlList &metadata) override
++	{
++		metadata.set(NoiseReductionMode, fc.denoiseMode);
++	}
++
++private:
++	uint32_t low_;
++	uint32_t high_;
++	int32_t mode_;
++};
++
++REGISTER_IPA_ALGORITHM(Denoise, "Denoise")
++
++} /* namespace libcamera::ipa::softisp::algorithms */
+--- a/src/ipa/softisp/algorithms/meson.build
++++ b/src/ipa/softisp/algorithms/meson.build
+@@ -8,0 +9 @@
++    'denoise.cpp',
+--- a/src/ipa/softisp/data/meson.build
++++ b/src/ipa/softisp/data/meson.build
+@@ -3,0 +4,3 @@
++    'ov08x40.yaml',
++    'ov13b10.yaml',
++    'sc202cs.yaml',
+--- a/src/ipa/softisp/ipa_context.h
++++ b/src/ipa/softisp/ipa_context.h
+@@ -66,0 +67 @@
++	int32_t denoiseMode;
+--- a/src/ipa/softisp/softisp.cpp
++++ b/src/ipa/softisp/softisp.cpp
+@@ -80,2 +80,2 @@
+-	DebayerParams *params_;
+-	SwIspStats *stats_;
++	DebayerParams *params_ = nullptr;
++	SwIspStats *stats_ = nullptr;
+@@ -131,0 +132,10 @@
++	if (data->contains("ylpModel")) {
++		if (version != 1 || !context_.camHelper ||
++		    (*data)["ylpModel"].get<std::string>("") != settings.sensorModel) {
++			LOG(IPASoftIsp, Error) << "Invalid YLP tuning or missing gain helper";
++			return -EINVAL;
++		}
++		LOG(IPASoftIsp, Info) << "YLP " << settings.sensorModel
++				      << " tuning: " << (*data)["calibration"].get<std::string>("unknown");
++	}
++
+@@ -166,0 +177 @@
++		params_->denoiseThreshold = 0;
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -12,0 +13 @@
++#include "denoise.h"
+@@ -51,0 +53 @@
++	void renderLine(uint8_t *dst, const uint8_t *src[], bool odd);
+@@ -66,0 +69 @@
++	std::vector<uint8_t> rgbLine_;
+@@ -675,0 +679 @@
++	pixelBytes_ = PixelFormatInfo::info(outputCfg.pixelFormat).bitsPerPixel / 8;
+@@ -684 +688 @@
+-	params_.gamma = 1.0;
++	params_.gamma = -1.0;
+@@ -726,0 +731 @@
++	rgbLine_.resize(debayer_->window_.width * debayer_->pixelBytes_);
+@@ -841,0 +847,13 @@
++void DebayerCpuThread::renderLine(uint8_t *dst, const uint8_t *src[], bool odd)
++{
++	const unsigned int threshold = debayer_->params_.denoiseThreshold;
++	uint8_t *out = threshold ? rgbLine_.data() : dst;
++	if (odd)
++		debayer_->debayer1(out, src);
++	else
++		debayer_->debayer0(out, src);
++
++	if (threshold)
++		denoiseLine(dst, out, debayer_->window_.width, debayer_->pixelBytes_, threshold);
++}
++
+@@ -880 +898 @@
+-		debayer_->debayer0(dst, linePointers);
++		renderLine(dst, linePointers, false);
+@@ -886 +904 @@
+-		debayer_->debayer1(dst, linePointers);
++		renderLine(dst, linePointers, true);
+@@ -895 +913 @@
+-		debayer_->debayer0(dst, linePointers);
++		renderLine(dst, linePointers, false);
+@@ -902 +920 @@
+-		debayer_->debayer1(dst, linePointers);
++		renderLine(dst, linePointers, true);
+@@ -1069,0 +1088,5 @@
++		metadata.planes()[0].bytesused = 0;
++		dmaSyncers.clear();
++		bench_.finishFrame();
++		outputBufferReady.emit(output);
++		inputBufferReady.emit(input);
+--- a/src/libcamera/software_isp/debayer_cpu.h
++++ b/src/libcamera/software_isp/debayer_cpu.h
+@@ -149,0 +150 @@
++	unsigned int pixelBytes_;
+--- /dev/null
++++ b/src/libcamera/software_isp/denoise.h
+@@ -0,0 +1,35 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++
++namespace libcamera {
++
++/* Horizontal 1:2:1 on the finished RGB line. Suppress filtering across
++ * transitions in either direction. The extra byte in RGBX is always 255
++ * from debayering. The source is scratch RAM, never read from DMA output.
++ */
++inline void denoiseLine(uint8_t *dst, const uint8_t *src, unsigned int width,
++			unsigned int pixelBytes, int threshold)
++{
++	const unsigned int size = width * pixelBytes;
++	if (width < 3 || !threshold) {
++		std::copy_n(src, size, dst);
++		return;
++	}
++
++	std::copy_n(src, pixelBytes, dst);
++	for (unsigned int i = pixelBytes; i < size - pixelBytes; ++i) {
++		const int left = src[i - pixelBytes];
++		const int centre = src[i];
++		const int right = src[i + pixelBytes];
++		const bool smooth = std::max(std::abs(left - centre),
++					     std::abs(right - centre)) <= threshold;
++		dst[i] = smooth ? (left + 2 * centre + right + 2) / 4 : centre;
++	}
++	std::copy_n(src + size - pixelBytes, pixelBytes, dst + size - pixelBytes);
++}
++
++} /* namespace libcamera */
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -292,0 +293,2 @@
++	/* The first asynchronous compute may finish after the first queue. */
++	debayerParams_ = {};
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -31,6 +31,7 @@
+ #include <libcamera/camera.h>
+ #include <libcamera/color_space.h>
+ #include <libcamera/control_ids.h>
++#include <libcamera/formats.h>
+ #include <libcamera/geometry.h>
+ #include <libcamera/pixel_format.h>
+ #include <libcamera/property_ids.h>
+@@ -1859,6 +1860,29 @@
+ 	} else {
+ 		ipa::softisp::IPAConfigInfo configInfo;
+ 		configInfo.sensorControls = data->sensor_->controls();
++		/*
++		 * The retained YLP-W00 kernel names the fixed RAW10 modes by
++		 * the wrong CFA. Correct the ISP input (both debayer and stats)
++		 * without changing the video fourcc or the raw stream. New
++		 * kernels advertise BGGR directly and skip this workaround.
++		 */
++		if (data->ylpCamss_) {
++			const auto &id = data->sensor_->id();
++			const auto &model = data->sensor_->model();
++			if ((inputCfg.pixelFormat == formats::SGRBG10_CSI2P &&
++			     ((id == "/base/soc@0/geniqup@8c0000/i2c@880000/camera@36" &&
++			       model == "ov08x40" && inputCfg.size == Size(1920, 1200)) ||
++			      (id == "/base/soc@0/cci@941b000/i2c-bus@1/camera@36" &&
++			       model == "ov13b10" && inputCfg.size == Size(4208, 3120)))) ||
++			    (inputCfg.pixelFormat == formats::SRGGB10_CSI2P &&
++			     id == "/base/soc@0/cci@941d000/i2c-bus@0/camera@36" &&
++			     model == "sc202cs" && inputCfg.size == Size(1600, 1200))) {
++				LOG(SimplePipeline, Info) << "YLP " << model
++							  << " legacy RAW10: using BGGR";
++				inputCfg.pixelFormat = formats::SBGGR10_CSI2P;
++			}
++		}
++
+ 		ret = data->swIsp_->configure(inputCfg, outputCfgs, configInfo, &data->controlInfo_);
+ 		if (!ret)
+ 			data->lens_.configure(inputCfg, data->controlInfo_);
+--- a/src/libcamera/sensor/camera_sensor_legacy.cpp
++++ b/src/libcamera/sensor/camera_sensor_legacy.cpp
+@@ -614,6 +614,14 @@
+ 	const auto &rotationControl = controls.find(V4L2_CID_CAMERA_SENSOR_ROTATION);
+ 	if (rotationControl != controls.end()) {
+ 		int32_t propertyValue = rotationControl->second.def().get<int32_t>();
++		/* Legacy YLP-W00 firmware angles used the portrait reference. */
++		if ((propertyValue == 270 && model_ == "ov08x40" &&
++		     id_ == "/base/soc@0/geniqup@8c0000/i2c@880000/camera@36") ||
++		    (propertyValue == 90 && model_ == "ov13b10" &&
++		     id_ == "/base/soc@0/cci@941b000/i2c-bus@1/camera@36") ||
++		    (propertyValue == 90 && model_ == "sc202cs" &&
++		     id_ == "/base/soc@0/cci@941d000/i2c-bus@0/camera@36"))
++			propertyValue = 0;
+ 
+ 		/*
+ 		 * Cache the Transform associated with the camera mounting

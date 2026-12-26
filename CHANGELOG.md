@@ -8,6 +8,12 @@ results are identified separately in the hardware document.
 
 ## Unreleased
 
+- Add the [camera desktop module](nixos/media/camera/) and
+  [kernel patch 0095](kernel/0095-ylp-camera-experience.patch).
+  Correct the fixed BGGR modes and landscape orientation. Document the
+  [three-camera Snapshot test](docs/hardware.md#cameras), estimated
+  image parameters and limits of the on-device results.
+
 - Add a [persistent kernel workspace](docs/tablet-build.md) for native
   AArch64 and x86-64 cross builds. Reuse unchanged Kbuild and Pogo inputs,
   verify the public outputs and pass the joint profile's OTG selection to
