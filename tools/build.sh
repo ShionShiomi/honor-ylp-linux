@@ -125,7 +125,8 @@ if [[ ${YLP_JOINT:-0} == 1 ]]; then
         drivers/clk/qcom/{camcc-kaanapali,cambistmclkcc-kaanapali,clk-alpha-pll,common}.o
         drivers/dma/qcom/gpi.o drivers/i2c/busses/i2c-qcom-cci.o
         drivers/leds/flash/leds-qcom-flash.o drivers/media/i2c/{gt9772,ov08x40,ov13b10,sc202cs}.o
-        drivers/media/platform/qcom/camss/ drivers/media/v4l2-core/{v4l2-device,v4l2-flash-led-class}.o
+        drivers/media/mc/mc-device.o drivers/media/platform/qcom/camss/
+        drivers/media/v4l2-core/{v4l2-device,v4l2-flash-led-class}.o
         drivers/nvmem/honor-c923qcp.o drivers/phy/qualcomm/phy-qcom-mipi-csi2-{core,3ph-dphy}.o
         drivers/regulator/qcom-rpmh-regulator.o drivers/remoteproc/qcom_q6v5_pas.o
         drivers/soc/qcom/ylp-camera-{owner,pd,ssr}.o

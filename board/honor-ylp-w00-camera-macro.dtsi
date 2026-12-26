@@ -108,7 +108,7 @@
 		pinctrl-0 = <&macro_mclk &macro_control>;
 		pinctrl-1 = <&macro_mclk_sleep &macro_control_sleep>;
 		orientation = <1>;
-		rotation = <90>;
+		rotation = <0>;
 
 		port {
 			macro_out: endpoint {

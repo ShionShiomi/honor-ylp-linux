@@ -1,0 +1,983 @@
+diff --git a/drivers/leds/flash/leds-qcom-flash.c b/drivers/leds/flash/leds-qcom-flash.c
+index 286d1d96a0d770d41dc5644a209c041951e45809..55415006f220db912af57c3b9a3a0a2c9be360cf 100644
+--- a/drivers/leds/flash/leds-qcom-flash.c
++++ b/drivers/leds/flash/leds-qcom-flash.c
+@@ -87,6 +87,8 @@
+ 
+ #define FLASH_TIMEOUT_MAX_US		1280000
+ #define FLASH_TIMEOUT_STEP_US		10000
++/* SP4 camera.ko requests 1 s even though the DT ceiling is 1.28 s. */
++#define YLP_FLASH_MAX_TIMEOUT_MS	1000
+ 
+ #define UA_PER_MA			1000
+ 
+@@ -179,11 +181,74 @@ static const struct reg_field mvflash_4ch_regs[REG_MAX_COUNT] = {
+ 	[REG_TORCH_CLAMP]	= REG_FIELD(0xed, 0, 6),
+ };
+ 
++/* There is one shared protected controller on YLP-W00. */
++static DEFINE_MUTEX(ylp_source_lock);
++static struct device *ylp_supplier;
++static struct device_node *ylp_controller;
++static const struct ylp_flash_source *ylp_source;
++
++static void ylp_source_unregister(void *owner)
++{
++	guard(mutex)(&ylp_source_lock);
++	if (WARN_ON(owner != ylp_supplier))
++		return;
++	of_node_put(ylp_controller);
++	ylp_controller = NULL;
++	ylp_source = NULL;
++	ylp_supplier = NULL;
++}
++
++int devm_ylp_flash_source_register(struct device *supplier, struct device_node *controller,
++				   const struct ylp_flash_source *source)
++{
++	if (!supplier || !controller || !source || !source->subscribe || !source->unsubscribe)
++		return -EINVAL;
++	if (!of_machine_is_compatible("honor,ylp-w00") ||
++	    !of_device_is_compatible(controller, "honor,ylp-w00-flash-led") ||
++	    !of_device_is_available(controller))
++		return -ENODEV;
++
++	scoped_guard(mutex, &ylp_source_lock) {
++		if (ylp_supplier)
++			return -EBUSY;
++		ylp_supplier = supplier;
++		ylp_controller = of_node_get(controller);
++		ylp_source = source;
++	}
++	return devm_add_action_or_reset(supplier, ylp_source_unregister, supplier);
++}
++
++/* OF creates the PMIC's platform children without private platform data. */
++static const struct ylp_flash_source *ylp_source_get(struct device *consumer)
++{
++	const struct ylp_flash_source *source = ERR_PTR(-EPROBE_DEFER);
++
++	guard(mutex)(&ylp_source_lock);
++	if (!ylp_supplier || consumer->of_node != ylp_controller)
++		return source;
++
++	/*
++	 * Never wait for a supplier running its devres cleanup. Once linked,
++	 * the core must detach us (including unsubscribe) before its remove.
++	 */
++	if (!device_trylock(ylp_supplier))
++		return source;
++	if (device_is_bound(ylp_supplier)) {
++		if (device_link_add(consumer, ylp_supplier, DL_FLAG_AUTOREMOVE_CONSUMER))
++			source = ylp_source;
++		else
++			source = ERR_PTR(-EINVAL);
++	}
++	device_unlock(ylp_supplier);
++	return source;
++}
++
+ struct ylp_flash_guard {
+ 	struct device *dev;
+ 	struct qcom_flash_data *data;
+ 	const struct ylp_flash_source *source;
+ 	struct ylp_flash_policy policy;
++	u64 pulse_end_ns;
+ 	struct delayed_work expiry;
+ 	struct work_struct drain;
+ 	struct work_struct inhibit;
+@@ -195,6 +260,7 @@ struct ylp_flash_guard {
+ 
+ struct qcom_flash_data {
+ 	struct ylp_flash_guard	*ylp;
++	const struct ylp_flash_source *source;
+ 	struct qcom_flash_led	*leds;
+ 	struct regmap_field     *r_fields[REG_MAX_COUNT];
+ 	struct mutex		lock;
+@@ -319,8 +385,10 @@ static int qcom_flash_stop(struct qcom_flash_led *led)
+ 	if (!rc && data->lmh_pending)
+ 		rc = ylp_flash_mitigate(data, data->total_ma - led->current_in_use_ma);
+ 
+-	if (data->ylp)
++	if (data->ylp) {
+ 		cancel_delayed_work(&data->ylp->expiry);
++		data->ylp->pulse_end_ns = 0;
++	}
+ 	if (rc) {
+ 		if (data->ylp)
+ 			ylp_flash_policy_trip(&data->ylp->policy, ktime_get_boottime_ns());
+@@ -425,12 +493,15 @@ static int ylp_flash_pmic_alarm(struct notifier_block *nb, unsigned long event,
+ 	return NOTIFY_OK;
+ }
+ 
+-/* One expiry per live request. A newer publication supersedes the old timer. */
++/* A refreshed budget may extend the lease, never a flash pulse. */
+ static void ylp_flash_schedule(struct ylp_flash_guard *g, u64 now)
+ {
+-	u64 ns = g->policy.expires_ns - now;
+-	u64 delay = nsecs_to_jiffies64(ns);
++	u64 deadline = g->policy.expires_ns;
++	u64 delay;
+ 
++	if (g->pulse_end_ns)
++		deadline = min(deadline, g->pulse_end_ns);
++	delay = nsecs_to_jiffies64(deadline - now);
+ 	mod_delayed_work(system_highpri_wq, &g->expiry,
+ 			 min_t(u64, max(delay, 1ULL), MAX_JIFFY_OFFSET));
+ }
+@@ -449,6 +520,17 @@ static int ylp_flash_revalidate(struct qcom_flash_data *data, u64 now)
+ 
+ 		return stop ?: ret ?: -ERANGE;
+ 	}
++	/*
++	 * The PMIC safety timer is independent of our software reservation.
++	 * Withdraw both requests and LMH even if userspace never sends STOP.
++	 * Leave V4L2 in FLASH mode on normal completion.
++	 */
++	if (g->pulse_end_ns && now >= g->pulse_end_ns) {
++		ret = qcom_flash_stop(data->leds);
++		if (ret)
++			ylp_flash_revoke(data, true);
++		return ret;
++	}
+ 	if (data->total_ma)
+ 		ylp_flash_schedule(g, now);
+ 	return 0;
+@@ -508,8 +590,12 @@ static void ylp_flash_expire(struct work_struct *work)
+ 						 struct ylp_flash_guard, expiry);
+ 
+ 	guard(mutex)(&g->data->lock);
+-	if (g->ready && !g->data->quiesced && g->data->total_ma)
+-		ylp_flash_revalidate(g->data, ktime_get_boottime_ns());
++	if (g->ready && !g->data->quiesced && g->data->total_ma) {
++		int ret = ylp_flash_revalidate(g->data, ktime_get_boottime_ns());
++
++		if (ret && g->data->stop_failed)
++			dev_err(g->dev, "flash expiry stop failed: %d\n", ret);
++	}
+ }
+ 
+ static void ylp_flash_drain(struct work_struct *work)
+@@ -725,7 +811,8 @@ static int set_flash_timeout(struct qcom_flash_led *led, u32 timeout_ms)
+ 	return 0;
+ }
+ 
+-static int qcom_flash_arm(struct qcom_flash_led *led, enum led_strobe strobe)
++static int qcom_flash_arm(struct qcom_flash_led *led, enum led_strobe strobe,
++			  enum led_mode mode)
+ {
+ 	struct qcom_flash_data *data = led->flash_data;
+ 	u8 mask = flash_channel_mask(led);
+@@ -749,14 +836,17 @@ static int qcom_flash_arm(struct qcom_flash_led *led, enum led_strobe strobe)
+ 		return rc;
+ 
+ 	if (data->ylp) {
++		u64 now = ktime_get_boottime_ns();
+ 		u32 limit;
+ 
+-		rc = ylp_flash_policy_limit(&data->ylp->policy, ktime_get_boottime_ns(),
+-					     &limit);
++		rc = ylp_flash_policy_limit(&data->ylp->policy, now, &limit);
+ 		if (rc || data->total_ma > limit)
+ 			return rc ?: -ERANGE;
+ 		if (ylp_flash_inhibited())
+ 			return -EIO;
++		/* Count the bus transaction itself against the requested duration. */
++		if (mode == FLASH_MODE)
++			data->ylp->pulse_end_ns = now + led->flash_timeout_ms * 1000000ULL;
+ 	}
+ 
+ 	rc = regmap_field_update_bits(data->r_fields[REG_CHAN_EN], mask, mask);
+@@ -797,6 +887,12 @@ static int qcom_flash_set(struct qcom_flash_led *led, enum led_mode mode,
+ 		rc = ylp_flash_status(data, &fault);
+ 		if (rc || fault)
+ 			return ylp_flash_revoke(data, true) ?: rc ?: -EIO;
++		if (data->ylp->pulse_end_ns)
++			return -EBUSY;
++		if (mode == FLASH_MODE && (led->flash_timeout_ms > YLP_FLASH_MAX_TIMEOUT_MS ||
++					   led->flash_timeout_ms > led->max_timeout_ms ||
++					   led->flash_timeout_ms % FLASH_TIMER_STEP_MS))
++			return -ERANGE;
+ 	}
+ 
+ 	/* A stale CHAN_EN could fire when any user re-enables the module. */
+@@ -838,11 +934,15 @@ static int qcom_flash_set(struct qcom_flash_led *led, enum led_mode mode,
+ 			return rc;
+ 	}
+ 
+-	rc = qcom_flash_arm(led, strobe);
++	rc = qcom_flash_arm(led, strobe, mode);
+ 	if (!rc) {
+ 		led->strobe_armed = mode == FLASH_MODE;
+-		if (data->ylp)
+-			return ylp_flash_revalidate(data, ktime_get_boottime_ns());
++		if (data->ylp) {
++			rc = ylp_flash_revalidate(data, ktime_get_boottime_ns());
++			if (!rc && mode == FLASH_MODE && !led->strobe_armed)
++				return -ETIMEDOUT;
++			return rc;
++		}
+ 		return 0;
+ 	}
+ 
+@@ -1026,6 +1126,11 @@ static int qcom_flash_led_brightness_set(struct led_classdev *led_cdev,
+ 	struct qcom_flash_led *led = flcdev_to_qcom_fled(fled_cdev);
+ 	u32 current_ma = brightness * led->max_torch_current_ma / LED_FULL;
+ 
++	if (led->flash_data->ylp) {
++		u32 step_ma = led->chan_count * TORCH_IRES_UA / UA_PER_MA;
++
++		current_ma = min_t(u32, brightness * step_ma, led->max_torch_current_ma);
++	}
+ 	return qcom_flash_set(led, TORCH_MODE, SW_STROBE, !!brightness, current_ma);
+ }
+ 
+@@ -1100,7 +1205,10 @@ qcom_flash_v4l2_init(struct device *dev, struct qcom_flash_led *led, struct fwno
+ 				LED_FAULT_OVER_TEMPERATURE |
+ 				LED_FAULT_TIMEOUT;
+ 
+-	v4l2_flash = v4l2_flash_init(dev, fwnode, &led->flash, &qcom_v4l2_flash_ops, &v4l2_cfg);
++	/* YLP uses one LED level per advertised V4L2 step, with no external input. */
++	v4l2_flash = v4l2_flash_init(dev, fwnode, &led->flash,
++				     led->flash_data->ylp ? NULL : &qcom_v4l2_flash_ops,
++				     &v4l2_cfg);
+ 	if (IS_ERR(v4l2_flash))
+ 		return PTR_ERR(v4l2_flash);
+ 
+@@ -1174,6 +1282,13 @@ static int qcom_flash_register_led_device(struct device *dev,
+ 
+ 	current_ua = min_t(u32, current_ua, TORCH_CURRENT_MAX_UA * led->chan_count);
+ 	led->max_torch_current_ma = current_ua / UA_PER_MA;
++	if (flash_data->ylp) {
++		/* Do not let the LED core override this scale or start a trigger. */
++		if (fwnode_property_present(node, "max-brightness") ||
++		    fwnode_property_present(node, "linux,default-trigger"))
++			return -EINVAL;
++		flash->led_cdev.max_brightness = current_ua / (TORCH_IRES_UA * led->chan_count);
++	}
+ 
+ 	torch_clamp = (current_ua / led->chan_count) / TORCH_IRES_UA;
+ 	if (torch_clamp != 0)
+@@ -1211,6 +1326,9 @@ static int qcom_flash_register_led_device(struct device *dev,
+ 		}
+ 
+ 		timeout_us = min_t(u32, timeout_us, FLASH_TIMEOUT_MAX_US);
++		if (flash_data->ylp)
++			timeout_us = min_t(u32, timeout_us,
++					   YLP_FLASH_MAX_TIMEOUT_MS * USEC_PER_MSEC);
+ 
+ 		/* Initialize flash class LED device timeout settings */
+ 		timeout = &flash->timeout;
+@@ -1362,7 +1480,7 @@ static void ylp_flash_disconnect(struct qcom_flash_data *data)
+ 
+ static int ylp_flash_connect(struct device *dev, struct qcom_flash_data *data)
+ {
+-	const struct ylp_flash_source *source = dev_get_platdata(dev);
++	const struct ylp_flash_source *source = data->source ?: dev_get_platdata(dev);
+ 	struct ylp_flash_guard *g;
+ 	int ret;
+ 
+@@ -1409,6 +1527,7 @@ static int ylp_flash_connect(struct device *dev, struct qcom_flash_data *data)
+ 
+ static int qcom_flash_led_probe(struct platform_device *pdev)
+ {
++	const struct ylp_flash_source *source = NULL;
+ 	struct qcom_flash_data *flash_data;
+ 	struct qcom_flash_led *led;
+ 	struct device *dev = &pdev->dev;
+@@ -1420,8 +1539,12 @@ static int qcom_flash_led_probe(struct platform_device *pdev)
+ 	ylp = ylp_flash_match(dev);
+ 	if (ylp < 0)
+ 		return ylp;
+-	if (ylp && !dev_get_platdata(dev))
+-		return dev_err_probe(dev, -EOPNOTSUPP, "missing PMH0101 protection source\n");
++	if (ylp && !dev_get_platdata(dev)) {
++		source = ylp_source_get(dev);
++		if (IS_ERR(source))
++			return dev_err_probe(dev, PTR_ERR(source),
++					     "missing PMH0101 protection source\n");
++	}
+ 
+ 	flash_data = devm_kzalloc_obj(dev, *flash_data);
+ 	if (!flash_data)
+@@ -1529,6 +1652,7 @@ static int qcom_flash_led_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 
+ 	if (ylp) {
++		flash_data->source = source;
+ 		rc = ylp_flash_connect(dev, flash_data);
+ 		if (rc)
+ 			return rc;
+@@ -1621,6 +1745,11 @@ static int qcom_flash_suspend(struct device *dev)
+ 	for (i = 0; i < data->leds_count; i++) {
+ 		struct led_classdev *cdev = &data->leds[i].flash.led_cdev;
+ 
++		/* An attached trigger can otherwise relight after the next permit. */
++		if (data->ylp) {
++			guard(mutex)(&cdev->led_access);
++			led_trigger_remove(cdev);
++		}
+ 		if (cdev->brightness || test_bit(LED_BLINK_SW, &cdev->work_flags))
+ 			led_set_brightness(cdev, LED_OFF);
+ 		flush_work(&cdev->set_brightness_work);
+diff --git a/drivers/media/i2c/ov08x40.c b/drivers/media/i2c/ov08x40.c
+index f431b888ac1f3e7a2b00bc860d4cc01725bcb0aa..38dbb46bf31f0367c7b02ea7c8b227a52151ad97 100644
+--- a/drivers/media/i2c/ov08x40.c
++++ b/drivers/media/i2c/ov08x40.c
+@@ -19,6 +19,8 @@
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-fwnode.h>
+ 
++#include "ylp-camera-exposure.h"
++
+ #define OV08X40_REG_VALUE_08BIT		1
+ #define OV08X40_REG_VALUE_16BIT		2
+ #define OV08X40_REG_VALUE_24BIT		3
+@@ -2406,6 +2408,15 @@ static int ov08x40_write_reg_list(struct ov08x40 *ov08x,
+ 	return ov08x40_write_regs(ov08x, r_list->regs, r_list->num_of_regs);
+ }
+ 
++/* The fixed 24 MHz register table outputs BGGR with both flips applied. */
++static u32 ov08x40_mbus_code(const struct ov08x40 *ov08x)
++{
++	if (ov08x->xvclk_24mhz)
++		return MEDIA_BUS_FMT_SBGGR10_1X10;
++
++	return MEDIA_BUS_FMT_SGRBG10_1X10;
++}
++
+ static int ov08x40_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
+ {
+ 	const struct ov08x40_mode *default_mode;
+@@ -2419,7 +2430,7 @@ static int ov08x40_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
+ 	default_mode = ov08x->cur_mode;
+ 	try_fmt->width = default_mode->width;
+ 	try_fmt->height = default_mode->height;
+-	try_fmt->code = MEDIA_BUS_FMT_SGRBG10_1X10;
++	try_fmt->code = ov08x40_mbus_code(ov08x);
+ 	try_fmt->field = V4L2_FIELD_NONE;
+ 	try_fmt->colorspace = V4L2_COLORSPACE_RAW;
+ 	try_fmt->xfer_func = V4L2_XFER_FUNC_NONE;
+@@ -2536,13 +2547,35 @@ static int ov08x40_set_ctrl_vflip(struct ov08x40 *ov08x, u32 ctrl_val)
+ 				 ctrl_val ? val | BIT(2) : val & ~BIT(2));
+ }
+ 
++static int ov08x40_set_vblank(struct ov08x40 *ov08x, int blanking, bool active)
++{
++	struct v4l2_ctrl *exposure = ov08x->exposure;
++	/* Normal mode uses two half-lines per row. */
++	u32 vts = (ov08x->cur_mode->height + blanking) <<
++		  ov08x->cur_mode->exposure_shift;
++	s32 max = vts - ov08x->cur_mode->exposure_margin;
++	s32 def = ov08x->xvclk_24mhz ? 512 : max;
++	bool extend = max > exposure->maximum;
++	int ret;
++
++	if (!active || !extend) {
++		ret = ylp_camera_set_exposure_limit(exposure, max, def);
++		if (ret || !active)
++			return ret;
++	}
++
++	ret = ov08x40_write_reg(ov08x, OV08X40_REG_VTS, OV08X40_REG_VALUE_16BIT, vts);
++	if (ret || !extend)
++		return ret;
++
++	return ylp_camera_set_exposure_limit(exposure, max, def);
++}
++
+ static int ov08x40_set_ctrl(struct v4l2_ctrl *ctrl)
+ {
+ 	struct ov08x40 *ov08x = container_of(ctrl->handler,
+ 					     struct ov08x40, ctrl_handler);
+-	s64 max;
+ 	int exp;
+-	int fll;
+ 	int ret = 0;
+ 
+ 	if (ov08x->power_error)
+@@ -2550,36 +2583,14 @@ static int ov08x40_set_ctrl(struct v4l2_ctrl *ctrl)
+ 	if (ov08x->quiescing)
+ 		return -EBUSY;
+ 
+-	/* Propagate change of current control to all related controls */
+-	switch (ctrl->id) {
+-	case V4L2_CID_VBLANK:
+-		/* Update max exposure while meeting expected vblanking */
+-		/*
+-		 * because in normal mode, 1 HTS = 0.5 tline
+-		 * fps = sclk / hts / vts
+-		 * so the vts value needs to be double
+-		 */
+-		max = ((ov08x->cur_mode->height + ctrl->val) <<
+-			ov08x->cur_mode->exposure_shift) -
+-			ov08x->cur_mode->exposure_margin;
+-
+-		__v4l2_ctrl_modify_range(ov08x->exposure,
+-					 ov08x->exposure->minimum,
+-					 max, ov08x->exposure->step,
+-					 ov08x->xvclk_24mhz ? 512 : max);
+-		break;
+-	}
+-
+-	/*
+-	 * Applying V4L2 control value only happens
+-	 * when power is up for streaming
+-	 */
+ 	ret = pm_runtime_get_if_in_use(ov08x->dev);
+-	if (ret <= 0)
++	if (ret < 0)
+ 		return ret;
++	if (!ret)
++		return ctrl->id == V4L2_CID_VBLANK ?
++			ov08x40_set_vblank(ov08x, ctrl->val, false) : 0;
+ 
+ 	ret = 0;
+-
+ 	switch (ctrl->id) {
+ 	case V4L2_CID_ANALOGUE_GAIN:
+ 		ret = ov08x40_write_reg(ov08x, OV08X40_REG_ANALOG_GAIN,
+@@ -2600,12 +2611,7 @@ static int ov08x40_set_ctrl(struct v4l2_ctrl *ctrl)
+ 					exp);
+ 		break;
+ 	case V4L2_CID_VBLANK:
+-		fll = ((ov08x->cur_mode->height + ctrl->val) <<
+-			   ov08x->cur_mode->exposure_shift);
+-
+-		ret = ov08x40_write_reg(ov08x, OV08X40_REG_VTS,
+-					OV08X40_REG_VALUE_16BIT,
+-					fll);
++		ret = ov08x40_set_vblank(ov08x, ctrl->val, true);
+ 		break;
+ 	case V4L2_CID_TEST_PATTERN:
+ 		ret = ov08x40_enable_test_pattern(ov08x, ctrl->val);
+@@ -2646,11 +2652,10 @@ static int ov08x40_enum_mbus_code(struct v4l2_subdev *sd,
+ 				  struct v4l2_subdev_state *sd_state,
+ 				  struct v4l2_subdev_mbus_code_enum *code)
+ {
+-	/* Only one bayer order(GRBG) is supported */
+ 	if (code->index > 0)
+ 		return -EINVAL;
+ 
+-	code->code = MEDIA_BUS_FMT_SGRBG10_1X10;
++	code->code = ov08x40_mbus_code(to_ov08x40(sd));
+ 
+ 	return 0;
+ }
+@@ -2662,7 +2667,7 @@ static int ov08x40_enum_frame_size(struct v4l2_subdev *sd,
+ 	struct ov08x40 *ov08x = to_ov08x40(sd);
+ 	size_t i, count = 0;
+ 
+-	if (fse->code != MEDIA_BUS_FMT_SGRBG10_1X10)
++	if (fse->code != ov08x40_mbus_code(ov08x))
+ 		return -EINVAL;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(supported_modes); i++) {
+@@ -2683,12 +2688,13 @@ static int ov08x40_enum_frame_size(struct v4l2_subdev *sd,
+ 	return -EINVAL;
+ }
+ 
+-static void ov08x40_update_pad_format(const struct ov08x40_mode *mode,
++static void ov08x40_update_pad_format(const struct ov08x40 *ov08x,
++				      const struct ov08x40_mode *mode,
+ 				      struct v4l2_subdev_format *fmt)
+ {
+ 	fmt->format.width = mode->width;
+ 	fmt->format.height = mode->height;
+-	fmt->format.code = MEDIA_BUS_FMT_SGRBG10_1X10;
++	fmt->format.code = ov08x40_mbus_code(ov08x);
+ 	fmt->format.field = V4L2_FIELD_NONE;
+ 	fmt->format.colorspace = V4L2_COLORSPACE_RAW;
+ 	fmt->format.xfer_func = V4L2_XFER_FUNC_NONE;
+@@ -2704,7 +2710,7 @@ static int ov08x40_do_get_pad_format(struct ov08x40 *ov08x,
+ 		framefmt = v4l2_subdev_state_get_format(sd_state, fmt->pad);
+ 		fmt->format = *framefmt;
+ 	} else {
+-		ov08x40_update_pad_format(ov08x->cur_mode, fmt);
++		ov08x40_update_pad_format(ov08x, ov08x->cur_mode, fmt);
+ 	}
+ 
+ 	return 0;
+@@ -2747,10 +2753,6 @@ ov08x40_set_pad_format(struct v4l2_subdev *sd,
+ 		return -EBUSY;
+ 	}
+ 
+-	/* Only one raw bayer(GRBG) order is supported */
+-	if (fmt->format.code != MEDIA_BUS_FMT_SGRBG10_1X10)
+-		fmt->format.code = MEDIA_BUS_FMT_SGRBG10_1X10;
+-
+ 	mode = v4l2_find_nearest_size_conditional(supported_modes,
+ 						  ARRAY_SIZE(supported_modes),
+ 						  width, height,
+@@ -2758,7 +2760,7 @@ ov08x40_set_pad_format(struct v4l2_subdev *sd,
+ 						  fmt->format.height,
+ 						  filter_by_mipi_lanes,
+ 						  ov08x);
+-	ov08x40_update_pad_format(mode, fmt);
++	ov08x40_update_pad_format(ov08x, mode, fmt);
+ 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
+ 		framefmt = v4l2_subdev_state_get_format(sd_state, fmt->pad);
+ 		*framefmt = fmt->format;
+diff --git a/drivers/media/i2c/ov13b10.c b/drivers/media/i2c/ov13b10.c
+index 97c3d19f426f3fa669feee64320441154acba361..f59a8a426902ca0531ca0dfb6dad3253e760b93f 100644
+--- a/drivers/media/i2c/ov13b10.c
++++ b/drivers/media/i2c/ov13b10.c
+@@ -13,6 +13,7 @@
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-fwnode.h>
+ 
++#include "ylp-camera-exposure.h"
+ #include "ylp-camera-power.h"
+ 
+ #define OV13B10_REG_VALUE_08BIT		1
+@@ -1049,6 +1050,15 @@ static int ov13b10_write_reg_list(struct ov13b10 *ov13b,
+ 	return ov13b10_write_regs(ov13b, r_list->regs, r_list->num_of_regs);
+ }
+ 
++/* The fixed M190 register table outputs BGGR with both flips applied. */
++static u32 ov13b10_mbus_code(const struct ov13b10 *ov13b)
++{
++	if (ov13b->of_module)
++		return MEDIA_BUS_FMT_SBGGR10_1X10;
++
++	return MEDIA_BUS_FMT_SGRBG10_1X10;
++}
++
+ /* Open sub-device */
+ static int ov13b10_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
+ {
+@@ -1062,7 +1072,7 @@ static int ov13b10_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
+ 	/* Initialize try_fmt */
+ 	try_fmt->width = default_mode->width;
+ 	try_fmt->height = default_mode->height;
+-	try_fmt->code = MEDIA_BUS_FMT_SGRBG10_1X10;
++	try_fmt->code = ov13b10_mbus_code(ov13b);
+ 	try_fmt->field = V4L2_FIELD_NONE;
+ 	try_fmt->colorspace = V4L2_COLORSPACE_RAW;
+ 	try_fmt->xfer_func = V4L2_XFER_FUNC_NONE;
+@@ -1185,11 +1195,32 @@ static int ov13b10_set_ctrl_vflip(struct ov13b10 *ov13b, u32 ctrl_val)
+ 				 ctrl_val ? --val : val);
+ }
+ 
++static int ov13b10_set_vblank(struct ov13b10 *ov13b, int blanking, bool active)
++{
++	struct v4l2_ctrl *exposure = ov13b->exposure;
++	u32 vts = ov13b->cur_mode->height + blanking;
++	s32 max = vts - 8;
++	s32 def = ov13b->of_module ? 0xc10 : max;
++	bool extend = max > exposure->maximum;
++	int ret;
++
++	if (!active || !extend) {
++		ret = ylp_camera_set_exposure_limit(exposure, max, def);
++		if (ret || !active)
++			return ret;
++	}
++
++	ret = ov13b10_write_reg(ov13b, OV13B10_REG_VTS, OV13B10_REG_VALUE_16BIT, vts);
++	if (ret || !extend)
++		return ret;
++
++	return ylp_camera_set_exposure_limit(exposure, max, def);
++}
++
+ static int ov13b10_set_ctrl(struct v4l2_ctrl *ctrl)
+ {
+ 	struct ov13b10 *ov13b = container_of(ctrl->handler,
+ 					     struct ov13b10, ctrl_handler);
+-	s64 max;
+ 	int ret;
+ 
+ 	if (ov13b->module.power_error)
+@@ -1197,25 +1228,12 @@ static int ov13b10_set_ctrl(struct v4l2_ctrl *ctrl)
+ 	if (ov13b->quiescing)
+ 		return -EBUSY;
+ 
+-	/* Propagate change of current control to all related controls */
+-	switch (ctrl->id) {
+-	case V4L2_CID_VBLANK:
+-		/* Update max exposure while meeting expected vblanking */
+-		max = ov13b->cur_mode->height + ctrl->val - 8;
+-		__v4l2_ctrl_modify_range(ov13b->exposure,
+-					 ov13b->exposure->minimum,
+-					 max, ov13b->exposure->step,
+-					 ov13b->of_module ? 0xc10 : max);
+-		break;
+-	}
+-
+-	/*
+-	 * Applying V4L2 control value only happens
+-	 * when power is up for streaming
+-	 */
+ 	ret = pm_runtime_get_if_in_use(ov13b->dev);
+-	if (ret <= 0)
++	if (ret < 0)
+ 		return ret;
++	if (!ret)
++		return ctrl->id == V4L2_CID_VBLANK ?
++			ov13b10_set_vblank(ov13b, ctrl->val, false) : 0;
+ 
+ 	ret = 0;
+ 	switch (ctrl->id) {
+@@ -1233,10 +1251,7 @@ static int ov13b10_set_ctrl(struct v4l2_ctrl *ctrl)
+ 					ctrl->val);
+ 		break;
+ 	case V4L2_CID_VBLANK:
+-		ret = ov13b10_write_reg(ov13b, OV13B10_REG_VTS,
+-					OV13B10_REG_VALUE_16BIT,
+-					ov13b->cur_mode->height
+-					+ ctrl->val);
++		ret = ov13b10_set_vblank(ov13b, ctrl->val, true);
+ 		break;
+ 	case V4L2_CID_TEST_PATTERN:
+ 		ret = ov13b10_enable_test_pattern(ov13b, ctrl->val);
+@@ -1267,11 +1282,10 @@ static int ov13b10_enum_mbus_code(struct v4l2_subdev *sd,
+ 				  struct v4l2_subdev_state *sd_state,
+ 				  struct v4l2_subdev_mbus_code_enum *code)
+ {
+-	/* Only one bayer order(GRBG) is supported */
+ 	if (code->index > 0)
+ 		return -EINVAL;
+ 
+-	code->code = MEDIA_BUS_FMT_SGRBG10_1X10;
++	code->code = ov13b10_mbus_code(to_ov13b10(sd));
+ 
+ 	return 0;
+ }
+@@ -1286,7 +1300,7 @@ static int ov13b10_enum_frame_size(struct v4l2_subdev *sd,
+ 	if (fse->index >= ov13b->supported_modes_num)
+ 		return -EINVAL;
+ 
+-	if (fse->code != MEDIA_BUS_FMT_SGRBG10_1X10)
++	if (fse->code != ov13b10_mbus_code(ov13b))
+ 		return -EINVAL;
+ 
+ 	fse->min_width = supported_modes[fse->index].width;
+@@ -1297,12 +1311,13 @@ static int ov13b10_enum_frame_size(struct v4l2_subdev *sd,
+ 	return 0;
+ }
+ 
+-static void ov13b10_update_pad_format(const struct ov13b10_mode *mode,
++static void ov13b10_update_pad_format(const struct ov13b10 *ov13b,
++				      const struct ov13b10_mode *mode,
+ 				      struct v4l2_subdev_format *fmt)
+ {
+ 	fmt->format.width = mode->width;
+ 	fmt->format.height = mode->height;
+-	fmt->format.code = MEDIA_BUS_FMT_SGRBG10_1X10;
++	fmt->format.code = ov13b10_mbus_code(ov13b);
+ 	fmt->format.field = V4L2_FIELD_NONE;
+ 	fmt->format.colorspace = V4L2_COLORSPACE_RAW;
+ 	fmt->format.xfer_func = V4L2_XFER_FUNC_NONE;
+@@ -1318,7 +1333,7 @@ static int ov13b10_do_get_pad_format(struct ov13b10 *ov13b,
+ 		framefmt = v4l2_subdev_state_get_format(sd_state, fmt->pad);
+ 		fmt->format = *framefmt;
+ 	} else {
+-		ov13b10_update_pad_format(ov13b->cur_mode, fmt);
++		ov13b10_update_pad_format(ov13b, ov13b->cur_mode, fmt);
+ 	}
+ 
+ 	return 0;
+@@ -1361,15 +1376,11 @@ ov13b10_set_pad_format(struct v4l2_subdev *sd,
+ 		return -EBUSY;
+ 	}
+ 
+-	/* Only one raw bayer(GRBG) order is supported */
+-	if (fmt->format.code != MEDIA_BUS_FMT_SGRBG10_1X10)
+-		fmt->format.code = MEDIA_BUS_FMT_SGRBG10_1X10;
+-
+ 	mode = v4l2_find_nearest_size(supported_modes,
+ 				      ov13b->supported_modes_num,
+ 				      width, height,
+ 				      fmt->format.width, fmt->format.height);
+-	ov13b10_update_pad_format(mode, fmt);
++	ov13b10_update_pad_format(ov13b, mode, fmt);
+ 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
+ 		framefmt = v4l2_subdev_state_get_format(sd_state, fmt->pad);
+ 		*framefmt = fmt->format;
+diff --git a/drivers/media/i2c/sc202cs.c b/drivers/media/i2c/sc202cs.c
+index 16c4e6cc5e941cfdc5ccfda7cee638be7b90035c..2ee9519fb342d166d09a9fc19581a3d5cbf9b3b7 100644
+--- a/drivers/media/i2c/sc202cs.c
++++ b/drivers/media/i2c/sc202cs.c
+@@ -3,12 +3,14 @@
+ 
+ #include <linux/i2c.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/pm_runtime.h>
+ #include <media/v4l2-cci.h>
+ #include <media/v4l2-ctrls.h>
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-fwnode.h>
+ 
++#include "ylp-camera-exposure.h"
+ #include "ylp-camera-power.h"
+ 
+ #define SC202CS_REG_ID			CCI_REG16(0x3107)
+@@ -28,8 +30,8 @@
+ #define SC202CS_GAIN_UNIT		1024
+ #define SC202CS_LINK_FREQ		336000000
+ #define SC202CS_PIXEL_RATE		67200000
+-/* The module table fixes both mirror and flip in 0x3221. */
+-#define SC202CS_MBUS_CODE		MEDIA_BUS_FMT_SRGGB10_1X10
++/* The fixed mirror and flip in 0x3221 produce BGGR on this module. */
++#define SC202CS_MBUS_CODE		MEDIA_BUS_FMT_SBGGR10_1X10
+ 
+ struct sc202cs {
+ 	struct v4l2_subdev sd;
+@@ -233,6 +235,28 @@ static int sc202cs_set_gain(struct sc202cs *cam, u32 gain)
+ 	return ret;
+ }
+ 
++static int sc202cs_set_vblank(struct sc202cs *cam, int blanking, bool active)
++{
++	struct v4l2_ctrl *exposure = cam->exposure;
++	u32 vts = SC202CS_HEIGHT + blanking;
++	s32 max = vts - SC202CS_EXPOSURE_MARGIN;
++	s32 def = SC202CS_EXPOSURE_DEFAULT;
++	bool extend = max > exposure->maximum;
++	int ret;
++
++	if (!active || !extend) {
++		ret = ylp_camera_set_exposure_limit(exposure, max, def);
++		if (ret || !active)
++			return ret;
++	}
++
++	ret = cci_write(cam->map, SC202CS_REG_VTS, vts, NULL);
++	if (ret || !extend)
++		return ret;
++
++	return ylp_camera_set_exposure_limit(exposure, max, def);
++}
++
+ static int sc202cs_set_ctrl(struct v4l2_ctrl *ctrl)
+ {
+ 	struct sc202cs *cam = container_of(ctrl->handler, struct sc202cs, ctrls);
+@@ -244,23 +268,16 @@ static int sc202cs_set_ctrl(struct v4l2_ctrl *ctrl)
+ 	if (cam->quiescing)
+ 		return -EBUSY;
+ 
+-	if (ctrl->id == V4L2_CID_VBLANK) {
+-		ret = __v4l2_ctrl_modify_range(cam->exposure, 1,
+-					       SC202CS_HEIGHT + ctrl->val -
+-					       SC202CS_EXPOSURE_MARGIN,
+-					       1, SC202CS_EXPOSURE_DEFAULT);
+-		if (ret)
+-			return ret;
+-	}
+-
+ 	ret = pm_runtime_get_if_in_use(dev);
+-	if (ret <= 0)
++	if (ret < 0)
+ 		return ret;
++	if (!ret)
++		return ctrl->id == V4L2_CID_VBLANK ?
++			sc202cs_set_vblank(cam, ctrl->val, false) : 0;
+ 
+ 	switch (ctrl->id) {
+ 	case V4L2_CID_VBLANK:
+-		ret = cci_write(cam->map, SC202CS_REG_VTS,
+-				SC202CS_HEIGHT + ctrl->val, NULL);
++		ret = sc202cs_set_vblank(cam, ctrl->val, true);
+ 		break;
+ 	case V4L2_CID_EXPOSURE:
+ 		/* The exposure is in lines, stored across bits 19:4. */
+@@ -525,7 +542,23 @@ static int sc202cs_probe(struct i2c_client *client)
+ 		goto cleanup_entity;
+ 
+ 	pm_runtime_enable(dev);
+-	ret = v4l2_async_register_subdev_sensor(sd);
++	/*
++	 * YLP rear sensors share one flash. Its single async match belongs
++	 * to OV13B10. CAMSS checks the second reference at graph completion.
++	 * Never skip a privacy LED or another sensor dependency.
++	 */
++	if (of_machine_is_compatible("honor,ylp-w00") &&
++	    device_property_present(dev, "flash-leds")) {
++		if (device_property_present(dev, "leds") ||
++		    device_property_present(dev, "lens-focus") ||
++		    device_property_present(dev, "mipi-img-lens-focus") ||
++		    device_property_present(dev, "mipi-img-flash-leds"))
++			ret = -EINVAL;
++		else
++			ret = v4l2_async_register_subdev(sd);
++	} else {
++		ret = v4l2_async_register_subdev_sensor(sd);
++	}
+ 	if (!ret)
+ 		return 0;
+ 	pm_runtime_disable(dev);
+diff --git a/drivers/media/i2c/ylp-camera-exposure.h b/drivers/media/i2c/ylp-camera-exposure.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9338ab1fa0b861c91fa6bde56c21f479b3baca66
+--- /dev/null
++++ b/drivers/media/i2c/ylp-camera-exposure.h
+@@ -0,0 +1,32 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __YLP_CAMERA_EXPOSURE_H__
++#define __YLP_CAMERA_EXPOSURE_H__
++
++#include <media/v4l2-ctrls.h>
++
++/*
++ * Called under the sensor control lock. All three sensors use integer lines
++ * with step one. __v4l2_ctrl_modify_range() publishes the new bounds before
++ * calling s_ctrl() to clamp an existing exposure. Clamp explicitly first so
++ * a failed I2C transfer leaves both the old value and its range intact.
++ *
++ * Before shortening VTS, commit the shorter limit. Keep it if the subsequent
++ * VTS transfer fails: the frame length is then uncertain. Conversely, only
++ * raise this limit after a successful VTS write or while caching offline.
++ */
++static inline int ylp_camera_set_exposure_limit(struct v4l2_ctrl *exposure,
++						s32 maximum, s32 def)
++{
++	int ret;
++
++	if (exposure->cur.val > maximum) {
++		ret = __v4l2_ctrl_s_ctrl(exposure, maximum);
++		if (ret)
++			return ret;
++	}
++
++	return __v4l2_ctrl_modify_range(exposure, exposure->minimum, maximum,
++					exposure->step, def);
++}
++
++#endif
+diff --git a/drivers/media/mc/mc-device.c b/drivers/media/mc/mc-device.c
+index f8ea7cfe10b22eb7e2057a1fb1930003ffb085e5..f23272f1d94bd8883e35d2d24e7b64258cca1af4 100644
+--- a/drivers/media/mc/mc-device.c
++++ b/drivers/media/mc/mc-device.c
+@@ -589,6 +589,22 @@ static void __media_device_unregister_entity(struct media_entity *entity)
+ 		}
+ 	}
+ 
++	/*
++	 * Ancillary links have no reverse link on the accessory. If a
++	 * flash or lens leaves before its sensors, unlink the incoming
++	 * references before its graph object can be freed.
++	 */
++	if (entity->function == MEDIA_ENT_F_FLASH || entity->function == MEDIA_ENT_F_LENS) {
++		list_for_each_entry_safe(link, tmp, &mdev->links, graph_obj.list) {
++			if ((link->flags & MEDIA_LNK_FL_LINK_TYPE) != MEDIA_LNK_FL_ANCILLARY_LINK ||
++			    link->gobj1 != &entity->graph_obj)
++				continue;
++			list_del(&link->list);
++			media_gobj_destroy(&link->graph_obj);
++			kfree(link);
++		}
++	}
++
+ 	/* Remove all data links that belong to this entity */
+ 	__media_entity_remove_links(entity);
+ 
+diff --git a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qcom/camss/camss.c
+index 81101876858954c4188e02e502249b2c41cc3365..dc68720c4ff0d025278155f8222c3f783fb0aecf 100644
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -5431,17 +5431,72 @@ static int camss_subdev_notifier_bound(struct v4l2_async_notifier *async,
+ 	return 0;
+ }
+ 
++/*
++ * The async core rejects a second notification for the same fwnode.
++ * Link the fixed-focus macro to the single flash bound by the main
++ * sensor, regardless of which sensor finished probing first.
++ */
++static int camss_ylp_shared_flash(struct v4l2_device *v4l2_dev)
++{
++	struct v4l2_subdev *sd, *macro = NULL, *main = NULL;
++	struct device_node *led __free(device_node) = NULL;
++	struct media_link *link;
++
++	if (!of_machine_is_compatible("honor,ylp-w00"))
++		return 0;
++
++	list_for_each_entry(sd, &v4l2_dev->subdevs, list) {
++		if (sd->entity.function != MEDIA_ENT_F_CAM_SENSOR)
++			continue;
++		if (of_device_is_compatible(sd->dev->of_node, "smartsens,sc202cs"))
++			macro = sd;
++		if (of_device_is_compatible(sd->dev->of_node, "ovti,ov13b10"))
++			main = sd;
++	}
++	if (!macro || !of_property_present(macro->dev->of_node, "flash-leds"))
++		return 0;
++	if (!main || of_property_count_u32_elems(macro->dev->of_node, "flash-leds") != 1)
++		return -EINVAL;
++
++	led = of_parse_phandle(macro->dev->of_node, "flash-leds", 0);
++	if (!led)
++		return -EINVAL;
++	list_for_each_entry(sd, &v4l2_dev->subdevs, list) {
++		if (sd->entity.function != MEDIA_ENT_F_FLASH || sd->fwnode != of_fwnode_handle(led))
++			continue;
++		list_for_each_entry(link, &main->entity.links, list) {
++			if ((link->flags & MEDIA_LNK_FL_LINK_TYPE) == MEDIA_LNK_FL_ANCILLARY_LINK &&
++			    link->gobj1 == &sd->entity.graph_obj)
++				goto matched;
++		}
++	}
++	return -ENODEV;
++
++matched:
++	list_for_each_entry(link, &macro->entity.links, list) {
++		if ((link->flags & MEDIA_LNK_FL_LINK_TYPE) == MEDIA_LNK_FL_ANCILLARY_LINK &&
++		    link->gobj1 == &sd->entity.graph_obj)
++			return 0;
++	}
++	link = media_create_ancillary_link(&macro->entity, &sd->entity);
++	return PTR_ERR_OR_ZERO(link);
++}
++
+ static int camss_subdev_notifier_complete(struct v4l2_async_notifier *async)
+ {
+ 	struct camss *camss = container_of(async, struct camss, notifier);
+ 	struct v4l2_device *v4l2_dev = &camss->v4l2_dev;
+ 	struct v4l2_subdev *sd;
++	int ret;
++
++	ret = camss_ylp_shared_flash(v4l2_dev);
++	if (ret)
++		return ret;
+ 
+ 	list_for_each_entry(sd, &v4l2_dev->subdevs, list) {
+ 		struct csiphy_device *csiphy = sd->host_priv;
+ 		struct media_entity *input, *sensor;
+ 		unsigned int i;
+-		int ret;
+ 
+ 		if (!csiphy)
+ 			continue;
+diff --git a/include/linux/leds-qcom-flash-ylp.h b/include/linux/leds-qcom-flash-ylp.h
+index e70e0edfa5e63535a53a10ed0361061f459bef45..22463262932344a2877ee8a0385f2fe367f4742b 100644
+--- a/include/linux/leds-qcom-flash-ylp.h
++++ b/include/linux/leds-qcom-flash-ylp.h
+@@ -84,7 +84,7 @@ struct ylp_flash_snapshot {
+ };
+ 
+ /*
+- * Platform data for a qualified in-kernel supplier, pinned until unsubscribe.
++ * Contract for a qualified in-kernel supplier, pinned until unsubscribe.
+  * subscribe() publishes a complete initial sample before returning success.
+  * On failure it leaves no callback installed. Publish in sleepable context,
+  * serialized per sink. NULL revokes on loss. unsubscribe() drains callbacks.
+@@ -97,4 +97,16 @@ struct ylp_flash_source {
+ 	void (*unsubscribe)(const struct ylp_flash_source *source, void *sink);
+ };
+ 
++struct device;
++struct device_node;
++
++/*
++ * Built-in suppliers register at the end of probe, after bringing all
++ * interlocks online. The controller is the OF LED controller, not led-0.
++ * The supplier owns source until devres release and must publish NULL
++ * immediately on data loss. No user interface may synthesize a permit.
++ */
++int devm_ylp_flash_source_register(struct device *supplier, struct device_node *controller,
++				   const struct ylp_flash_source *source);
++
+ #endif /* _LINUX_LEDS_QCOM_FLASH_YLP_H */

@@ -127,7 +127,7 @@
 		pinctrl-2 = <&front_remote>;
 		pinctrl-3 = <>;
 		orientation = <0>;
-		rotation = <270>;
+		rotation = <0>;
 
 		port {
 			front_out: endpoint {

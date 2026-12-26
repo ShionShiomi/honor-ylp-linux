@@ -145,7 +145,7 @@
 		pinctrl-0 = <&main_mclk &main_reset &main_dvdd>;
 		pinctrl-1 = <&main_mclk_sleep &main_reset_sleep &main_dvdd>;
 		orientation = <1>;
-		rotation = <90>;
+		rotation = <0>;
 
 		port {
 			main_out: endpoint {
