@@ -1,0 +1,31 @@
+--- a/hardware.h
++++ b/hardware.h
+@@ -12,0 +13 @@
++		state.step = "connect-i2c";
+@@ -149,0 +151 @@
++	s->step = "connect-devices";
+@@ -165,0 +168 @@
++	s->step = "connect-iommu";
+@@ -170,0 +174 @@
++	s->step = "connect-gpr";
+@@ -173,0 +178 @@
++	s->step = "connect-dma";
+@@ -179,0 +185 @@
++	s->step = "connect-battery";
+@@ -182,0 +189 @@
++	s->step = "connect-pinctrl-get";
+@@ -185,0 +193 @@
++	s->step = "connect-va-states";
+@@ -195,0 +204 @@
++		s->step = i ? "connect-i2c1" : "connect-i2c0";
+@@ -207,0 +217,4 @@
++			static const char * const boost_step[] = {
++				[0] = "connect-pm3-gpio11", [1] = "connect-pm3-gpio12",
++				[3] = "connect-pm5-gpio10", [4] = "connect-pm5-gpio9",
++			};
+@@ -210,0 +224 @@
++			s->step = boost_step[k];
+@@ -216,0 +231 @@
++		s->step = i ? "connect-pm5" : "connect-pm3";
+@@ -220,0 +236 @@
++		s->step = i ? "connect-reset1" : "connect-reset0";

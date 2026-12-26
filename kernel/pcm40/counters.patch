@@ -1,0 +1,130 @@
+Subject: [PATCH] ASoC: ylp-pcm40: keep long playback and request namespaces independent
+
+At 48 kHz the 384-frame loop rejects an otherwise healthy stream at
+INT_MAX / 32 periods (just over six days). The subsequent teardown
+latches the playback fault. Count completed packets, polls, samples,
+diagnostics and protection periods in 64 bits and remove this limit.
+
+Use two 31-bit counters for GPR traffic. Keep bit 31 for data, retain
+the counters across sessions, and check graph setup using the command
+ordinal in this session. A token turning over neither opens a slot nor
+completes a different command. Keep the two-slot ownership, watchdog,
+four-period supply check and all six amplifier checks unchanged.
+
+Developed with AI assistance from OpenAI Codex.
+---
+--- a/data38.h
++++ b/data38.h
+@@ -24,2 +24,3 @@
+-	u32 over, over11, wr_before_poll, hoc_updates, nonzero, peak;
+-	u32 sent, returned, depth, waits, late, early;
++	u32 peak;
++	u64 over, over11, wr_before_poll, hoc_updates, nonzero;
++	u64 sent, returned, depth, waits, late, early;
+--- a/format.h
++++ b/format.h
+@@ -36 +36 @@
+-	if (state.token != 24)
++	if (state.commands != 24)
+--- a/mfc.h
++++ b/mfc.h
+@@ -16 +16 @@
+-	if (!state.graph || state.prepared || state.handle || state.token != 31)
++	if (!state.graph || state.prepared || state.handle || state.commands != 31)
+--- a/pcm.h
++++ b/pcm.h
+@@ -191 +191,2 @@
+-	unsigned int held = 0, completed = 0;
++	unsigned int held = 0;
++	u64 completed = 0;
+@@ -247,2 +247,0 @@
+-			if (state.period >= INT_MAX/32)
+-				return -EOVERFLOW;
+@@ -283 +282 @@
+-		if (wr37.sent != wr37.returned || DIV_ROUND_UP(wr37.sent, 2) != state.period)
++		if (wr37.sent != wr37.returned || DIV_ROUND_UP_ULL(wr37.sent, 2) != state.period)
+@@ -336 +335 @@
+-	pr_debug("A40 ring sent=%u done=%u depth=%u waits=%u first_early=%u over8=%u status=%d\n",
++	pr_debug("A40 ring sent=%llu done=%llu depth=%llu waits=%llu first_early=%llu over8=%llu status=%d\n",
+@@ -348 +347 @@
+-	pr_debug("A40 worst seq=%u gap_us=%lld scan_us=%lld join_us=%lld comp_us=%lld pace_us=%lld credit_us=%lld early_gets=%u\n",
++	pr_debug("A40 worst seq=%llu gap_us=%lld scan_us=%lld join_us=%lld comp_us=%lld pace_us=%lld credit_us=%lld early_gets=%llu\n",
+@@ -351 +350 @@
+-	pr_debug("A40 pacing packets=%d gap_sum_us=%lld max_gap_us=%lld over10=%u over11=%u max_wr_us=%lld max_monitor_us=%lld max_join_us=%lld max_comp_us=%lld early_done=%u hoc=%u nonzero=%u peak=%u\n",
++	pr_debug("A40 pacing packets=%llu gap_sum_us=%lld max_gap_us=%lld over10=%llu over11=%llu max_wr_us=%lld max_monitor_us=%lld max_join_us=%lld max_comp_us=%lld early_done=%llu hoc=%llu nonzero=%llu peak=%u\n",
+@@ -370 +369 @@
+-		pr_err("YLP playback stopped rc=%d cleanup=%d closed=%x step=%s period=%d supply=%s/%d control=%d scan=%d bus=%d,%d ready=%d lost=%d reopen=%d\n",
++		pr_err("YLP playback stopped rc=%d cleanup=%d closed=%x step=%s period=%llu supply=%s/%d control=%d scan=%d bus=%d,%d ready=%d lost=%d reopen=%d\n",
+@@ -376 +375 @@
+-			pr_err("A40 WR rc=%d sent=%u done=%u op=%x token=%x data=%x metadata=%x\n",
++			pr_err("A40 WR rc=%d sent=%llu done=%llu op=%x token=%x data=%x metadata=%x\n",
+@@ -384 +383,2 @@
+-	pr_debug("A40 closed cycle=%u periods=%u fault=%d\n",cycles36,state.period,fault36);
++	pr_debug("A40 closed cycle=%u periods=%llu fault=%d\n",
++		 cycles36, state.period, fault36);
+--- a/play.c
++++ b/play.c
+@@ -73 +73 @@
+-	u32 polls[6];
++	u64 commands, period, polls[6];
+@@ -75 +74,0 @@
+-	u8 n32[6];
+@@ -81 +80 @@
+-	int status, period, ctl, cleanup;
++	int status, ctl, cleanup;
+--- a/rx.h
++++ b/rx.h
+@@ -61,2 +61,2 @@
+-		pr_err("A40 link-error ctl=%d wr=%u prev=%x raw=%x noclk=%u tdmerr=%u\n",
+-		       i, state.n32[i], last, now, !!(now & ~last & 4), !!(now & ~last & 128));
++		pr_err("A40 link-error ctl=%d poll=%llu prev=%x raw=%x noclk=%u tdmerr=%u\n",
++		       i, state.polls[i], last, now, !!(now & ~last & 4), !!(now & ~last & 128));
+--- a/sequence.h
++++ b/sequence.h
+@@ -380 +380 @@
+-	pr_debug("A40 monitor period=%d limits=%x delta=%x\n",
++	pr_debug("A40 monitor period=%llu limits=%x delta=%x\n",
+@@ -545 +545 @@
+-	pr_debug("A40 watch period=%d buses_us=%lld,%lld dsp_us=%lld total_us=%lld rc=%d\n",
++	pr_debug("A40 watch period=%llu buses_us=%lld,%lld dsp_us=%lld total_us=%lld rc=%d\n",
+@@ -564 +564 @@
+-	pr_debug("A40 spr p=%u token=%u session_us=%llu absolute_us=%llu ts=%llu flags=%x rc=%d\n",
++	pr_debug("A40 spr p=%llu token=%u session_us=%llu absolute_us=%llu ts=%llu flags=%x rc=%d\n",
+@@ -567 +567 @@
+-		pr_debug("A40 amp p=%u ctl=%d mask=%x pending=%x status=%x\n", s->period, i,
++		pr_debug("A40 amp p=%llu ctl=%d mask=%x pending=%x status=%x\n", s->period, i,
+@@ -750 +750 @@
+-			pr_debug("A40 link ctl=%d count=%u raw=%x,%x,%x,%x,%x,%x,%x,%x\n",
++			pr_debug("A40 link ctl=%d count=%llu raw=%x,%x,%x,%x,%x,%x,%x,%x\n",
+@@ -759 +759 @@
+-	pr_debug("A40 result step=%s route=%d first=%d cleanup=%d periods=%u live=%x limits=%x off=%x boost=%x resets=%x held=%d\n",
++	pr_debug("A40 result step=%s route=%d first=%d cleanup=%d periods=%llu live=%x limits=%x off=%x boost=%x resets=%x held=%d\n",
+--- a/submit38.h
++++ b/submit38.h
+@@ -11 +11 @@
+-	u32 seq, early;
++	u64 seq, early;
+@@ -63 +63 @@
+-				BIT(31) | (wr37.sent + 1), s->port->id, FE16);
++				BIT(31) | next_token(&write_seq), s->port->id, FE16);
+--- a/wire.h
++++ b/wire.h
+@@ -2,0 +3,14 @@
++/*
++ * The scan worker and the PCM worker each own one sequence. Keep both
++ * across reopens. Only the write namespace may set bit 31. No request
++ * can remain pending for a full cycle of its own namespace.
++ */
++static u32 control_seq, write_seq;
++
++static u32 next_token(u32 *seq)
++{
++	if (*seq == GENMASK(30, 0))
++		*seq = 0;
++	return ++*seq;
++}
++
+@@ -132 +146,2 @@
+-	s->token++;
++	s->commands++;
++	s->token = next_token(&control_seq);

@@ -1,0 +1,101 @@
+Subject: [PATCH] ASoC: ylp-pcm40: Allow a fresh START after clean early deferral
+
+An unavailable supplier or missing initial battery sample aborts
+this playback. If no pins or outputs were changed and all resources
+were returned, keep the next explicit START available. Keep the
+existing guard for isolated sensor errors and the fault latch for
+later failures.
+
+Developed with AI assistance from OpenAI Codex.
+---
+--- a/hardware.h
++++ b/hardware.h
+@@ -133,7 +133,10 @@
+-static struct platform_device *lookup16(const char *compatible)
+-{
+-	struct device_node *np = of_find_compatible_node(NULL,NULL,compatible);
+-	struct platform_device *d = np ? of_find_device_by_node(np) : NULL;
+-
+-	of_node_put(np);
+-	return d;
++static int lookup16(const char *compatible, struct platform_device **target)
++{
++	struct device_node *np __free(device_node) =
++		of_find_compatible_node(NULL, NULL, compatible);
++
++	if (!np || !of_device_is_available(np))
++		return -ENODEV;
++
++	*target = of_find_device_by_node(np);
++	return *target ? 0 : -EPROBE_DEFER;
+@@ -152,6 +155,5 @@
+-	s->pins = lookup16("honor,ylp-audio16");
+-	s->prm = lookup16("qcom,q6prm-lpass-clocks");
+-	s->dais = lookup16("qcom,q6apm-dais");
+-	if (!s->pins || !s->dais || !s->prm || !device_is_bound(&s->dais->dev) ||
+-	    !device_is_bound(&s->prm->dev))
+-		return -ENODEV;
++	TRY(lookup16("honor,ylp-audio16", &s->pins));
++	TRY(lookup16("qcom,q6prm-lpass-clocks", &s->prm));
++	TRY(lookup16("qcom,q6apm-dais", &s->dais));
++	if (!device_is_bound(&s->dais->dev) || !device_is_bound(&s->prm->dev))
++		return -EPROBE_DEFER;
+@@ -162 +164 @@
+-	    !device_is_bound(dev->parent) || !s->prm->dev.parent ||
++	    !s->prm->dev.parent ||
+@@ -164,0 +167,2 @@
++	if (!device_is_bound(dev->parent))
++		return -EPROBE_DEFER;
+@@ -188 +192 @@
+-		return -ENODEV;
++		return -EPROBE_DEFER;
+@@ -213 +217,3 @@
+-		if (!s->adapter[i] || !i2c_check_functionality(s->adapter[i],I2C_FUNC_I2C))
++		if (!s->adapter[i])
++			return -EPROBE_DEFER;
++		if (!i2c_check_functionality(s->adapter[i], I2C_FUNC_I2C))
+@@ -234 +240,3 @@
+-		if (!s->pm[i] || s->pm[i]->usid != 3+2*i)
++		if (!s->pm[i])
++			return -EPROBE_DEFER;
++		if (s->pm[i]->usid != 3+2*i)
+--- a/pcm.h
++++ b/pcm.h
+@@ -17,0 +18,14 @@
++
++/* Only a new explicit START can try again. No pins, graph or PA yet. */
++static bool preflight_retry(int rc)
++{
++	if (!state.preflight || !state.ready || state.pins_checked || state.touched ||
++	    state.control_rc || wr37.sent)
++		return false;
++
++	if (rc == -EPROBE_DEFER || rc == -ENOMEM || rc == -EAGAIN)
++		return true;
++
++	return state.supply_rc == rc &&
++	       (rc == -ENODATA || rc == -ENOTCONN || rc == -EHOSTDOWN || rc == -ENODEV);
++}
+@@ -345 +359,2 @@
+-		bool reopen = supply_restart(rc);
++		bool retry = preflight_retry(rc);
++		bool reopen = retry || supply_restart(rc);
+@@ -348 +363,2 @@
+-			restart_pending = true;
++			if (!retry)
++				restart_pending = true;
+--- a/play.c
++++ b/play.c
+@@ -53,0 +54 @@
++	bool preflight;
+--- a/provider.h
++++ b/provider.h
+@@ -39 +39 @@
+-		return -ENODEV;
++		return consumer ? -EPROBE_DEFER : -ENODEV;
+--- a/sequence.h
++++ b/sequence.h
+@@ -603,0 +604 @@
++	s->preflight = true;
+@@ -605,0 +607 @@
++	s->preflight = false;

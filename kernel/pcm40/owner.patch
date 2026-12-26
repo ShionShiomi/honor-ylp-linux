@@ -1,0 +1,46 @@
+Subject: [PATCH] ASoC: ylp-pcm40: match only the primary service devices
+
+The MM3 DMA client reuses the DAI's firmware node and can outlive
+the service. Skip that secondary client both when finding suppliers
+and when gating playback across service unbind.
+
+Developed with AI assistance from OpenAI Codex.
+---
+--- a/hardware.h
++++ b/hardware.h
+@@ -132,0 +133,5 @@
++static int primary16(struct device *dev, const void *np)
++{
++	return !dev_of_node_reused(dev) && device_match_of_node(dev, np);
++}
++
+@@ -133,11 +138,13 @@
+-static int lookup16(const char *compatible, struct platform_device **target)
+-{
+-	struct device_node *np __free(device_node) =
+-		of_find_compatible_node(NULL, NULL, compatible);
+-
+-	if (!np || !of_device_is_available(np))
+-		return -ENODEV;
+-
+-	*target = of_find_device_by_node(np);
+-	return *target ? 0 : -EPROBE_DEFER;
+-}
++static int lookup16(const char *compatible, struct platform_device **target)
++{
++	struct device *dev;
++	struct device_node *np __free(device_node) =
++		of_find_compatible_node(NULL, NULL, compatible);
++
++	if (!np || !of_device_is_available(np))
++		return -ENODEV;
++
++	dev = bus_find_device(&platform_bus_type, NULL, np, primary16);
++	*target = dev ? to_platform_device(dev) : NULL;
++	return *target ? 0 : -EPROBE_DEFER;
++}
+--- a/pcm.h
++++ b/pcm.h
+@@ -74 +74 @@
+-	if (!dev->of_node)
++	if (!dev->of_node || dev_of_node_reused(dev))

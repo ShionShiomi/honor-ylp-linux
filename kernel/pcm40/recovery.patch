@@ -1,0 +1,134 @@
+--- a/play.c
++++ b/play.c
+@@ -66 +66,2 @@
+-	const char *step;
++	const char *step, *supply;
++	int supply_rc, control_rc;
+--- a/sequence.h
++++ b/sequence.h
+@@ -44,0 +45,17 @@
++/* A single writer per pair. Read the diagnosis only after joining the worker. */
++static int read_supply(int *temp, int *uv)
++{
++	int rc = get_temp(temp);
++	const char *property = "temp";
++
++	if (!rc) {
++		property = "voltage_now";
++		rc = get_uv(uv);
++	}
++	if (rc) {
++		state.supply = property;
++		state.supply_rc = rc;
++	}
++	return rc;
++}
++
+@@ -53,4 +70 @@
+-	rc = get_temp(&m->temp);
+-
+-	if (!rc)
+-		rc = get_uv(&m->uv);
++	rc = read_supply(&m->temp, &m->uv);
+@@ -78,2 +92 @@
+-		TRY(get_temp(&temp));
+-		TRY(get_uv(&uv));
++		TRY(read_supply(&temp, &uv));
+@@ -625 +638 @@
+-static void stop16(int reason)
++static int stop16(int reason)
+@@ -628 +641 @@
+-	int i, rc;
++	int i, rc, late_supply = 0;
+@@ -681 +694,3 @@
+-		if (mid30.rc != reason)
++		if (!reason)
++			late_supply = mid30.rc;
++		else if (mid30.rc != reason)
+@@ -734 +749,2 @@
+-}
++	return reason ?: late_supply;
++}
+--- a/pcm.h
++++ b/pcm.h
+@@ -14,0 +15,12 @@
++/* Only playback36 owns this guard. Never set armed or retry hardware here. */
++static bool restart_pending;
++
++static bool supply_restart(int rc)
++{
++	return !restart_pending && rc == -EREMOTEIO && state.supply_rc == rc &&
++	       state.ready && !state.cleanup && !state.lost &&
++	       state.closed == state.touched && (!state.touched || state.closed == 63) &&
++	       !state.control_rc && !scan_status && !jobs28[0].rc && !jobs28[1].rc &&
++	       !wr37.status && wr37.sent == wr37.returned &&
++	       !wr37.slot[0].busy && !wr37.slot[1].busy;
++}
+@@ -201 +213 @@
+-		if (protection)
++		if (protection && !rc)
+@@ -249,3 +261,6 @@
+-	rc=start16();
+-	if (!rc)
+-		rc=serve36(sub);
++	scan_status = jobs28[0].rc = jobs28[1].rc = 0;
++	rc = start16();
++	if (!rc) {
++		state.step = "serve";
++		rc = serve36(sub);
++	}
+@@ -260 +275 @@
+-	stop16(rc);
++	rc = stop16(rc);
+@@ -276,3 +291,20 @@
+-		pr_err("YLP playback stopped rc=%d cleanup=%d closed=%x\n",rc,state.cleanup,state.closed);
+-		WRITE_ONCE(fault36,true);
+-		WRITE_ONCE(armed36,0);
++		bool reopen = supply_restart(rc);
++
++		if (reopen) {
++			restart_pending = true;
++		} else {
++			WRITE_ONCE(fault36, true);
++			WRITE_ONCE(armed36, 0);
++		}
++		pr_err("YLP playback stopped rc=%d cleanup=%d closed=%x step=%s period=%d supply=%s/%d control=%d scan=%d bus=%d,%d ready=%d lost=%d reopen=%d\n",
++		       rc, state.cleanup, state.closed, state.step, state.period,
++		       state.supply ?: "none", state.supply_rc, state.control_rc, scan_status,
++		       jobs28[0].rc, jobs28[1].rc, state.ready, state.lost, reopen);
++		spin_lock_irq(&state.lock);
++		if (wr37.status || state.lost)
++			pr_err("A40 WR rc=%d sent=%u done=%u op=%x token=%x data=%x metadata=%x\n",
++			       wr37.status, wr37.sent, wr37.returned, wr37.failed_op,
++			       wr37.failed_token, wr37.data_status, wr37.metadata_status);
++		spin_unlock_irq(&state.lock);
++	} else if (wr37.returned) {
++		restart_pending = false;
+--- a/data38.h
++++ b/data38.h
+@@ -21,0 +22 @@
++	u32 failed_token, failed_op, data_status, metadata_status;
+@@ -61 +62,11 @@
+-	if (rc && !wr37.status)
++	if (rc && !wr37.status) {
++		wr37.failed_token = h->token;
++		wr37.failed_op = h->opcode;
++		if (rc == -EREMOTEIO) {
++			if (h->opcode == GPR_BASIC_RSP_RESULT)
++				wr37.data_status = get_unaligned_le32(p + 4);
++			else {
++				wr37.data_status = get_unaligned_le32(p + 12);
++				wr37.metadata_status = get_unaligned_le32(p + 28);
++			}
++		}
+@@ -62,0 +74 @@
++	}
+--- a/wire.h
++++ b/wire.h
+@@ -169,0 +170,2 @@
++	if (ret && !s->control_rc)
++		s->control_rc = ret;
+@@ -171 +173,2 @@
+-		pr_err("A40 gpr op=%x dst=%x token=%u rc=%d\n", cmd, dst, s->token, ret);
++		pr_err("A40 gpr op=%x dst=%x token=%u rc=%d rsp=%x\n",
++		       cmd, dst, s->token, ret, s->response);
