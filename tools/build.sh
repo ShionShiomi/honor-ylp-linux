@@ -8,18 +8,25 @@ src=$(realpath "$1")
 out=$(realpath -m "$2")
 case "$3" in check|full) ;; *) exit 2 ;; esac
 (cd "$src" && sha256sum --strict --quiet -c "$root/kernel/files.sha256")
+if [[ $src == "$out" || ( -L $out/source && ! $out/source -ef $src ) ]]; then
+    echo "Use a separate output directory for this Linux tree" >&2
+    exit 2
+fi
 mkdir -p "$out"
+tmp=$(mktemp -d "$out/.preview.XXXXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
 export KBUILD_BUILD_USER=ylp KBUILD_BUILD_HOST=preview KBUILD_BUILD_VERSION=1
 export KBUILD_BUILD_TIMESTAMP='2026-12-15 00:00:00 UTC'
-export LD_LIBRARY_PATH=$(pkg-config --variable=libdir libcrypto)
+LD_LIBRARY_PATH=$(pkg-config --variable=libdir libcrypto)
+export LD_LIBRARY_PATH
 args=(-C "$src" O="$out" ARCH=arm64 LLVM=1 CC="$TARGET_CLANG" HOSTCC=cc LOCALVERSION= -j"$(nproc)")
-cp "$root/kernel/preview.config" "$out/.config"
+cp "$root/kernel/preview.config" "$tmp/.config"
 trace=n
 stats=n
 case "${YLP_TRACE:-0}" in
   0) ;;
-  stats) stats=y; "$src/scripts/config" --file "$out/.config" -e YLP_SLEEP_DIAGNOSTICS ;;
-  1) trace=y; stats=y; "$src/scripts/config" --file "$out/.config" -e YLP_SLEEP_TRACE ;;
+  stats) stats=y; "$src/scripts/config" --file "$tmp/.config" -e YLP_SLEEP_DIAGNOSTICS ;;
+  1) trace=y; stats=y; "$src/scripts/config" --file "$tmp/.config" -e YLP_SLEEP_TRACE ;;
   *) echo "YLP_TRACE must be 0, stats or 1" >&2; exit 2 ;;
 esac
 case "${YLP_JOINT:-0}" in
@@ -27,7 +34,7 @@ case "${YLP_JOINT:-0}" in
   1)
     : "${YLP_USB:=otg}"
     [[ $YLP_USB == otg ]] || { echo "YLP_JOINT=1 requires OTG" >&2; exit 2; }
-    "$src/scripts/kconfig/merge_config.sh" -m -O "$out" "$out/.config" "$root/kernel/joint.config"
+    "$src/scripts/kconfig/merge_config.sh" -m -O "$tmp" "$tmp/.config" "$root/kernel/joint.config"
     ;;
   *) echo "YLP_JOINT must be 0 or 1" >&2; exit 2 ;;
 esac
@@ -36,7 +43,7 @@ extra=()
 case "${YLP_USB:-peripheral}" in
   peripheral) ;;
   otg)
-    "$src/scripts/config" --file "$out/.config" -d USB_DWC3_GADGET -e USB_DWC3_DUAL_ROLE \
+    "$src/scripts/config" --file "$tmp/.config" -d USB_DWC3_GADGET -e USB_DWC3_DUAL_ROLE \
         -e USB_XHCI_HCD -e USB_XHCI_PLATFORM -d USB_XHCI_PCI -e USB_HID -e HID_GENERIC -e USB_STORAGE -e USB_UAS
     usb=(USB_DWC3_DUAL_ROLE USB_XHCI_HCD USB_XHCI_PLATFORM USB_HID HID_GENERIC
          USB_STORAGE USB_UAS BLK_DEV_SD USB_CONFIGFS_NCM USB_CONFIGFS_ACM PHY_QCOM_QMP_COMBO)
@@ -47,7 +54,7 @@ case "${YLP_USB:-peripheral}" in
 esac
 if [[ ${YLP_WAYDROID:-0} == 1 ]]; then
     make "${args[@]}" rustavailable
-    "$src/scripts/kconfig/merge_config.sh" -m -O "$out" "$out/.config" "$root/kernel/waydroid.config"
+    "$src/scripts/kconfig/merge_config.sh" -m -O "$tmp" "$tmp/.config" "$root/kernel/waydroid.config"
     extra+=(drivers/android/ drivers/block/loop.o fs/fuse/ net/bridge/ net/netfilter/ net/ipv4/netfilter/ kernel/sched/psi.o)
     extra+=(drivers/dma-buf/)
     usb+=(DMABUF_HEAPS DMABUF_HEAPS_SYSTEM)
@@ -59,17 +66,22 @@ case "${YLP_FILESYSTEMS:-0}" in
   0) ;;
   1)
     fragment="$root/kernel/filesystems.config"
-    cp "$out/.config" "$out/before-filesystems.config"
-    "$src/scripts/kconfig/merge_config.sh" -m -O "$out" "$out/.config" "$fragment"
+    cp "$tmp/.config" "$tmp/before-filesystems.config"
+    "$src/scripts/kconfig/merge_config.sh" -m -O "$tmp" "$tmp/.config" "$fragment"
     extra+=(block/partitions/msdos.o fs/{fat,ext4,exfat,ntfs3,btrfs,xfs,f2fs,erofs,squashfs,isofs,udf,nls,nfs,nfs_common,smb/common,smb/client,lockd,netfs}/
             net/{sunrpc,dns_resolver}/ crypto/ lib/crypto/)
     ;;
   *) echo "YLP_FILESYSTEMS must be 0 or 1" >&2; exit 2 ;;
 esac
+# Kconfig resolves the requested options. Keep its previous result only if
+# neither the requested fragments nor the effective configuration changed.
+if ! cmp -s "$tmp/.config" "$out/.ylp-input" || ! cmp -s "$out/.config" "$out/.ylp-effective"; then
+    cp "$tmp/.config" "$out/.config"
+fi
 make "${args[@]}" olddefconfig
 if [[ ${YLP_FILESYSTEMS:-0} == 1 ]]; then
     diff -u <(grep -E '^(# )?CONFIG_' "$fragment" | sort) <(grep -Fxf "$fragment" "$out/.config" | sort)
-    if grep -Fxvf "$out/.config" <(grep '=m$' "$out/before-filesystems.config"); then
+    if grep -Fxvf "$out/.config" <(grep '=m$' "$tmp/before-filesystems.config"); then
         echo "Existing module selection changed" >&2
         exit 1
     fi
@@ -126,6 +138,8 @@ if [[ ${YLP_JOINT:-0} == 1 ]]; then
     dtc -@ -I dts -O dtb -o "$out/ylp-mic-array.dtbo" \
         "$src/arch/arm64/boot/dts/qcom/kaanapali-honor-ylp-w00-mic-array.dtso"
 fi
+install -C -m 0644 "$tmp/.config" "$out/.ylp-input"
+install -C -m 0644 "$out/.config" "$out/.ylp-effective"
 dtb=qcom/kaanapali-honor-ylp-w00.dtb
 objects=(
     net/ipv4/inet_diag.o net/ipv4/udp_diag.o net/sched/sch_ingress.o net/sched/cls_bpf.o net/sched/act_bpf.o
@@ -203,19 +217,22 @@ objects=(
     drivers/input/keyboard/ylp-pogo-relay/relay.o
 )
 make "${args[@]}" "$dtb" "${objects[@]}" "${extra[@]}"
-"$root/tools/check-dtb.sh" "$src" "$out/arch/arm64/boot/dts/$dtb"
+YLP_USB="${YLP_USB:-peripheral}" "$root/tools/check-dtb.sh" "$src" "$out/arch/arm64/boot/dts/$dtb"
 if [[ $3 == full ]]; then
     make "${args[@]}" Image modules
     relay="$out/relay"
     mkdir -p "$relay"
-    cp "$src"/drivers/input/keyboard/ylp-pogo-relay/{relay.c,serial.c,rx.h} "$src/lib/crc/crc-itu-t.c" "$relay/"
+    # Identical input files must keep their timestamps across full builds.
+    install -C -m 0644 "$src"/drivers/input/keyboard/ylp-pogo-relay/{relay.c,serial.c,rx.h} \
+        "$src/lib/crc/crc-itu-t.c" "$relay/"
     if grep -qx CONFIG_CRC_ITU_T=m "$out/.config"; then
-        printf "%s\n" "obj-m := ylp-oem.o" "ylp-oem-y := serial.o relay.o" > "$relay/Makefile"
+        printf "%s\n" "obj-m := ylp-oem.o" "ylp-oem-y := serial.o relay.o" > "$tmp/Makefile"
     else
-        printf "%s\n" "obj-m := crc-itu-t.o ylp-oem.o" "ylp-oem-y := serial.o relay.o" > "$relay/Makefile"
+        printf "%s\n" "obj-m := crc-itu-t.o ylp-oem.o" "ylp-oem-y := serial.o relay.o" > "$tmp/Makefile"
     fi
+    install -C -m 0644 "$tmp/Makefile" "$relay/Makefile"
     make "${args[@]}" M="$relay" modules
     if grep -qx CONFIG_CRC_ITU_T=m "$out/.config"; then
-        cp "$out/lib/crc/crc-itu-t.ko" "$relay/"
+        install -C -m 0644 "$out/lib/crc/crc-itu-t.ko" "$relay/"
     fi
 fi

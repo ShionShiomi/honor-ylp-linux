@@ -1,4 +1,4 @@
-# Host build and replay tools. The target is aarch64-linux.
+# Native AArch64 or x86-64 build host, always targeting ARM64 Linux.
 let
   revision = "c555305170f8bdcc9d420912c04cdf3d6d61d08c";
   source = builtins.fetchTarball {
@@ -19,6 +19,7 @@ in pkgs.mkShell {
     perl which file
   ] ++ pkgs.lib.optionals rust [ rustc-unwrapped rust-bindgen-unwrapped rustfmt ];
   RUST_LIB_SRC = pkgs.lib.optionalString rust pkgs.rustPlatform.rustLibSrc;
+  LIBCLANG_PATH = pkgs.lib.optionalString rust "${llvm.libclang.lib}/lib";
   TARGET_CLANG = "${llvm.clang-unwrapped}/bin/clang";
   LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.openssl pkgs.elfutils ];
 }

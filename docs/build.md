@@ -2,7 +2,9 @@
 
 [Getting started](getting-started.md) · [Overview](../README.md) · [Boot and partition formats](boot-layout.md) · [Source revisions](sources.md) · [Hardware scope](hardware.md)
 
-Use an x86-64 Linux host with Git and Nix. No tablet or proprietary
+For a persistent kernel workspace, see [Build on a tablet](tablet-build.md)
+or [平板本地构建与增量更新](tablet-build.zh-CN.md). The following manual
+kernel steps work on AArch64 and x86-64 Linux with Git and Nix. No tablet or proprietary
 firmware is needed. The [shell](../shell.nix) pins Nixpkgs and LLVM 21.
 Run from the repository root. Keep the same shell for the kernel commands.
 
@@ -48,7 +50,10 @@ files. They cover Pogo events and the [NixOS helpers](integration.md).
 They do not load drivers or communicate with a tablet.
 
 [The build script](../tools/build.sh) verifies the digests again and
-replaces the **output** `.config` with the [preview configuration](../kernel/preview.config).
+resolves the [preview configuration](../kernel/preview.config) and selected
+fragments. Repeat with the same source and output paths for incremental
+builds. Unchanged configuration and relay inputs retain their timestamps.
+Do not edit the generated `.config` directly.
 Use a dedicated output directory. It checks the selected options, compiles
 67 objects and builds the base DTB. [The DT check](../tools/check-dtb.sh)
 resolves the supply phandles and PMIC temperature channel in the base tree

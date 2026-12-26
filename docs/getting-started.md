@@ -19,7 +19,9 @@ for the working device's integrated assets.
 
 ## 2. Get the source
 
-On x86-64 Linux with Git and Nix:
+On AArch64 or x86-64 Linux with Git and Nix, see the
+[tablet build and incremental update guide](tablet-build.md) for a
+persistent kernel workspace. To get the public checkout:
 
 ```sh
 git clone https://github.com/ydog0654/honor-ylp-linux.git
@@ -62,6 +64,6 @@ include the tested conditions. See [Contributing](../CONTRIBUTING.md).
 ## 中文快速开始
 
 1. 本仓面向 YLP-W00 VB，是源码预览，不是刷机包。先看[硬件状态](hardware.md)与[启动链、分区、镜像格式](boot-layout.zh-CN.md)。
-2. 在安装 Git 和 Nix 的 x86-64 Linux 主机上执行上面的 clone 命令。在仓库根目录按[构建指南](build.md)重放固定上游源码、校验摘要、运行离线检查，再按需要进行完整链接。U-Boot 使用[独立构建指南](../u-boot/README.md)。
+2. 在安装 Git 和 Nix 的 ARM64 平板或 x86-64 Linux 主机上执行上面的 clone 命令。按[平板本地构建与增量更新](tablet-build.zh-CN.md)复用工作目录，或按[构建指南](build.md)逐步检查源码和可选配置。U-Boot 使用[独立构建指南](../u-boot/README.md)。
 3. 公开构建得到裸内核、模块、预览设备树、U-Boot ELF，以及可选最小 NixOS 第二阶段 ext4 根盘。它们不是能直接刷入设备的整机镜像。完整部署需要另外配对的引导封装、早期用户态、组合设备树和依法取得的板级输入。 见[完整构建依赖清单](full-build.zh-CN.md)。
 4. 改动或报告问题时记录源码版本、配置、树变体和真实测试范围，区分离线验证与集成实机结果。详见[贡献指南](../CONTRIBUTING.md#中文)，版本变化见[更新记录](../CHANGELOG.md)。

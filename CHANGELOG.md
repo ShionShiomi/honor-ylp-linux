@@ -8,6 +8,11 @@ results are identified separately in the hardware document.
 
 ## Unreleased
 
+- Add a [persistent kernel workspace](docs/tablet-build.md) for native
+  AArch64 and x86-64 cross builds. Reuse unchanged Kbuild and Pogo inputs,
+  verify the public outputs and pass the joint profile's OTG selection to
+  the device tree checks.
+
 - Use one kernel source tree for normal use, sleep statistics and full
   tracing. Keep suspend results and recovery checks in all three builds.
 - Start T174 input after the display manager and SSH, independently of

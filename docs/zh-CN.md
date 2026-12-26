@@ -8,6 +8,14 @@
 
 **本仓不提供可直接刷入的镜像。** 实机日用系统采用另外集成的引导封装、组合设备树、第一阶段早期用户态、固件、校准及完整桌面环境。公开基础设备树保留继承的帧缓冲，默认关闭原生显示、PCIe0 和 ADSP。请勿把公开构建产物直接替换实机启动文件。
 
+## 平板本地编译
+
+首次使用请按[平板本地构建和增量更新](tablet-build.zh-CN.md)准备源码。之后在平板终端执行下列命令即可复用编译缓存，生成并校验预览 Image、DTB 和模块。按 `PASS full` 后的路径取文件。
+
+```sh
+cd "$HOME/honor-ylp-linux" && tools/preview.sh "$HOME/ylp-preview" full
+```
+
 ## 当前功能概览
 
 [GNOME 亮度模块](../nixos/desktop/brightness.nix)默认启用 Medium 内容自适应背光（CABL），可用 `services.ylp-cabl.enable = false;` 关闭。集成系统在 165 Hz、亮度请求 1052/4095 的静态桌面实测整机节电 0.350 W（7.65%），机主未发现画面异常。收益随内容和亮度变化。最小预览系统不加载该桌面模块。

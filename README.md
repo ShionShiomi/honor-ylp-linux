@@ -15,6 +15,11 @@ and personal desktop. There is no flashable image. Keep the base DTB off
 a working tablet. See [boot and partition formats](docs/boot-layout.md)
 for the integrated system and how the artifacts relate to one another.
 
+**Building on an ARM64 tablet?** Follow the [native build and incremental
+update guide](docs/tablet-build.md) or [中文平板构建说明](docs/tablet-build.zh-CN.md).
+The default preview uses the same pinned tools and Kbuild targets on
+AArch64 and x86-64 Linux.
+
 ## Current hardware status (2026-12-26)
 
 The [latest integrated build](docs/hardware.md#december-26-daily-build)
