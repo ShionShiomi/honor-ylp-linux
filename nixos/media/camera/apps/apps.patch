@@ -618,10 +618,10 @@ index 35e0664..5a4d8b1 100644
  		 * If conversion is needed, push the buffer to the converter
 diff --git b/src/libcamera/pipeline/simple/ylp_session.h b/src/libcamera/pipeline/simple/ylp_session.h
 new file mode 100644
-index 0000000..64c001c
+index 0000000..3d67aea
 --- /dev/null
 +++ b/src/libcamera/pipeline/simple/ylp_session.h
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,160 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +#pragma once
 +
@@ -664,9 +664,11 @@ index 0000000..64c001c
 +					  "ActiveChanged", changed, this);
 +		if (ret < 0)
 +			return ret;
-+		ret = sd_bus_match_signal(bus_, nullptr, "org.freedesktop.DBus",
-+					  "/org/freedesktop/DBus", "org.freedesktop.DBus",
-+					  "NameOwnerChanged", ownerChanged, this);
++		/* Let the broker discard unrelated name changes before waking us. */
++		std::string rule = std::string("type='signal',sender='org.freedesktop.DBus',"
++					       "path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',"
++					       "member='NameOwnerChanged',arg0='") + service + "'";
++		ret = sd_bus_add_match(bus_, nullptr, rule.c_str(), ownerChanged, this);
 +		if (ret < 0)
 +			return ret;
 +
@@ -675,25 +677,31 @@ index 0000000..64c001c
 +			return fd;
 +		notifier_ = std::make_unique<EventNotifier>(fd, EventNotifier::Read);
 +		notifier_->activated.connect(this, &YlpSession::dispatch);
-+		if (!unlocked())
-+			return -EACCES;
-+		/* Synchronous calls can leave a notification in the local queue. */
-+		drain();
-+		return lost_ || (dirty_ && !unlocked()) ? -EACCES : 0;
++		return unlocked() ? 0 : -EACCES;
 +	}
 +
 +	bool unlocked()
 +	{
 +		if (!bus_ || lost_)
 +			return false;
-+		sd_bus_message *reply = nullptr;
 +		int active = 1;
-+		int ret = sd_bus_call_method(bus_, owner_.c_str(), path, service,
-+					     "GetActive", nullptr, &reply, "");
-+		if (ret >= 0)
-+			ret = sd_bus_message_read(reply, "b", &active);
-+		sd_bus_message_unref(reply);
-+		return ret > 0 && !active && sameOwner(false);
++		do {
++			dirty_ = false;
++			sd_bus_message *reply = nullptr;
++			int ret = sd_bus_call_method(bus_, owner_.c_str(), path, service,
++						     "GetActive", nullptr, &reply, "");
++			if (ret >= 0)
++				ret = sd_bus_message_read(reply, "b", &active);
++			sd_bus_message_unref(reply);
++			bool valid = ret > 0 && sameOwner(false);
++			/* A synchronous call can consume the last readable byte and
++			 * leave a newer ActiveChanged in sd-bus's queue. Reconcile
++			 * that change before publishing the queried state. */
++			drain();
++			if (!valid || lost_)
++				return false;
++		} while (dirty_);
++		return !active;
 +	}
 +
 +	void close()
@@ -760,7 +768,6 @@ index 0000000..64c001c
 +		drain();
 +		if (!dirty_ && !lost_)
 +			return;
-+		dirty_ = false;
 +		bool active = !unlocked();
 +		if (lost_)
 +			notifier_->setEnabled(false);

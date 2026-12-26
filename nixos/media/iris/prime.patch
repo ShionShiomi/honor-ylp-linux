@@ -1,0 +1,209 @@
+--- a/libavcodec/v4l2_buffers.h
++++ b/libavcodec/v4l2_buffers.h
+@@ -67,4 +67,5 @@
+     _Atomic enum V4L2Buffer_status status;
+     struct IrisPool *iris_pool;
++    struct AVDRMFrameDescriptor *iris_prime; /* one export per CAPTURE slot */
+
+ } V4L2Buffer;
+--- a/libavcodec/v4l2_context.h
++++ b/libavcodec/v4l2_context.h
+@@ -72,4 +72,5 @@
+     int width, height;
+     unsigned crop_left, crop_top;
++    AVBufferRef *iris_frames; /* format and geometry of this CAPTURE generation */
+     AVRational sample_aspect_ratio;
+
+--- a/libavcodec/v4l2_buffers.c
++++ b/libavcodec/v4l2_buffers.c
+@@ -343,7 +343,11 @@
+ static void iris_release_prime(void *opaque, uint8_t *data)
+ {
+-    AVDRMFrameDescriptor *desc = (AVDRMFrameDescriptor *)data;
+-    close(desc->objects[0].fd);
+-    av_free(desc);
++    V4L2Buffer *buf = opaque;
++
++    if (!buf->iris_pool) {
++        AVDRMFrameDescriptor *desc = (AVDRMFrameDescriptor *)data;
++        close(desc->objects[0].fd);
++        av_free(desc);
++    }
+     v4l2_free_buffer(opaque, NULL);
+ }
+@@ -373,14 +377,26 @@
+         return AVERROR_INVALIDDATA;
+
+-    desc = av_mallocz(sizeof(*desc));
+-    if (!desc)
+-        return AVERROR(ENOMEM);
+-    if (ioctl(buf_to_m2mctx(buf)->fd, VIDIOC_EXPBUF, &exp) < 0) {
+-        int ret = AVERROR(errno);
+-        av_free(desc);
+-        return ret;
++    /* DQBUF grants exclusive access until the last AVBufferRef puts this
++     * slot back. Its allocation is stable, but data_offset can vary. */
++    desc = buf->iris_prime;
++    if (!desc) {
++        desc = av_mallocz(sizeof(*desc));
++        if (!desc)
++            return AVERROR(ENOMEM);
++        if (ioctl(buf_to_m2mctx(buf)->fd, VIDIOC_EXPBUF, &exp) < 0) {
++            int ret = AVERROR(errno);
++            av_free(desc);
++            return ret;
++        }
++        desc->objects[0].fd = exp.fd;
++        if (buf->iris_pool)
++            buf->iris_prime = desc;
++    }
++    if (buf->context->iris_frames) {
++        frame->hw_frames_ctx = av_buffer_ref(buf->context->iris_frames);
++        if (!frame->hw_frames_ctx)
++            return AVERROR(ENOMEM);
+     }
+     desc->nb_objects = desc->nb_layers = 1;
+-    desc->objects[0].fd = exp.fd;
+     desc->objects[0].size = size;
+     desc->objects[0].format_modifier = DRM_FORMAT_MOD_LINEAR;
+@@ -394,6 +410,9 @@
+                                      iris_release_prime, buf, AV_BUFFER_FLAG_READONLY);
+     if (!frame->buf[0]) {
+-        close(exp.fd);
+-        av_free(desc);
++        av_buffer_unref(&frame->hw_frames_ctx);
++        if (!buf->iris_pool) {
++            close(desc->objects[0].fd);
++            av_free(desc);
++        }
+         return AVERROR(ENOMEM);
+     }
+--- a/libavcodec/v4l2_context.c
++++ b/libavcodec/v4l2_context.c
+@@ -28,4 +28,7 @@
+ #include <fcntl.h>
+ #include <poll.h>
++#include "config.h"
++#include "libavutil/hwcontext.h"
++#include "libavutil/hwcontext_drm.h"
+ #include "libavutil/macros.h"
+ #include "libavutil/mem.h"
+@@ -288,4 +291,24 @@
+ } IrisPool;
+
++static void iris_drop_export(V4L2Buffer *buf)
++{
++    if (buf->iris_prime) {
++        close(buf->iris_prime->objects[0].fd);
++        av_freep(&buf->iris_prime);
++    }
++}
++
++/* Under pool->lock. A payload-bearing LAST still needs its descriptor.
++ * Detached readers own just their exports until the final frame unref. */
++static void iris_retire(IrisPool *pool, V4L2Buffer *pending)
++{
++    pool->active = NULL;
++    for (unsigned i = 0; i < pool->count; i++) {
++        V4L2Buffer *buf = &pool->buffers[i];
++        if (buf != pending && buf->status != V4L2BUF_RET_USER)
++            iris_drop_export(buf);
++    }
++}
++
+ /* A consumer can return a frame on another thread. Serialize DQBUF
+  * against QBUF's writeback into the very same V4L2Buffer, never poll. */
+@@ -302,5 +325,6 @@
+         ret = AVERROR(errno);
+     else if (pool && (buf->flags & V4L2_BUF_FLAG_LAST))
+-        pool->active = NULL;
++        iris_retire(pool, buf->m.planes[0].bytesused && !(buf->flags & V4L2_BUF_FLAG_ERROR)
++                           ? &pool->buffers[buf->index] : NULL);
+     if (pool)
+         ff_mutex_unlock(&pool->lock);
+@@ -545,4 +569,32 @@
+ }
+
++/* Describe the external allocation for importers such as mpv. No second
++ * allocation pool or DRM node is needed; V4L2 owns the backing storage. */
++static int iris_init_frames(V4L2Context *ctx)
++{
++    AVBufferRef *dev = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_DRM);
++    AVHWFramesContext *frames;
++    int ret;
++
++    if (!dev)
++        return AVERROR(ENOMEM);
++    ((AVDRMDeviceContext *)((AVHWDeviceContext *)dev->data)->hwctx)->fd = -1;
++    ret = av_hwdevice_ctx_init(dev);
++    if (ret >= 0)
++        ctx->iris_frames = av_hwframe_ctx_alloc(dev);
++    av_buffer_unref(&dev);
++    if (ret < 0)
++        return ret;
++    if (!ctx->iris_frames)
++        return AVERROR(ENOMEM);
++
++    frames = (AVHWFramesContext *)ctx->iris_frames->data;
++    frames->format = AV_PIX_FMT_DRM_PRIME;
++    frames->sw_format = ctx->av_pix_fmt;
++    frames->width = ctx->width;
++    frames->height = ctx->height;
++    return av_hwframe_ctx_init(ctx->iris_frames);
++}
++
+ static int iris_create_pool(V4L2Context *ctx)
+ {
+@@ -562,4 +614,6 @@
+     for (unsigned i = 0; i < pool->count; i++)
+         pool->buffers[i].iris_pool = pool;
++    if (CONFIG_LIBDRM && logger(ctx)->pix_fmt == AV_PIX_FMT_DRM_PRIME)
++        return iris_init_frames(ctx);
+     return 0;
+ }
+@@ -570,5 +624,5 @@
+     if (pool) {
+         ff_mutex_lock(&pool->lock);
+-        pool->active = NULL;
++        iris_retire(pool, NULL);
+         ff_mutex_unlock(&pool->lock);
+     }
+@@ -587,4 +641,6 @@
+         }
+     }
++    if (buf->status != V4L2BUF_IN_DRIVER)
++        iris_drop_export(buf);
+     ff_mutex_unlock(&pool->lock);
+     av_refstruct_unref(&pool);
+@@ -602,4 +658,5 @@
+     if (pool) {
+         iris_detach_pool(ctx);
++        av_buffer_unref(&ctx->iris_frames);
+         ctx->buffers = NULL;
+         av_refstruct_unref(&pool);
+--- a/libavcodec/v4l2_m2m_dec.c
++++ b/libavcodec/v4l2_m2m_dec.c
+@@ -32,4 +32,6 @@
+ #include "libavcodec/avcodec.h"
+ #include "codec_internal.h"
++#include "config.h"
++#include "hwconfig.h"
+ #include "libavcodec/decode.h"
+
+@@ -384,4 +386,9 @@
+ };
+
++static const AVCodecHWConfigInternal *const iris_hw_configs[] = {
++    HW_CONFIG_INTERNAL(DRM_PRIME),
++    NULL
++};
++
+ #define M2MDEC_CLASS(NAME) \
+     static const AVClass v4l2_m2m_ ## NAME ## _dec_class = { \
+@@ -409,4 +416,6 @@
+         .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE | \
+                           FF_CODEC_CAP_INIT_CLEANUP, \
++        .hw_configs = CONFIG_LIBDRM && (CODEC == AV_CODEC_ID_H264 || CODEC == AV_CODEC_ID_HEVC || \
++                       CODEC == AV_CODEC_ID_VP9 || CODEC == AV_CODEC_ID_AV1) ? iris_hw_configs : NULL, \
+         .p.wrapper_name = "v4l2m2m", \
+     }

@@ -50,10 +50,15 @@ if [ ! -d "$g" ]; then
     ln -s "$ncm" "$cfg/ncm.debug"
 fi
 # Never adopt or bind a partial/modified configuration.
-[ "$(cat "$g/idVendor")" = 0x1d6b ] && [ "$(cat "$g/idProduct")" = 0x0104 ] &&
+# configfs formats numeric attributes as one LF-terminated hex value.
+# Keep full reads for free-form strings and UDC ownership.
+check_number() {
+    IFS= read -r value < "$g/$1" && [ "$value" = "$2" ]
+}
+check_number idVendor 0x1d6b && check_number idProduct 0x0104 &&
     [ "$(cat "$g/$lang/product")" = YLP-W00 ] &&
-    [ "$(cat "$g/bDeviceClass")" = 0xef ] && [ "$(cat "$g/bDeviceSubClass")" = 0x02 ] &&
-    [ "$(cat "$g/bDeviceProtocol")" = 0x01 ] || fail 'unexpected descriptor'
+    check_number bDeviceClass 0xef && check_number bDeviceSubClass 0x02 &&
+    check_number bDeviceProtocol 0x01 || fail 'unexpected descriptor'
 set -- "$g"/configs/*
 [ "$#" = 1 ] && [ "$1" = "$cfg" ] || fail 'unexpected configuration'
 set -- "$g"/functions/*
@@ -77,13 +82,14 @@ case "$owner" in
     '') exit 75 ;;
     *) fail 'unexpected UDC owner' ;;
 esac
-net=$(cat "$ncm/ifname")
+IFS= read -r net < "$ncm/ifname"
 case "$net" in ''|*[!a-zA-Z0-9_.-]*) fail 'invalid interface' ;; esac
 [ -d "/sys/class/net/$net" ] || exit 75
 addrs=$(ip -4 addr show dev "$net")
-if ! echo "$addrs" | grep -q 'inet 192\.168\.7\.2/30 '; then
-    if echo "$addrs" | grep -q 'inet '; then fail 'unexpected IPv4 address'; fi
-    ip addr add 192.168.7.2/30 dev "$net"
-fi
-flags=$(cat "/sys/class/net/$net/flags")
+case "$addrs" in
+    *'inet 192.168.7.2/30 '*) ;;
+    *'inet '*) fail 'unexpected IPv4 address' ;;
+    *) ip addr add 192.168.7.2/30 dev "$net" ;;
+esac
+IFS= read -r flags < "/sys/class/net/$net/flags"
 if [ "$((flags & 1))" = 0 ]; then ip link set "$net" up; fi

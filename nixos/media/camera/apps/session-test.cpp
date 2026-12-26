@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // Run only via dbus-run-session, never on a desktop bus.
+#include <atomic>
 #include <cassert>
 #include <cstdio>
 #include <future>
@@ -15,9 +16,19 @@ using namespace libcamera;
 static constexpr char name[] = "org.gnome.ScreenSaver";
 static constexpr char path[] = "/org/gnome/ScreenSaver";
 
+static std::atomic_bool lockDuringQuery;
+
 static int getActive(sd_bus_message *message, void *data, sd_bus_error *)
 {
-	return sd_bus_reply_method_return(message, "b", *static_cast<int *>(data));
+	auto *active = static_cast<int *>(data);
+	int snapshot = *active;
+	if (lockDuringQuery.exchange(false)) {
+		/* A later lock supersedes the snapshot before the client gets its reply. */
+		*active = 1;
+		assert(sd_bus_emit_signal(sd_bus_message_get_bus(message), path, name,
+					  "ActiveChanged", "b", *active) >= 0);
+	}
+	return sd_bus_reply_method_return(message, "b", snapshot);
 }
 
 static int announce(sd_bus_message *message, void *data, sd_bus_error *)
@@ -89,6 +100,13 @@ int main()
 	assert(second.open() == -EACCES);
 	second.close();
 	change(true, false); // Stale unlock hint, GetActive still reports locked.
+	lockDuringQuery = true;
+	actual = -1;
+	assert(sd_bus_call_method(client, name, path, name, "Announce", nullptr,
+				  nullptr, "bb", 0, 0) >= 0);
+	while (actual == -1)
+		Thread::current()->eventDispatcher()->processEvents();
+	assert(actual == 1 && !lockDuringQuery);
 	change(false, false);
 	guard.close();
 	assert(!guard.unlocked());
@@ -102,5 +120,5 @@ int main()
 	assert(actual == 1 && !guard.unlocked());
 	guard.close();
 	sd_bus_close_unref(client);
-	puts("PASS session open/lock, locked open denied, stale hint, unlock, close, reopen and lost owner");
+	puts("PASS session open/lock, locked open denied, stale hint, lock during query, unlock, close, reopen and lost owner");
 }
