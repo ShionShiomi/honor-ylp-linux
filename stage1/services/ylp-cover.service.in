@@ -1,0 +1,14 @@
+[Unit]
+Description=Lock the active YLP desktop on keyboard cover close
+Requires=ylp-sensors.service
+After=ylp-sensors.service systemd-logind.service
+ConditionPathExists=/run/ylp-usb-handoff
+
+[Service]
+WorkingDirectory=/run/ylp/pogo
+UMask=0077
+Restart=no
+NoNewPrivileges=yes
+ExecStartPre=@SHA256SUM@ --quiet --strict -c cover.sha256
+Environment=YLP_SEAT_UID=@SEAT_UID@
+ExecStart=@PYTHON3@ -IBS /run/ylp/pogo/cover.py

@@ -1,0 +1,53 @@
+#!/bin/sh
+# Spawned once, as a child of the initramfs PID 1. The namespace contains
+# Dropbear, all of its sessions and the temporary configfs reconciler.
+set -eu
+PATH=/bin
+export PATH
+umask 077
+case ${1:-start} in
+    command)
+        case ${SSH_ORIGINAL_COMMAND:-status} in
+            status)
+                echo YLP_EARLY_DROPBEAR
+                cat /proc/uptime /proc/partitions /proc/mounts
+                for state in /sys/class/udc/*/state; do
+                    [ ! -r "$state" ] || cat "$state"
+                done
+                ;;
+            log) exec /bin/busybox dmesg ;;
+            *) echo 'expected status or log' >&2; exit 2 ;;
+        esac
+        exit 0
+        ;;
+    start)
+        # PID isolation only. Leave the network and mount namespaces intact.
+        exec /bin/busybox unshare -p -f /bin/usb-early supervise
+        ;;
+    supervise) [ "$$" = 1 ] || exit 1 ;;
+    *) exit 2 ;;
+esac
+daemon=
+while [ ! -e /run/ylp-usb-handoff ]; do
+    if /bin/ncm; then
+        net=$(cat /sys/kernel/config/usb_gadget/ylp/functions/ncm.debug/ifname)
+    else
+        rc=$?
+        [ "$rc" = 75 ] || exit "$rc"
+        sleep 1
+        continue
+    fi
+    if [ -n "$daemon" ]; then
+        kill -0 "$daemon" || exit 1
+    elif [ -s /root/.ssh/authorized_keys ]; then
+        # Host keys are generated at runtime in the RAM root.
+        /bin/dropbear -F -E -R -s -j -k -m -I 900 -l "$net" \
+            -p 192.168.7.2:22 -P /run/dropbear.pid -c '/bin/usb-early command' &
+        daemon=$!
+    fi
+    sleep 1
+done
+# The parent waits for unshare to return. The kernel reaps even active
+# connections on exit of the namespace init. No UDC or IP teardown.
+rm -f /run/dropbear.pid
+echo YLP_EARLY_DRAINED

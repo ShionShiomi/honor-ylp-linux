@@ -1,0 +1,118 @@
+#!/bin/sh
+# One snapshot. Never open a block device or cause a probe.
+set -eu
+export PATH=/bin LC_ALL=C
+[ "$#" = 0 ]
+cell=/sys/firmware/devicetree/base/chosen/honor,ufs-handoff
+[ "$(od -An -tx1 -v "$cell" | tr -d " \n")" = 00000001 ]
+decimal() { case "$1" in ''|*[!0-9]*) exit 1 ;; esac; }
+
+class=/sys/class/block
+parent=$(readlink -f /sys/bus/platform/devices/1d84000.ufs)
+case "$parent" in /sys/devices/*/1d84000.ufs) ;; *) exit 1 ;; esac
+[ "$(readlink -f "$parent/driver")" = /sys/bus/platform/drivers/ufshcd-qcom ]
+
+# Use the controller's SCSI topology, never sd order or WWID. Count names
+# and GUIDs globally, including devices outside this controller.
+luns=0 host= target= ids=
+for node in "$class"/*; do
+    if [ -f "$node/partition" ]; then
+        name= uuid= partn=
+        while IFS= read -r line; do
+            case "$line" in
+                PARTNAME=*) [ -z "$name" ]; name=${line#*=} ;;
+                PARTUUID=*) [ -z "$uuid" ]; uuid=${line#*=} ;;
+                PARTN=*) [ -z "$partn" ]; partn=${line#*=} ;;
+            esac
+        done <"$node/uevent"
+        case "$uuid" in
+            ''|*[!0-9a-fA-F-]*) ;;
+            *) ids="$ids $uuid" ;;
+        esac
+        if [ "$name" = userdata ]; then
+            [ -z "$target" ]
+            [ "$partn" = 65 ]
+            target=$node
+            wanted=$uuid
+        fi
+        continue
+    fi
+    path=$(readlink -f "$node")
+    case "$path" in "$parent"/*) ;; *) continue ;; esac
+    disk=${node##*/}
+    case "$disk" in sd[a-z]) ;; *) exit 1 ;; esac
+    scsi=$(readlink -f "$node/device")
+    hctl=${scsi##*/}
+    index=${hctl%%:*}
+    lun=${hctl##*:}
+    decimal "$index"
+    case "$lun" in [0-5]) ;; *) exit 1 ;; esac
+    [ "$hctl" = "$index:0:0:$lun" ]
+    [ "$scsi" = "$parent/host$index/target$index:0:0/$hctl" ]
+    [ "$path" = "$scsi/block/$disk" ]
+    [ "${host:-$index}" = "$index" ]
+    host=$index
+    bit=$((1 << lun))
+    [ $((luns & bit)) = 0 ]
+    luns=$((luns | bit))
+    if [ "$lun" = 0 ]; then
+        d0=$node
+        base=$path
+        read -r seq <"$d0/diskseq"
+        decimal "$seq"
+        [ "$seq" != 0 ]
+    fi
+done
+[ "$luns" = 63 ]
+[ "$target" = "${d0}65" ]
+[ "$(readlink -f "$target")" = "$base/${target##*/}" ]
+[ "$(cat "$target/partition")" = 65 ]
+wanted=$(printf %s "$wanted" | tr A-F a-f)
+printf '%s\n' "$wanted" | grep -Eq '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+digest=$(printf %s "$wanted" | sha256sum)
+[ "${digest%% *}" = "$(cat /etc/userdata.sha256)" ]
+ids=$(printf %s "$ids" | tr A-F a-f)
+matches=0
+for id in $ids; do
+    if [ "$id" = "$wanted" ]; then matches=$((matches+1)); fi
+done
+[ "$matches" = 1 ]
+
+# Kernel start/size use 512-byte sectors even on a 4 KiB logical disk.
+[ "$(cat "$d0/queue/logical_block_size")" = 4096 ]
+read -r start <"$target/start"
+read -r size <"$target/size"
+decimal "$start"
+decimal "$size"
+[ "$start $size" = "$(cat /etc/userdata.range)" ]
+dev=/dev/${target##*/}
+[ -b "$dev" ]
+[ ! -L "$dev" ]
+read -r number <"$target/dev"
+major=${number%:*}
+minor=${number#*:}
+decimal "$major"
+decimal "$minor"
+[ "$number" = "$major:$minor" ]
+[ "$(stat -c %t:%T "$dev")" = "$(printf '%x:%x' "$major" "$minor")" ]
+
+# No filesystem, mapped holder or swap user in this RAM boot.
+for node in "$d0" "$target"; do
+    [ -d "$node/holders" ]
+    set -- "$node"/holders/*
+    [ ! -e "$1" ]
+    [ ! -L "$1" ]
+done
+read -r whole <"$d0/dev"
+for table in /proc/self/mountinfo /proc/1/mountinfo; do
+    awk -v disk="$whole" -v part="$number" '
+        $3 == disk || $3 == part { exit 1 }
+        END { if (!NR) exit 1 }
+    ' "$table"
+done
+if [ -e /proc/swaps ]; then
+    awk 'END { exit (NR != 1 || $1 != "Filename") }' /proc/swaps
+fi
+[ "$(cat "$target/dev")" = "$number" ]
+[ "$(cat "$d0/diskseq")" = "$seq" ]
+printf '%s %s %s\n' "$dev" "$number" "$seq"

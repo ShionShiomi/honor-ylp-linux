@@ -1,0 +1,177 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Single-purpose PID 1. The boot volume and the installed profile must agree.
+export PATH=/bin LC_ALL=C
+umask 022
+mount -t devtmpfs devtmpfs /dev || exit 1
+if ( : <>/dev/console ) 2>/dev/null; then
+    exec </dev/console >/dev/console 2>&1
+else
+    exec </dev/null >/dev/null 2>&1
+fi
+log() {
+    echo "$*"
+    (printf '<5>%s\n' "$*" >/dev/kmsg) 2>/dev/null || :
+}
+stop() {
+    log "YLP_RAM $1"
+    while :; do sleep 3600; done
+}
+mount -t proc proc /proc && mount -t sysfs sysfs /sys &&
+    mount -t tmpfs -o mode=0755,nodev,nosuid tmpfs /run || stop early-mount
+mkdir -p /dev/pts /dev/shm
+mount -t devpts -o mode=620,ptmxmode=0666 devpts /dev/pts &&
+    mount -t tmpfs -o mode=1777,nodev,nosuid tmpfs /dev/shm || stop devpts
+ln -s /proc/self/fd /dev/fd
+for pair in stdin:0 stdout:1 stderr:2; do ln -s "/proc/self/fd/${pair#*:}" "/dev/${pair%:*}"; done
+/bin/usb-early &
+usb=$!
+top=$(cat /etc/ylp-system) || stop no-profile
+args=$(cat /proc/cmdline) || stop bootargs
+[ "$args" = "$(cat /etc/fs18-cmdline)" ] || stop wrong-bootargs
+case " $args " in *" ylp.kernel=$(uname -r) "*) ;; *) stop wrong-release ;; esac
+case " $args " in *" init=$top/init "*) ;; *) stop wrong-init ;; esac
+case " $args " in *" ylp.mode=rw ylp.generation=unified1 "*) ;; *) stop wrong-generation ;; esac
+# The selector checks the controller, all six LUNs, the unique GUID, the
+# extent and dev_t. Only retry discovery while partitions are appearing.
+log 'YLP_WAIT userdata'
+timeout=60
+until snapshot=$(/bin/select-userdata); do
+    [ "$timeout" -gt 0 ] || stop no-root
+    timeout=$((timeout - 1))
+    sleep 1
+done
+read -r dev number seq <<EOF
+$snapshot
+EOF
+[ -b "$dev" ] && [ -n "$number" ] && [ -n "$seq" ] || stop bad-snapshot
+fs=$(cat /etc/ylp-fs-uuid) || stop fs-uuid
+blocks=$(cat /etc/ylp-blocks) || stop missing-size
+# Keep the selection and ext4 identity gates ahead of all disk writes.
+# Byte offsets include the 1024-byte prefix before the primary superblock.
+field() {
+    value=$(od -An "-tu$2" "-j$1" "-N$2" "$dev") || return 1
+    set -- $value
+    [ "$#" -eq 1 ] || return 1
+    case "$1" in *[!0-9]*|"") return 1 ;; esac
+    echo "$1"
+}
+check_root() {
+    low=$(field 1028 4) || stop read-blocks
+    high=$(field 1360 4) || stop read-blocks-high
+    size_log=$(field 1048 4) || stop read-block-size
+    [ "$low" -eq "$blocks" ] && [ "$high" -eq 0 ] || stop block-count
+    [ "$size_log" -eq 2 ] || stop block-size
+    desc=$(blkid "$dev") || stop blkid
+    case "$desc" in *' LABEL="YLP-ROOTFS"'*) ;; *) stop label ;; esac
+    case "$desc" in *" UUID=\"$fs\""*) ;; *) stop uuid ;; esac
+    case "$desc" in *' TYPE="ext4"'*) ;; *) stop type ;; esac
+    state=$(field 1082 2) || stop read-state
+    compat=$(field 1116 4) || stop read-compat
+    incompat=$(field 1120 4) || stop read-incompat
+    recover=$(((incompat >> 2) & 1))
+    log "YLP_FS $1 blocks=$low state=$state recover=$recover"
+    [ "$state" -eq 1 ] || stop ext4-state
+    # No external journal device. The installed root has an internal journal.
+    journal=$(field 1248 4) || stop read-journal
+    external=$(field 1252 4) || stop read-journal-device
+    [ $((compat & 4)) -ne 0 ] && [ "$journal" -gt 0 ] &&
+        [ "$external" -eq 0 ] || stop journal-identity
+}
+verify_mount() {
+    awk -v n="$number" -v mode="$1" '
+        $5=="/newroot" {
+            count++
+            if ($3==n && $4=="/" && index("," $6 ",", "," mode ",") && / - ext4 /) ok++
+        }
+        END { exit !(count==1 && ok==1) }' /proc/self/mountinfo
+}
+verify_system() {
+    profile=/newroot/nix/var/nix/profiles
+    [ "$(readlink "$profile/system")" = system-1-link ] &&
+        [ "$(readlink "$profile/system-1-link")" = "$(cat /etc/ylp-g1)" ] &&
+        [ "$(readlink "$profile/ylp-phase1-daily-square")" = ylp-phase1-daily-square-1-link ] &&
+        [ "$(readlink "$profile/ylp-phase1-daily-square-1-link")" = "$top" ] &&
+        [ -f /newroot/etc/NIXOS ] && [ -x "/newroot$top/init" ] &&
+        [ -f "/newroot$top/init" ] &&
+        [ "$(readlink -f "/newroot$top/init")" = "/newroot$top/init" ] || return 1
+    for name in system-generators/systemd-gpt-auto-generator boot.mount boot.automount \
+                boot-efi.mount boot-efi.automount efi.mount efi.automount; do
+        case "$name" in */*) ;; *) name=system/$name ;; esac
+        [ "$(readlink "/newroot/usr/local/lib/systemd/$name")" = /dev/null ] || return 1
+    done
+    (cd /newroot && sha256sum -c /etc/ylp-root.sha256 >/dev/null)
+}
+reject() { umount /newroot || stop umount; stop "$1"; }
+# The sealed anchor is checked independently on both mounts.
+select_stage2() {
+    file=/newroot/nix/var/nix/profiles/ylp-stage2.current
+    [ -f "$file" ] && [ ! -L "$file" ] &&
+        [ "$(readlink -f "$file")" = "$file" ] &&
+        [ "$(stat -c '%u:%a' "$file")" = 0:644 ] &&
+        [ "$(stat -c '%s' "$file")" -le 256 ] || return 1
+    IFS=' ' read -r abi candidate expected extra < "$file" || return 1
+    [ "$abi" = "6fcc4344c8a837d93ffefda323830903e6757dde" ] && [ -z "$extra" ] || return 1
+    printf '%s\n' "$candidate" | grep -Eq '^/nix/store/[a-z0-9]{32}-nixos-system-ylp-w00-[A-Za-z0-9.+_-]+$' || return 1
+    init="/newroot$candidate/init"
+    [ -f "$init" ] && [ -x "$init" ] &&
+        [ "$(readlink -f "$init")" = "$init" ] &&
+        [ "$(stat -c '%u:%a' "$init")" = 0:555 ] &&
+        [ "$(sha256sum "$init")" = "$expected  $init" ] || return 1
+    printf '%s\n' "$candidate"
+}
+choose_stage2() {
+    select_stage2 || printf '%s\n' "$top"
+}
+check_root before
+/bin/slot-readonly s2-readonly >/run/slot.log 2>&1 || stop slot-readonly
+if [ "$recover" -eq 1 ]; then
+    # Linux ext4 may write the journal and recovered metadata even for MS_RDONLY.
+    # Reconfirm the same unmounted target immediately before allowing replay.
+    next=$(/bin/select-userdata) && [ "$next" = "$snapshot" ] || stop changed-before-replay
+    log "YLP_EXT4 replay requested"
+    mount -t ext4 -o ro "$dev" /newroot || stop replay-mount
+else
+    mount -t ext4 -o ro,noload "$dev" /newroot || stop mount-ro
+fi
+verify_mount ro && verify_system || reject wrong-root-or-policy
+chosen=$(choose_stage2) || reject no-stage2
+log "YLP_RO $dev ylp-phase1-daily-square-1-link $top"
+umount /newroot || stop umount
+next=$(/bin/select-userdata) && [ "$next" = "$snapshot" ] || stop changed-root
+check_root after
+[ "$recover" -eq 0 ] || stop recovery-pending
+mount -t ext4 -o rw "$dev" /newroot || stop mount-rw
+verify_mount rw && verify_system || reject changed-system
+[ -s /root/.ssh/authorized_keys ] && mkdir -m 0700 /run/ylp-keys &&
+    cp /root/.ssh/authorized_keys /run/ylp-keys/root || reject public-key
+# Optional drivers cannot hold up management. Publish only after copying.
+if mkdir -m 0700 /run/ylp && cp -R /ylp/. /run/ylp/; then
+    units=/run/systemd/system
+    if mkdir -p "$units/multi-user.target.wants" &&
+       cp /run/ylp/pogo/ylp-pogo.service "$units/ylp-pogo.service" &&
+       ln -s ../ylp-pogo.service "$units/multi-user.target.wants/ylp-pogo.service" &&
+       cp /run/ylp/pogo/ylp-cover.service "$units/ylp-cover.service" &&
+       ln -s ../ylp-cover.service "$units/multi-user.target.wants/ylp-cover.service"; then
+        log 'YLP_POGO daily service staged'
+    else
+        log 'YLP_POGO daily staging failed'
+    fi
+    log 'YLP_MODULES staged'
+else
+    log 'YLP_MODULES unavailable'
+fi
+: >/run/ylp-usb-handoff
+wait "$usb" || reject usb-worker
+[ "$chosen" = "$(choose_stage2)" ] || reject changed-stage2
+top=$chosen
+printf '%s %s\n' "6fcc4344c8a837d93ffefda323830903e6757dde" "$top" > /run/ylp-stage2 || reject stage2-marker
+# RAM only. No change to the existing Nix profile or its immutable module.
+mkdir -p /run/systemd/system/ylp-speakers.service.d || stop slot-unit
+cp -R /slot192 /run/ || stop slot-payload
+cp /slot192/20-slot192.conf /run/systemd/system/ylp-speakers.service.d/ || stop slot-unit
+log "YLP_HANDOFF $dev $top"
+for m in run sys proc dev; do
+    mount --move "/$m" "/newroot/$m" || stop "move-$m"
+done
+exec switch_root /newroot "$top/init"
