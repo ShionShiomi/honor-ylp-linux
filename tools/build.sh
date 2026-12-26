@@ -109,6 +109,8 @@ for required in IP_ADVANCED_ROUTER IP_MULTIPLE_TABLES IPV6_MULTIPLE_TABLES FIB_R
 done
 grep -qx 'CONFIG_EXTRA_FIRMWARE=""' "$out/.config"
 if grep -Eq '^CONFIG_(DEBUG_FS|DYNAMIC_DEBUG|YLP_STAGE_DISPLAY|DRM_MSM_GPU_STATE)=y' "$out/.config"; then exit 1; fi
+dtb=qcom/kaanapali-honor-ylp-w00.dtb
+dtbs=("$dtb")
 if [[ ${YLP_JOINT:-0} == 1 ]]; then
     while read -r setting; do
         case "$setting" in
@@ -118,8 +120,8 @@ if [[ ${YLP_JOINT:-0} == 1 ]]; then
             } ;;
         esac
     done < "$root/kernel/joint.config"
+    dtbs+=(qcom/kaanapali-honor-ylp-w00-{camera-joint-front,dp}.dtb)
     extra+=(
-        qcom/kaanapali-honor-ylp-w00-{camera-joint-front,dp}.dtb
         drivers/clk/qcom/{camcc-kaanapali,cambistmclkcc-kaanapali,clk-alpha-pll,common}.o
         drivers/dma/qcom/gpi.o drivers/i2c/busses/i2c-qcom-cci.o
         drivers/leds/flash/leds-qcom-flash.o drivers/media/i2c/{gt9772,ov08x40,ov13b10,sc202cs}.o
@@ -140,7 +142,6 @@ if [[ ${YLP_JOINT:-0} == 1 ]]; then
 fi
 install -C -m 0644 "$tmp/.config" "$out/.ylp-input"
 install -C -m 0644 "$out/.config" "$out/.ylp-effective"
-dtb=qcom/kaanapali-honor-ylp-w00.dtb
 objects=(
     net/ipv4/inet_diag.o net/ipv4/udp_diag.o net/sched/sch_ingress.o net/sched/cls_bpf.o net/sched/act_bpf.o
     net/core/fib_rules.o net/ipv4/fib_rules.o net/ipv6/fib6_rules.o
@@ -216,7 +217,10 @@ objects=(
     drivers/input/keyboard/ylp-pogo-relay/serial.o
     drivers/input/keyboard/ylp-pogo-relay/relay.o
 )
-make "${args[@]}" "$dtb" "${objects[@]}" "${extra[@]}"
+# Mixing DTBs with individual objects makes Kbuild run a separate recursive
+# make for every goal, even when every object is already up to date.
+make "${args[@]}" "${dtbs[@]}"
+make "${args[@]}" "${objects[@]}" "${extra[@]}"
 YLP_USB="${YLP_USB:-peripheral}" "$root/tools/check-dtb.sh" "$src" "$out/arch/arm64/boot/dts/$dtb"
 if [[ $3 == full ]]; then
     make "${args[@]}" Image modules
