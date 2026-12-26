@@ -92,3 +92,5 @@
 0093-ylp-media-queues.patch
 0094-ylp-tx-macro.patch
 0095-ylp-camera-experience.patch
+0096-ylp-driver-lifetimes.patch
+0097-ylp-video-power.patch

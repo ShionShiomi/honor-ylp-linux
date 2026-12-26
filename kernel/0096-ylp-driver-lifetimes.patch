@@ -1,0 +1,1346 @@
+diff --git a/drivers/bluetooth/hci_qca.c b/drivers/bluetooth/hci_qca.c
+index b6e6cd79f4d7a4b67d2e86c40a4bf9e44bbe5240..99bf439fcc6c0de5f9d752f27b94fcf449868e35 100644
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -3352,6 +3352,20 @@ static int qca_serdev_probe(struct serdev_device *serdev)
+ 	return 0;
+ }
+ 
++static void qca_wcn7861_unregister(struct hci_uart *hu)
++{
++	/* Drain HCI power_on before deciding if the UART is still open.
++	 * Shutdown can precede remove, so give up registration only once.
++	 */
++	if (!test_and_clear_bit(HCI_UART_REGISTERED, &hu->flags))
++		return;
++
++	hci_unregister_dev(hu->hdev);
++	/* An initial power_on cancelled before HCI_UP skips hdev->close. */
++	if (test_bit(HCI_UART_PROTO_READY, &hu->flags))
++		qca_wcn7861_shutdown(hu->hdev);
++}
++
+ static void qca_serdev_remove(struct serdev_device *serdev)
+ {
+ 	struct qca_serdev *qcadev = serdev_device_get_drvdata(serdev);
+@@ -3360,11 +3374,7 @@ static void qca_serdev_remove(struct serdev_device *serdev)
+ 
+ 	switch (qcadev->btsoc_type) {
+ 	case QCA_WCN7861:
+-		/* First drain HCI power_on, which can reopen the port. Only
+-		 * then may serdev take its final snapshot of PROTO_READY.
+-		 */
+-		if (test_and_clear_bit(HCI_UART_REGISTERED, &hu->flags))
+-			hci_unregister_dev(hu->hdev);
++		qca_wcn7861_unregister(hu);
+ 		break;
+ 	case QCA_WCN3988:
+ 	case QCA_WCN3990:
+@@ -3394,6 +3404,12 @@ static void qca_serdev_shutdown(struct serdev_device *serdev)
+ 	const u8 ibs_wake_cmd[] = { 0xFD };
+ 	const u8 edl_reset_soc_cmd[] = { 0x01, 0x00, 0xFC, 0x01, 0x05 };
+ 
++	if (qcadev->btsoc_type == QCA_WCN7861) {
++		/* Stop IBS and release the BT vote before GENI stops TX/RX. */
++		qca_wcn7861_unregister(hu);
++		return;
++	}
++
+ 	if (qcadev->btsoc_type == QCA_QCA6390) {
+ 		/* The purpose of sending the VSC is to reset SOC into a initial
+ 		 * state and the state will ensure next hdev->setup() success.
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+index a97eac3b577b119d39e4822148bd2b09948da12e..6dd213262672f3c2eeded78681d6ce58f958a934 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+@@ -2280,31 +2280,38 @@ static int a6xx_gmu_get_irq(struct a6xx_gmu *gmu, struct platform_device *pdev,
+ 	return irq;
+ }
+ 
+-void a6xx_gmu_sysprof_setup(struct msm_gpu *gpu, bool force_on)
++int a6xx_gmu_sysprof_setup(struct msm_gpu *gpu, bool sampling)
+ {
+-	bool sysprof = msm_gpu_sysprof_no_ifpc(gpu) || force_on;
+ 	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
+ 	struct a6xx_gpu *a6xx_gpu = to_a6xx_gpu(adreno_gpu);
+ 	struct a6xx_gmu *gmu = &a6xx_gpu->gmu;
++	int ret = 0;
+ 
+-	/* Nothing to do if GPU is suspended. We will handle this during GMU resume */
+-	if (!pm_runtime_get_if_active(&gpu->pdev->dev))
+-		return;
++	/* A context can defer setup until HW init. A sample needs it now. */
++	if (pm_runtime_get_if_active(&gpu->pdev->dev) <= 0)
++		return sampling ? -EAGAIN : 0;
+ 
+ 	mutex_lock(&gmu->lock);
+ 
+-	/*
+-	 * 'Perfcounter select' register values are lost during IFPC collapse. To avoid that,
+-	 * use the currently unused perfcounter oob vote to block IFPC when sysprof is active
++	/* Counter select registers are lost on IFPC. Publish the vote only
++	 * after the GMU acknowledges it. Recheck all users under the lock.
+ 	 */
+-	if (sysprof && !test_and_set_bit(GMU_STATUS_OOB_PERF_SET, &gmu->status))
+-		a6xx_gmu_set_oob(gmu, GMU_OOB_PERFCOUNTER_SET);
+-	else if (!sysprof && test_and_clear_bit(GMU_STATUS_OOB_PERF_SET, &gmu->status))
++	if (msm_gpu_sysprof_no_ifpc(gpu)) {
++		if (!test_bit(GMU_STATUS_OOB_PERF_SET, &gmu->status)) {
++			ret = a6xx_gmu_set_oob(gmu, GMU_OOB_PERFCOUNTER_SET);
++			if (!ret)
++				set_bit(GMU_STATUS_OOB_PERF_SET, &gmu->status);
++			else
++				a6xx_gmu_clear_oob(gmu, GMU_OOB_PERFCOUNTER_SET);
++		}
++	} else if (test_and_clear_bit(GMU_STATUS_OOB_PERF_SET, &gmu->status)) {
+ 		a6xx_gmu_clear_oob(gmu, GMU_OOB_PERFCOUNTER_SET);
++	}
+ 
+ 	mutex_unlock(&gmu->lock);
+ 
+ 	pm_runtime_put(&gpu->pdev->dev);
++	return ret;
+ }
+ 
+ void a6xx_gmu_remove(struct a6xx_gpu *a6xx_gpu)
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gpu.h b/drivers/gpu/drm/msm/adreno/a6xx_gpu.h
+index 5c2015812b290909ae4b5b79a8705687c704f675..c9aef4a2de5f0241bdb2a0b85fecdb54f922a1be 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.h
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.h
+@@ -303,7 +303,7 @@ void a6xx_gmu_clear_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state);
+ int a6xx_gmu_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node);
+ int a6xx_gmu_wrapper_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node);
+ void a6xx_gmu_remove(struct a6xx_gpu *a6xx_gpu);
+-void a6xx_gmu_sysprof_setup(struct msm_gpu *gpu, bool force_on);
++int a6xx_gmu_sysprof_setup(struct msm_gpu *gpu, bool sampling);
+ 
+ void a6xx_preempt_init(struct msm_gpu *gpu);
+ void a6xx_preempt_hw_init(struct msm_gpu *gpu);
+diff --git a/drivers/gpu/drm/msm/adreno/adreno_gpu.c b/drivers/gpu/drm/msm/adreno/adreno_gpu.c
+index 899e1276a64b25d828943a633dca88868bea3cb2..7c315e49bf83365bf8e7fe37016353d77e6adacd 100644
+--- a/drivers/gpu/drm/msm/adreno/adreno_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_gpu.c
+@@ -290,7 +290,8 @@ int adreno_fault_handler(struct msm_gpu *gpu, unsigned long iova, int flags,
+ 	struct msm_drm_private *priv = gpu->dev->dev_private;
+ 	struct msm_mmu *mmu = to_msm_vm(gpu->vm)->mmu;
+ 	const char *type = "UNKNOWN";
+-	bool do_devcoredump = info && (info->fsr & ARM_SMMU_FSR_SS) &&
++	bool do_devcoredump = IS_ENABLED(CONFIG_DEV_COREDUMP) && gpu->funcs->gpu_state_get &&
++		info && (info->fsr & ARM_SMMU_FSR_SS) &&
+ 		!READ_ONCE(gpu->crashstate);
+ 	unsigned long irq_flags;
+ 
+@@ -401,7 +402,11 @@ int adreno_get_param(struct msm_gpu *gpu, struct msm_context *ctx,
+ 		return 0;
+ 	case MSM_PARAM_TIMESTAMP:
+ 		if (adreno_gpu->funcs->get_timestamp) {
+-			pm_runtime_get_sync(&gpu->pdev->dev);
++			int ret = pm_runtime_resume_and_get(&gpu->pdev->dev);
++
++			if (ret)
++				return ret;
++
+ 			*value = adreno_gpu->funcs->get_timestamp(gpu);
+ 			pm_runtime_put_autosuspend(&gpu->pdev->dev);
+ 
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
+index 547c9a1538048c28798b39aca985accf7103413c..65e5cd737a6399aa18cb003b49141d927f88caa0 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_core_perf.c
+@@ -143,7 +143,7 @@ static void _dpu_core_perf_calc_crtc(const struct dpu_core_perf *core_perf,
+  * display in the commit. Later CRTCs have not calculated new_perf yet.
+  * Use the installed state only for peers outside this transaction.
+  */
+-static u64 dpu_core_perf_total_bw(struct drm_crtc_state *state)
++static int dpu_core_perf_total_bw(struct drm_crtc_state *state, u64 *total)
+ {
+ 	struct drm_crtc *cur = state->crtc, *peer;
+ 	u64 bw = 0;
+@@ -154,13 +154,24 @@ static u64 dpu_core_perf_total_bw(struct drm_crtc_state *state)
+ 		next = drm_atomic_get_new_crtc_state(state->state, peer);
+ 		if (next && drm_crtc_index(peer) > drm_crtc_index(cur))
+ 			continue;
+-		if (!next)
++		if (!next) {
++			int ret;
++
++			/*
++			 * An independent flip may replace peer->state. Hold
++			 * it stable through swap without adding a peer commit.
++			 */
++			ret = drm_modeset_lock(&peer->mutex, state->state->acquire_ctx);
++			if (ret)
++				return ret;
+ 			next = peer->state;
++		}
+ 		if (next && next->enable && drm_atomic_crtc_effectively_active(next))
+ 			bw += to_dpu_crtc_state(next)->new_perf.bw_ctl;
+ 	}
+ 
+-	return bw;
++	*total = bw;
++	return 0;
+ }
+ 
+ /**
+@@ -175,6 +186,8 @@ int dpu_core_perf_crtc_check(struct drm_crtc *crtc,
+ 	u32 bw, threshold;
+ 	struct dpu_crtc_state *dpu_cstate;
+ 	struct dpu_kms *kms;
++	u64 total;
++	int ret;
+ 
+ 	if (!crtc || !state) {
+ 		DPU_ERROR("invalid crtc\n");
+@@ -192,7 +205,11 @@ int dpu_core_perf_crtc_check(struct drm_crtc *crtc,
+ 	/* obtain new values */
+ 	_dpu_core_perf_calc_crtc(&kms->perf, crtc, state, &dpu_cstate->new_perf);
+ 
+-	bw = DIV_ROUND_UP_ULL(dpu_core_perf_total_bw(state), 1000);
++	ret = dpu_core_perf_total_bw(state, &total);
++	if (ret)
++		return ret;
++
++	bw = DIV_ROUND_UP_ULL(total, 1000);
+ 	DRM_DEBUG_ATOMIC("calculated bandwidth=%uk\n", bw);
+ 
+ 	threshold = kms->perf.perf_cfg->max_bw_high;
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+index bbda9d9c0e5593dee098ceb5ea387f0d703ac3af..66c58137b8705d44303ed62603d1a0182a75b8c3 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+@@ -1697,13 +1697,10 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
+ 	}
+ 
+ 	rc = dpu_core_perf_crtc_check(crtc, crtc_state);
+-	if (rc) {
++	if (rc && rc != -EDEADLK)
+ 		DPU_ERROR("crtc%d failed performance check %d\n",
+ 				crtc->base.id, rc);
+-		return rc;
+-	}
+-
+-	return 0;
++	return rc;
+ }
+ 
+ static enum drm_mode_status dpu_crtc_mode_valid(struct drm_crtc *crtc,
+diff --git a/drivers/gpu/drm/msm/msm_fence.c b/drivers/gpu/drm/msm/msm_fence.c
+index ded99043b0dc11220510b751c19f3515265b8a89..55aab23dfb089d8f5067fdce0c7859c9c13b44e0 100644
+--- a/drivers/gpu/drm/msm/msm_fence.c
++++ b/drivers/gpu/drm/msm/msm_fence.c
+@@ -32,7 +32,7 @@ static void deadline_work(struct kthread_work *work)
+ 			struct msm_fence_context, deadline_work);
+ 
+ 	/* If deadline fence has already passed, nothing to do: */
+-	if (msm_fence_completed(fctx, fctx->next_deadline_fence))
++	if (msm_fence_completed(fctx, READ_ONCE(fctx->next_deadline_fence)))
+ 		return;
+ 
+ 	msm_devfreq_boost(fctx2gpu(fctx), 2);
+@@ -139,16 +139,18 @@ static void msm_fence_set_deadline(struct dma_fence *fence, ktime_t deadline)
+ 	struct msm_fence *f = to_msm_fence(fence);
+ 	struct msm_fence_context *fctx = f->fctx;
+ 	unsigned long flags;
++	bool pending;
+ 	ktime_t now;
+ 
+ 	spin_lock_irqsave(&fctx->spinlock, flags);
+ 	now = ktime_get();
++	pending = ktime_before(now, fctx->next_deadline);
+ 
+-	if (ktime_after(now, fctx->next_deadline) ||
+-			ktime_before(deadline, fctx->next_deadline)) {
++	if (!pending || ktime_before(deadline, fctx->next_deadline)) {
+ 		fctx->next_deadline = deadline;
+-		fctx->next_deadline_fence =
+-			max(fctx->next_deadline_fence, (uint32_t)fence->seqno);
++		/* Only compare ring sequence numbers within a live deadline. */
++		if (!pending || fence_after(fence->seqno, fctx->next_deadline_fence))
++			WRITE_ONCE(fctx->next_deadline_fence, fence->seqno);
+ 
+ 		/*
+ 		 * Set timer to trigger boost 3ms before deadline, or
+diff --git a/drivers/gpu/drm/msm/msm_gpu.h b/drivers/gpu/drm/msm/msm_gpu.h
+index 30a25a51d35215b98d5342ea65485e1571e14f62..de6b504e63eb5ea121af6ab31af80a4874156e68 100644
+--- a/drivers/gpu/drm/msm/msm_gpu.h
++++ b/drivers/gpu/drm/msm/msm_gpu.h
+@@ -95,7 +95,7 @@ struct msm_gpu_funcs {
+ 	 * for cmdstream that is buffered in this FIFO upstream of the CP fw.
+ 	 */
+ 	bool (*progress)(struct msm_gpu *gpu, struct msm_ringbuffer *ring);
+-	void (*sysprof_setup)(struct msm_gpu *gpu, bool force_on);
++	int (*sysprof_setup)(struct msm_gpu *gpu, bool sampling);
+ 
+ 	/* Configure perfcntr SELect regs: */
+ 	void (*perfcntr_configure)(struct msm_gpu *gpu, struct msm_ringbuffer *ring,
+@@ -184,7 +184,7 @@ struct msm_gpu {
+ 	/**
+ 	 * sysprof_active:
+ 	 *
+-	 * The count of contexts that have enabled system profiling.
++	 * Base reference plus profiling contexts and in-flight samples.
+ 	 */
+ 	refcount_t sysprof_active;
+ 
+@@ -387,6 +387,26 @@ msm_gpu_sysprof_no_ifpc(struct msm_gpu *gpu)
+ 	return refcount_read(&gpu->sysprof_active) > 1;
+ }
+ 
++static inline void msm_gpu_sysprof_put(struct msm_gpu *gpu)
++{
++	refcount_dec(&gpu->sysprof_active);
++	if (gpu->funcs->sysprof_setup && !msm_gpu_sysprof_no_ifpc(gpu))
++		gpu->funcs->sysprof_setup(gpu, false);
++}
++
++static inline int msm_gpu_sysprof_get(struct msm_gpu *gpu, bool sampling)
++{
++	int ret = 0;
++
++	refcount_inc(&gpu->sysprof_active);
++	if (gpu->funcs->sysprof_setup)
++		ret = gpu->funcs->sysprof_setup(gpu, sampling);
++	if (ret)
++		msm_gpu_sysprof_put(gpu);
++
++	return ret;
++}
++
+ /*
+  * The number of priority levels provided by drm gpu scheduler.  The
+  * DRM_SCHED_PRIORITY_KERNEL priority level is treated specially in some
+diff --git a/drivers/gpu/drm/msm/msm_perfcntr.c b/drivers/gpu/drm/msm/msm_perfcntr.c
+index d50a57063bc6391cf462810e69e8bc13781bc09f..9aa19d484fcaf6a44dadb9d4f946e56c55fafa78 100644
+--- a/drivers/gpu/drm/msm/msm_perfcntr.c
++++ b/drivers/gpu/drm/msm/msm_perfcntr.c
+@@ -195,15 +195,21 @@ sel_worker(struct work_struct *w)
+ 	 * suspended, just bail.  It will be scheduled again after
+ 	 * the GPU is resumed.
+ 	 */
+-	if (!pm_runtime_get_if_active(&gpu->pdev->dev))
++	if (pm_runtime_get_if_active(&gpu->pdev->dev) <= 0)
+ 		return;
+ 
+ 	scoped_guard (mutex, &gpu->lock) {
+ 		guard(mutex)(&gpu->perfcntr_lock);
+ 
+ 		if (stream == gpu->perfcntrs->stream) {
+-			msm_gpu_hw_init(gpu);
+-			gpu->funcs->perfcntr_configure(gpu, ring, stream);
++			int ret = msm_gpu_hw_init(gpu);
++
++			if (ret) {
++				dev_err_ratelimited(&gpu->pdev->dev,
++						    "counter setup failed: %d\n", ret);
++			} else {
++				gpu->funcs->perfcntr_configure(gpu, ring, stream);
++			}
+ 		}
+ 	}
+ 
+@@ -258,9 +264,11 @@ sample_worker(struct kthread_work *work)
+ 		return;
+ 	}
+ 
+-	/* Inhibit IFPC while accessing registers: */
+-	if (gpu->funcs->sysprof_setup)
+-		gpu->funcs->sysprof_setup(gpu, true);
++	/* A concurrent profiling context may close while we sample. */
++	if (msm_gpu_sysprof_get(gpu, true)) {
++		stream->seqno = 0;
++		return;
++	}
+ 
+ 	if (gpu->funcs->perfcntr_flush)
+ 		gpu->funcs->perfcntr_flush(gpu);
+@@ -296,9 +304,8 @@ sample_worker(struct kthread_work *work)
+ 		}
+ 	}
+ 
+-	/* Re-enable IFPC: */
+-	if (gpu->funcs->sysprof_setup)
+-		gpu->funcs->sysprof_setup(gpu, false);
++	/* Permit IFPC again if we were the last user. */
++	msm_gpu_sysprof_put(gpu);
+ 
+ 	smp_store_release(&stream->fifo.head, head);
+ 	wake_up_all(&stream->poll_wq);
+diff --git a/drivers/gpu/drm/msm/msm_submitqueue.c b/drivers/gpu/drm/msm/msm_submitqueue.c
+index 16852cf0c08167bb523f3bd900be763f7a6e4599..f96276ede9d839b4eaa0cccfd8f1076599c5812b 100644
+--- a/drivers/gpu/drm/msm/msm_submitqueue.c
++++ b/drivers/gpu/drm/msm/msm_submitqueue.c
+@@ -9,8 +9,14 @@
+ 
+ int msm_context_set_sysprof(struct msm_context *ctx, struct msm_gpu *gpu, int sysprof)
+ {
++	int ret;
++
+ 	guard(rwsem_write)(&ctx->ctxlock);
+ 
++	/* The usual postclose drops a context that never enabled profiling. */
++	if (!sysprof && !ctx->sysprof)
++		return 0;
++
+ 	/*
+ 	 * Since pm_runtime and sysprof_active are both refcounts, we
+ 	 * call apply the new value first, and then unwind the previous
+@@ -21,10 +27,17 @@ int msm_context_set_sysprof(struct msm_context *ctx, struct msm_gpu *gpu, int sy
+ 	default:
+ 		return UERR(EINVAL, gpu->dev, "Invalid sysprof: %d", sysprof);
+ 	case 2:
+-		pm_runtime_get_sync(&gpu->pdev->dev);
++		ret = pm_runtime_resume_and_get(&gpu->pdev->dev);
++		if (ret)
++			return ret;
+ 		fallthrough;
+ 	case 1:
+-		refcount_inc(&gpu->sysprof_active);
++		ret = msm_gpu_sysprof_get(gpu, false);
++		if (ret) {
++			if (sysprof == 2)
++				pm_runtime_put_autosuspend(&gpu->pdev->dev);
++			return ret;
++		}
+ 		fallthrough;
+ 	case 0:
+ 		break;
+@@ -36,16 +49,12 @@ int msm_context_set_sysprof(struct msm_context *ctx, struct msm_gpu *gpu, int sy
+ 		pm_runtime_put_autosuspend(&gpu->pdev->dev);
+ 		fallthrough;
+ 	case 1:
+-		refcount_dec(&gpu->sysprof_active);
++		msm_gpu_sysprof_put(gpu);
+ 		fallthrough;
+ 	case 0:
+ 		break;
+ 	}
+ 
+-	/* Some gpu families require additional setup for sysprof */
+-	if (gpu->funcs->sysprof_setup)
+-		gpu->funcs->sysprof_setup(gpu, false);
+-
+ 	ctx->sysprof = sysprof;
+ 
+ 	return 0;
+diff --git a/drivers/i2c/busses/i2c-qcom-cci.c b/drivers/i2c/busses/i2c-qcom-cci.c
+index 9cedc56e3775e4192ff369b21af81d54ad95f9bc..35f04f28cd6829ff1e4eb9cac1115fb898030355 100644
+--- a/drivers/i2c/busses/i2c-qcom-cci.c
++++ b/drivers/i2c/busses/i2c-qcom-cci.c
+@@ -140,13 +140,15 @@ struct cci {
+ 	struct clk *cci_clk;
+ 	bool clocks_on;
+ 	bool voted;
++	struct completion reset_complete;
++	u32 halted; /* HALT_ACK bits awaiting RESET_ACK, owned by the ISR */
+ 	struct cci_master master[NUM_MASTERS];
+ };
+ 
+ static irqreturn_t cci_isr(int irq, void *dev)
+ {
+ 	struct cci *cci = dev;
+-	u32 val, reset = 0;
++	u32 val, reset = 0, finished = 0;
+ 	int ret = IRQ_NONE;
+ 
+ 	val = readl(cci->base + CCI_IRQ_STATUS_0);
+@@ -154,9 +156,8 @@ static irqreturn_t cci_isr(int irq, void *dev)
+ 	writel(0x1, cci->base + CCI_IRQ_GLOBAL_CLEAR_CMD);
+ 
+ 	if (val & CCI_IRQ_STATUS_0_RST_DONE_ACK) {
+-		complete(&cci->master[0].irq_complete);
+-		if (cci->master[1].master)
+-			complete(&cci->master[1].irq_complete);
++		finished = cci->halted;
++		cci->halted = 0;
+ 		ret = IRQ_HANDLED;
+ 	}
+ 
+@@ -170,8 +171,11 @@ static irqreturn_t cci_isr(int irq, void *dev)
+ 		ret = IRQ_HANDLED;
+ 	}
+ 
+-	if (unlikely(reset))
++	if (unlikely(reset)) {
++		cci->halted |= val & (CCI_IRQ_STATUS_0_I2C_M0_Q0Q1_HALT_ACK |
++				     CCI_IRQ_STATUS_0_I2C_M1_Q0Q1_HALT_ACK);
+ 		writel(reset, cci->base + CCI_RESET_CMD);
++	}
+ 
+ 	/*
+ 	 * An error wins over REPORT or RD_DONE in the same snapshot.
+@@ -211,12 +215,21 @@ static irqreturn_t cci_isr(int irq, void *dev)
+ 		ret = IRQ_HANDLED;
+ 	}
+ 
++	/* Drain coalesced reports before releasing any reset waiter. */
++	if (val & CCI_IRQ_STATUS_0_RST_DONE_ACK) {
++		/* Only a halted queue may finish on reset instead of REPORT. */
++		if (finished & CCI_IRQ_STATUS_0_I2C_M0_Q0Q1_HALT_ACK)
++			complete(&cci->master[0].irq_complete);
++		if (finished & CCI_IRQ_STATUS_0_I2C_M1_Q0Q1_HALT_ACK)
++			complete(&cci->master[1].irq_complete);
++		complete(&cci->reset_complete);
++	}
++
+ 	return ret;
+ }
+ 
+ static int cci_halt(struct cci *cci, u8 master_num)
+ {
+-	struct cci_master *master;
+ 	u32 val;
+ 
+ 	if (master_num >= cci->data->num_masters) {
+@@ -225,12 +238,12 @@ static int cci_halt(struct cci *cci, u8 master_num)
+ 	}
+ 
+ 	val = BIT(master_num);
+-	master = &cci->master[master_num];
+ 
+-	reinit_completion(&master->irq_complete);
++	/* Called serially after all adapters have been removed. */
++	reinit_completion(&cci->reset_complete);
+ 	writel(val, cci->base + CCI_HALT_REQ);
+ 
+-	if (!wait_for_completion_timeout(&master->irq_complete, CCI_TIMEOUT)) {
++	if (!wait_for_completion_timeout(&cci->reset_complete, CCI_TIMEOUT)) {
+ 		dev_err(cci->dev, "CCI halt timeout\n");
+ 		return -ETIMEDOUT;
+ 	}
+@@ -375,15 +388,11 @@ static int cci_init(struct cci *cci)
+ 
+ static int cci_reset(struct cci *cci)
+ {
+-	/*
+-	 * we reset the whole controller, here and for implicity use
+-	 * master[0].xxx for waiting on it.
+-	 */
+-	reinit_completion(&cci->master[0].irq_complete);
++	/* A late master 0 REPORT after a timeout is not a reset ACK. */
++	reinit_completion(&cci->reset_complete);
+ 	writel(CCI_RESET_CMD_MASK, cci->base + CCI_RESET_CMD);
+ 
+-	if (!wait_for_completion_timeout(&cci->master[0].irq_complete,
+-					 CCI_TIMEOUT)) {
++	if (!wait_for_completion_timeout(&cci->reset_complete, CCI_TIMEOUT)) {
+ 		dev_err(cci->dev, "CCI reset timeout\n");
+ 		return -ETIMEDOUT;
+ 	}
+@@ -778,7 +787,7 @@ static int cci_probe(struct platform_device *pdev)
+ 	if (!cci->data)
+ 		return -ENOENT;
+ 
+-	/* A global reset always waits on master 0, even on master-1-only boards. */
++	init_completion(&cci->reset_complete);
+ 	for (i = 0; i < NUM_MASTERS; i++)
+ 		init_completion(&cci->master[i].irq_complete);
+ 
+diff --git a/drivers/input/keyboard/ylp-pogo-relay/relay.c b/drivers/input/keyboard/ylp-pogo-relay/relay.c
+index 9a1983e0873e34190171fa33cab60ce283a0b32f..be311dbff19d6b92f8e18666e0ab2776d2a37543 100644
+--- a/drivers/input/keyboard/ylp-pogo-relay/relay.c
++++ b/drivers/input/keyboard/ylp-pogo-relay/relay.c
+@@ -410,6 +410,14 @@ int pogo_port_init(struct pogo_port *p)
+ {
+ 	p->rx->port = p;
+ 	p->rx->parked = !!p->uart_state;
++
++	/* The detect IRQ is still masked. A failed baseline sample latches
++	 * a terminal fault, so unwind probe before exposing the UART.
++	 */
++	pogo_edge(p);
++	if (p->rx->fault)
++		return p->rx->fault;
++
+ 	return misc_register(&p->rx->misc);
+ }
+ 
+diff --git a/drivers/input/keyboard/ylp-pogo-relay/serial.c b/drivers/input/keyboard/ylp-pogo-relay/serial.c
+index 2e3815e4556f8c3e4e61d5aa5d395c3d1419083b..539dd22ab31965e2fc9762212ac38f11c76e7484 100644
+--- a/drivers/input/keyboard/ylp-pogo-relay/serial.c
++++ b/drivers/input/keyboard/ylp-pogo-relay/serial.c
+@@ -597,7 +597,6 @@ static int pogo_probe(struct serdev_device *s)
+ 				   "ylp-pogo-detect", b);
+ 	if (ret)
+ 		goto close;
+-	pogo_edge(&b->port);
+ 	ret = pogo_port_init(&b->port);
+ 	if (ret)
+ 		goto free_detect_irq;
+diff --git a/drivers/media/platform/qcom/iris/iris_common.c b/drivers/media/platform/qcom/iris/iris_common.c
+index dfc0be9bb2d7f3e285fccc533497322f09eb6b4a..0e83bd37405e0dbd60df25452579d1d33849500f 100644
+--- a/drivers/media/platform/qcom/iris/iris_common.c
++++ b/drivers/media/platform/qcom/iris/iris_common.c
+@@ -46,6 +46,17 @@ void iris_set_ts_metadata(struct iris_inst *inst, struct vb2_v4l2_buffer *vbuf)
+ 	inst->metadata_idx++;
+ }
+ 
++/* LAST is tracked separately by the driver, mem2mem and CAPTURE DQBUF. */
++void iris_clear_last_buffer(struct iris_inst *inst)
++{
++	lockdep_assert_held(&inst->ctx_q_lock);
++	lockdep_assert_held(&inst->lock);
++
++	inst->last_buffer_dequeued = false;
++	v4l2_m2m_clear_state(inst->m2m_ctx);
++	vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(inst->m2m_ctx));
++}
++
+ int iris_process_streamon_input(struct iris_inst *inst)
+ {
+ 	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
+@@ -86,8 +97,6 @@ int iris_process_streamon_input(struct iris_inst *inst)
+ 	if (ret)
+ 		return ret;
+ 
+-	inst->last_buffer_dequeued = false;
+-
+ 	return iris_inst_change_sub_state(inst, 0, set_sub_state);
+ }
+ 
+@@ -156,8 +165,6 @@ int iris_process_streamon_output(struct iris_inst *inst)
+ 	if (ret)
+ 		return ret;
+ 
+-	inst->last_buffer_dequeued = false;
+-
+ 	return iris_inst_change_sub_state(inst, clear_sub_state, 0);
+ }
+ 
+diff --git a/drivers/media/platform/qcom/iris/iris_common.h b/drivers/media/platform/qcom/iris/iris_common.h
+index dea7bd54e30e305eece8fc467d869e8d5511283f..907546ae2597b6dda801a74d6f687e67ad571704 100644
+--- a/drivers/media/platform/qcom/iris/iris_common.h
++++ b/drivers/media/platform/qcom/iris/iris_common.h
+@@ -10,6 +10,7 @@
+ 
+ int iris_vb2_buffer_to_driver(struct vb2_buffer *vb2, struct iris_buffer *buf);
+ void iris_set_ts_metadata(struct iris_inst *inst, struct vb2_v4l2_buffer *vbuf);
++void iris_clear_last_buffer(struct iris_inst *inst);
+ int iris_process_streamon_input(struct iris_inst *inst);
+ int iris_process_streamon_output(struct iris_inst *inst);
+ void iris_flush_deferred_buffers(struct iris_inst *inst, enum iris_buffer_type type);
+diff --git a/drivers/media/platform/qcom/iris/iris_vb2.c b/drivers/media/platform/qcom/iris/iris_vb2.c
+index f1a5ba659a5449b5bc54afa418fc1e030c7e8add..71dcaead653ded2643c10fdf9507152fed52c78f 100644
+--- a/drivers/media/platform/qcom/iris/iris_vb2.c
++++ b/drivers/media/platform/qcom/iris/iris_vb2.c
+@@ -290,6 +290,7 @@ int iris_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
+ 	if (ret)
+ 		goto error;
+ 
++	iris_clear_last_buffer(inst);
+ 	mutex_unlock(&inst->lock);
+ 
+ 	return ret;
+diff --git a/drivers/media/platform/qcom/iris/iris_vdec.c b/drivers/media/platform/qcom/iris/iris_vdec.c
+index 0ed0a639c8a6de46702e94f470661fc27bfdb6f3..5fb134b5c4eee91cf93c0f9e6e33ab2e79ecfc3e 100644
+--- a/drivers/media/platform/qcom/iris/iris_vdec.c
++++ b/drivers/media/platform/qcom/iris/iris_vdec.c
+@@ -469,14 +469,10 @@ int iris_vdec_start_cmd(struct iris_inst *inst)
+ {
+ 	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
+ 	enum iris_inst_sub_state clear_sub_state = 0;
+-	struct vb2_queue *dst_vq;
+ 	int ret;
+ 
+-	dst_vq = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+-
+ 	if (inst->sub_state & IRIS_INST_SUB_DRC &&
+ 	    inst->sub_state & IRIS_INST_SUB_DRC_LAST) {
+-		vb2_clear_last_buffer_dequeued(dst_vq);
+ 		clear_sub_state = IRIS_INST_SUB_DRC | IRIS_INST_SUB_DRC_LAST;
+ 
+ 		if (inst->sub_state & IRIS_INST_SUB_INPUT_PAUSE) {
+@@ -495,7 +491,6 @@ int iris_vdec_start_cmd(struct iris_inst *inst)
+ 		}
+ 	} else if (inst->sub_state & IRIS_INST_SUB_DRAIN &&
+ 		   inst->sub_state & IRIS_INST_SUB_DRAIN_LAST) {
+-		vb2_clear_last_buffer_dequeued(dst_vq);
+ 		clear_sub_state = IRIS_INST_SUB_DRAIN | IRIS_INST_SUB_DRAIN_LAST;
+ 		if (inst->sub_state & IRIS_INST_SUB_INPUT_PAUSE) {
+ 			if (hfi_ops->session_resume_drain) {
+@@ -525,8 +520,11 @@ int iris_vdec_start_cmd(struct iris_inst *inst)
+ 		return -EBUSY;
+ 	}
+ 
+-	inst->last_buffer_dequeued = false;
+-	return iris_inst_change_sub_state(inst, clear_sub_state, 0);
++	ret = iris_inst_change_sub_state(inst, clear_sub_state, 0);
++	if (!ret)
++		iris_clear_last_buffer(inst);
++
++	return ret;
+ }
+ 
+ int iris_vdec_stop_cmd(struct iris_inst *inst)
+diff --git a/drivers/media/platform/qcom/iris/iris_venc.c b/drivers/media/platform/qcom/iris/iris_venc.c
+index 726be9d6cc56950d408b4429056619c499cdbb8a..d4c47710dc297d514d0acf6cfbadf15a4fe346a2 100644
+--- a/drivers/media/platform/qcom/iris/iris_venc.c
++++ b/drivers/media/platform/qcom/iris/iris_venc.c
+@@ -539,14 +539,10 @@ int iris_venc_start_cmd(struct iris_inst *inst)
+ {
+ 	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
+ 	enum iris_inst_sub_state clear_sub_state = 0;
+-	struct vb2_queue *dst_vq;
+ 	int ret;
+ 
+-	dst_vq = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+-
+ 	if (inst->sub_state & IRIS_INST_SUB_DRAIN &&
+ 	    inst->sub_state & IRIS_INST_SUB_DRAIN_LAST) {
+-		vb2_clear_last_buffer_dequeued(dst_vq);
+ 		clear_sub_state = IRIS_INST_SUB_DRAIN | IRIS_INST_SUB_DRAIN_LAST;
+ 		if (inst->sub_state & IRIS_INST_SUB_INPUT_PAUSE) {
+ 			if (hfi_ops->session_resume_drain) {
+@@ -572,9 +568,11 @@ int iris_venc_start_cmd(struct iris_inst *inst)
+ 		return -EBUSY;
+ 	}
+ 
+-	inst->last_buffer_dequeued = false;
++	ret = iris_inst_change_sub_state(inst, clear_sub_state, 0);
++	if (!ret)
++		iris_clear_last_buffer(inst);
+ 
+-	return iris_inst_change_sub_state(inst, clear_sub_state, 0);
++	return ret;
+ }
+ 
+ int iris_venc_stop_cmd(struct iris_inst *inst)
+diff --git a/drivers/media/platform/qcom/iris/iris_vidc.c b/drivers/media/platform/qcom/iris/iris_vidc.c
+index 5811b886554dfd7ad46bdb5f3e54add9eaef592e..af19713ef00f566a775df8d6f64688882215edfc 100644
+--- a/drivers/media/platform/qcom/iris/iris_vidc.c
++++ b/drivers/media/platform/qcom/iris/iris_vidc.c
+@@ -685,6 +685,8 @@ static int iris_dec_cmd(struct file *filp, void *fh,
+ 	struct iris_inst *inst = iris_get_inst(filp);
+ 	int ret = 0;
+ 
++	/* Codec commands lack INFO_FL_QUEUE. Serialize with DQBUF and STREAMOFF. */
++	guard(mutex)(&inst->ctx_q_lock);
+ 	mutex_lock(&inst->lock);
+ 
+ 	if (dec->cmd != V4L2_DEC_CMD_STOP && dec->cmd != V4L2_DEC_CMD_START) {
+@@ -719,6 +721,8 @@ static int iris_enc_cmd(struct file *filp, void *fh,
+ 	struct iris_inst *inst = iris_get_inst(filp);
+ 	int ret = 0;
+ 
++	/* Codec commands lack INFO_FL_QUEUE. Serialize with DQBUF and STREAMOFF. */
++	guard(mutex)(&inst->ctx_q_lock);
+ 	mutex_lock(&inst->lock);
+ 
+ 	if (enc->cmd != V4L2_ENC_CMD_STOP && enc->cmd != V4L2_ENC_CMD_START) {
+diff --git a/drivers/pmdomain/qcom/rpmhpd.c b/drivers/pmdomain/qcom/rpmhpd.c
+index 58150376c5df6b90b57e70698538fadd85119f82..df1cc5fe151aeef92ec471ada33db6f68798207e 100644
+--- a/drivers/pmdomain/qcom/rpmhpd.c
++++ b/drivers/pmdomain/qcom/rpmhpd.c
+@@ -1070,6 +1070,24 @@ static int rpmhpd_aggregate_corner(struct rpmhpd *pd, unsigned int corner)
+ 		active_corner = max(active_corner, i);
+ 	}
+ 
++	sleep_corner = max(this_sleep_corner, peer_sleep_corner);
++	/*
++	 * With the USB master running, UFS runtime H8 can change only
++	 * SLEEP. Both MX peers send ACTIVE synchronously and share WAKE
++	 * under rpmhpd_lock. Reuse that pair only outside system suspend.
++	 */
++	if (pd->early_mx && peer && ylp_usb_master &&
++	    pm_suspend_target_state == PM_SUSPEND_ON &&
++	    pd->corners_valid && !pd->needs_sync && active_corner == pd->active_corner) {
++		if (sleep_corner == pd->sleep_corner)
++			return 0;
++
++		ret = rpmhpd_send_corner(pd, RPMH_SLEEP_STATE, sleep_corner, false);
++		if (!ret)
++			pd->sleep_corner = peer->sleep_corner = sleep_corner;
++		return ret;
++	}
++
+ 	ret = rpmhpd_send_corner(pd, RPMH_ACTIVE_ONLY_STATE, active_corner,
+ 				 pd->early_mx || pd->needs_sync || active_corner > pd->active_corner);
+ 	if (ret) {
+@@ -1095,7 +1113,6 @@ static int rpmhpd_aggregate_corner(struct rpmhpd *pd, unsigned int corner)
+ 	}
+ 
+ 	if (peer) {
+-		sleep_corner = max(this_sleep_corner, peer_sleep_corner);
+ 		ret = rpmhpd_send_corner(pd, RPMH_WAKE_ONLY_STATE, active_corner, false);
+ 		if (!ret)
+ 			ret = rpmhpd_send_corner(pd, RPMH_SLEEP_STATE, sleep_corner, false);
+diff --git a/drivers/thermal/qcom/tsens.c b/drivers/thermal/qcom/tsens.c
+index cbfdad1e6439dc7c72be3820753f88125895eef8..5c79886dbd4c304a517929a5410428b54205cc5b 100644
+--- a/drivers/thermal/qcom/tsens.c
++++ b/drivers/thermal/qcom/tsens.c
+@@ -522,16 +522,24 @@ static int tsens_threshold_violated(struct tsens_priv *priv, u32 hw_id,
+ {
+ 	int ret;
+ 
+-	ret = regmap_field_read(priv->rf[UPPER_STATUS_0 + hw_id], &d->up_viol);
+-	if (ret)
+-		return ret;
+-	ret = regmap_field_read(priv->rf[LOWER_STATUS_0 + hw_id], &d->low_viol);
+-	if (ret)
+-		return ret;
+-
+ 	if (priv->feat->crit_int) {
+-		ret = regmap_field_read(priv->rf[CRITICAL_STATUS_0 + hw_id],
+-					&d->crit_viol);
++		const struct reg_field *fields = priv->fields;
++		u32 status;
++
++		/* TSENS v2 reports all three flags in the same Sn_STATUS word. */
++		ret = regmap_read(priv->tm_map, fields[UPPER_STATUS_0 + hw_id].reg, &status);
++		if (ret)
++			return ret;
++
++		d->up_viol = !!(status & BIT(fields[UPPER_STATUS_0 + hw_id].lsb));
++		d->low_viol = !!(status & BIT(fields[LOWER_STATUS_0 + hw_id].lsb));
++		d->crit_viol = !!(status & BIT(fields[CRITICAL_STATUS_0 + hw_id].lsb));
++	} else {
++		d->crit_viol = 0;
++		ret = regmap_field_read(priv->rf[UPPER_STATUS_0 + hw_id], &d->up_viol);
++		if (ret)
++			return ret;
++		ret = regmap_field_read(priv->rf[LOWER_STATUS_0 + hw_id], &d->low_viol);
+ 		if (ret)
+ 			return ret;
+ 	}
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index 4c8258163bbea19331fead9c7a693b5e080824a9..0570d42062232e624db4b05bb3dc08d834ff8a91 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -2345,8 +2345,6 @@ static void ufshcd_clk_scaling_start_busy(struct ufs_hba *hba)
+ 	if (!ufshcd_is_clkscaling_supported(hba))
+ 		return;
+ 
+-	curr_t = ktime_get();
+-
+ 	guard(spinlock_irqsave)(&hba->clk_scaling.lock);
+ 
+ 	/* A pending suspend rechecks active_reqs under this same lock. */
+@@ -2360,16 +2358,20 @@ static void ufshcd_clk_scaling_start_busy(struct ufs_hba *hba)
+ 		queue_work(hba->clk_scaling.workq,
+ 			   &hba->clk_scaling.resume_work);
+ 
++	/* Overlapping requests share the same busy interval. Sample its
++	 * start under the lock so it cannot predate a new devfreq window.
++	 */
++	if (hba->clk_scaling.window_start_t && hba->clk_scaling.is_busy_started)
++		return;
++
++	curr_t = ktime_get();
+ 	if (!hba->clk_scaling.window_start_t) {
+ 		hba->clk_scaling.window_start_t = curr_t;
+ 		hba->clk_scaling.tot_busy_t = 0;
+-		hba->clk_scaling.is_busy_started = false;
+ 	}
+ 
+-	if (!hba->clk_scaling.is_busy_started) {
+-		hba->clk_scaling.busy_start_t = curr_t;
+-		hba->clk_scaling.is_busy_started = true;
+-	}
++	hba->clk_scaling.busy_start_t = curr_t;
++	hba->clk_scaling.is_busy_started = true;
+ }
+ 
+ static void ufshcd_clk_scaling_update_busy(struct ufs_hba *hba)
+diff --git a/drivers/usb/typec/ucsi/ucsi.c b/drivers/usb/typec/ucsi/ucsi.c
+index 1787fae64599a488f730447279e3d5bd538b7916..1938df1735871a2917a30f209c45014bb6f3c72d 100644
+--- a/drivers/usb/typec/ucsi/ucsi.c
++++ b/drivers/usb/typec/ucsi/ucsi.c
+@@ -1402,7 +1402,11 @@ static void ucsi_partner_change(struct ucsi_connector *con)
+ static int ucsi_check_connection(struct ucsi_connector *con)
+ {
+ 	u8 prev_state = UCSI_CONSTAT(con, CONNECTED);
++	u8 prev_dir = UCSI_CONSTAT(con, PWR_DIR);
++	u8 prev_partner = UCSI_CONSTAT(con, PARTNER_TYPE);
++	bool prev_usb = UCSI_CONSTAT(con, PARTNER_FLAG_USB);
+ 	bool retry_orientation = con->orientation_failed;
++	bool update_role = false;
+ 	int ret;
+ 
+ 	ret = ucsi_get_connector_status(con, false);
+@@ -1411,13 +1415,30 @@ static int ucsi_check_connection(struct ucsi_connector *con)
+ 		return ret;
+ 	}
+ 
++	/*
++	 * This read replaces the same status used to detect a power role
++	 * change in the notification worker. If the check sees a new source
++	 * state first, the later notification may see no edge at all.
++	 */
++	if ((con->ucsi->quirks & UCSI_REQUIRE_USB_DATA) &&
++	    prev_state && UCSI_CONSTAT(con, CONNECTED)) {
++		if (prev_dir != UCSI_CONSTAT(con, PWR_DIR)) {
++			typec_set_pwr_role(con->port, UCSI_CONSTAT(con, PWR_DIR));
++			ucsi_port_psy_changed(con);
++			update_role = true;
++		}
++		if (prev_partner != UCSI_CONSTAT(con, PARTNER_TYPE) ||
++		    prev_usb != UCSI_CONSTAT(con, PARTNER_FLAG_USB))
++			update_role = true;
++	}
++
+ 	if (con->orientation_from_gpio && con->ucsi->ops->connector_status &&
+-	    (retry_orientation || prev_state != UCSI_CONSTAT(con, CONNECTED)))
++	    (update_role || retry_orientation || prev_state != UCSI_CONSTAT(con, CONNECTED)))
+ 		con->ucsi->ops->connector_status(con);
+ 
+ 	if (UCSI_CONSTAT(con, CONNECTED)) {
+ 		if (prev_state) {
+-			if (retry_orientation && !con->orientation_failed)
++			if (update_role || (retry_orientation && !con->orientation_failed))
+ 				ucsi_partner_change(con);
+ 			return 0;
+ 		}
+diff --git a/drivers/usb/typec/ucsi/ucsi_glink.c b/drivers/usb/typec/ucsi/ucsi_glink.c
+index 8349da562e0127331b771be349f450389f34923b..ef92b3f0fd61bf905137c48924e07ff23d197297 100644
+--- a/drivers/usb/typec/ucsi/ucsi_glink.c
++++ b/drivers/usb/typec/ucsi/ucsi_glink.c
+@@ -76,6 +76,7 @@ struct pmic_glink_ucsi {
+ 	spinlock_t state_lock;
+ 	bool ucsi_registered;
+ 	bool pd_running;
++	bool reset_pending;
+ 
+ 	int read_result;	/* received register bytes or a negative errno */
+ 	int write_result;
+@@ -358,13 +359,21 @@ static void pmic_glink_ucsi_register(struct work_struct *work)
+ {
+ 	struct pmic_glink_ucsi *ucsi = container_of(work, struct pmic_glink_ucsi, register_work);
+ 	unsigned long flags;
+-	bool pd_running;
++	bool pd_running, reset;
+ 	int ret;
+ 
+ 	spin_lock_irqsave(&ucsi->state_lock, flags);
+ 	pd_running = ucsi->pd_running;
++	reset = ucsi->reset_pending;
++	ucsi->reset_pending = false;
+ 	spin_unlock_irqrestore(&ucsi->state_lock, flags);
+ 
++	/* A DOWN followed by UP can collapse into one register_work run. */
++	if (ucsi->ucsi_registered && reset) {
++		ucsi_unregister(ucsi->ucsi);
++		ucsi->ucsi_registered = false;
++	}
++
+ 	if (!ucsi->ucsi_registered && pd_running) {
+ 		ret = ucsi_register(ucsi->ucsi);
+ 		if (ret) {
+@@ -373,9 +382,6 @@ static void pmic_glink_ucsi_register(struct work_struct *work)
+ 		}
+ 
+ 		ucsi->ucsi_registered = true;
+-	} else if (ucsi->ucsi_registered && !pd_running) {
+-		ucsi_unregister(ucsi->ucsi);
+-		ucsi->ucsi_registered = false;
+ 	}
+ }
+ 
+@@ -406,6 +412,8 @@ static void pmic_glink_ucsi_pdr_notify(void *priv, int state)
+ 
+ 	spin_lock_irqsave(&ucsi->state_lock, flags);
+ 	ucsi->pd_running = (state == SERVREG_SERVICE_STATE_UP);
++	if (!ucsi->pd_running)
++		ucsi->reset_pending = true;
+ 	spin_unlock_irqrestore(&ucsi->state_lock, flags);
+ 	schedule_work(&ucsi->register_work);
+ }
+diff --git a/sound/soc/qcom/qdsp6/q6apm-dai.c b/sound/soc/qcom/qdsp6/q6apm-dai.c
+index 7a2d10ced557567c4ffcec3f5eecfe2bb44ec844..db6d4280b77d109773ef6a01372d043381ed1e97 100644
+--- a/sound/soc/qcom/qdsp6/q6apm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6apm-dai.c
+@@ -906,11 +906,11 @@ static int q6apm_dai_memory_map(struct snd_soc_component *component,
+ 	else
+ 		phys = substream->dma_buffer.addr | (pdata->sid << 32);
+ 
+-	if (graph_id == 2 && substream->stream == SNDRV_PCM_STREAM_CAPTURE && !is_push_pull) {
++	if (graph_id == ylp_pcm_graph_id(substream->stream) && !is_push_pull) {
+ 		struct q6apm *apm = dev_get_drvdata(dev->parent);
+ 
+ 		if (apm->ylp_generation)
+-			return q6apm_mm3_map(dev, substream, phys, buf_max);
++			return q6apm_ylp_map(dev, substream, phys, buf_max);
+ 	}
+ 
+ 	ret = q6apm_map_memory_fixed_region(dev, graph_id, phys, buf_max);
+@@ -960,8 +960,7 @@ static int q6apm_dai_pcm_new(struct snd_soc_component *component, struct snd_soc
+ 		if (is_push_pull)
+ 			size += POS_BUFFER_BYTES;
+ 
+-		if (graph_id == 2 && substream->stream == SNDRV_PCM_STREAM_CAPTURE &&
+-		    !is_push_pull) {
++		if (graph_id == ylp_pcm_graph_id(substream->stream) && !is_push_pull) {
+ 			dma_dev = q6apm_mm3_dma_device(component->dev);
+ 			if (IS_ERR(dma_dev))
+ 				return PTR_ERR(dma_dev);
+@@ -1009,11 +1008,11 @@ static void q6apm_dai_memory_unmap(struct snd_soc_component *component,
+ 		return;
+ 
+ 	graph_id = cpu_dai->driver->id;
+-	if (graph_id == 2 && substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
++	if (graph_id == ylp_pcm_graph_id(substream->stream)) {
+ 		struct q6apm *apm = dev_get_drvdata(component->dev->parent);
+ 
+-		if (apm->ylp_mm3_mapped) {
+-			q6apm_mm3_release(apm, substream);
++		if (apm->ylp_pcm[substream->stream].mapped) {
++			q6apm_ylp_release(apm, substream->stream, substream);
+ 			return;
+ 		}
+ 	}
+diff --git a/sound/soc/qcom/qdsp6/q6apm.c b/sound/soc/qcom/qdsp6/q6apm.c
+index 3b1c8a52d380edcb99d629d63054f1a06c96a28e..3339ffc4a11cef31ba3621f39100c68b863c65ab 100644
+--- a/sound/soc/qcom/qdsp6/q6apm.c
++++ b/sound/soc/qcom/qdsp6/q6apm.c
+@@ -129,7 +129,7 @@ int audioreach_graph_send_cmd_sync(struct q6apm_graph *graph, struct gpr_pkt *pk
+ EXPORT_SYMBOL_GPL(audioreach_graph_send_cmd_sync);
+ 
+ /*
+- * YLP has one ADSP and a single capture path. Audio PD loss can result
++ * YLP has one ADSP for MM3 capture and MM5 playback. Audio PD loss can result
+  * from a failed status query, so a new APM instance alone says nothing
+  * about an unconfirmed CLOSE on the previous one.
+  */
+@@ -138,11 +138,16 @@ struct ylp_apm_graph {
+ 	bool running;
+ };
+ 
++struct ylp_pcm_state {
++	struct ylp_apm_graph graph;
++	struct snd_dma_buffer held;
++	struct platform_device *retired;
++	int unmap_error;
++};
++
+ static DEFINE_MUTEX(ylp_apm_lock);
+-static struct ylp_apm_graph ylp_mm3, ylp_tx3;
+-static struct snd_dma_buffer ylp_held;
+-static struct platform_device *ylp_retired;
+-static int ylp_unmap_error;
++static struct ylp_apm_graph ylp_tx3, ylp_dp0;
++static struct ylp_pcm_state ylp_pcm[2];
+ static u64 ylp_generation = 1;
+ static bool ylp_stopping;
+ static void *ylp_ssr;
+@@ -152,24 +157,29 @@ static struct ylp_apm_graph *ylp_graph(struct q6apm *apm, u32 id)
+ 	if (!apm->ylp_generation)
+ 		return NULL;
+ 	if (id == 2)
+-		return &ylp_mm3;
++		return &ylp_pcm[SNDRV_PCM_STREAM_CAPTURE].graph;
++	if (id == 4)
++		return &ylp_pcm[SNDRV_PCM_STREAM_PLAYBACK].graph;
+ 	if (id == TX_CODEC_DMA_TX_3)
+ 		return &ylp_tx3;
++	if (id == DISPLAY_PORT_RX_0)
++		return &ylp_dp0;
+ 	return NULL;
+ }
+ 
+-static void ylp_mm3_free_held(void)
++static void ylp_pcm_free_held(struct ylp_pcm_state *state)
+ {
+ 	lockdep_assert_held(&ylp_apm_lock);
+-	if (ylp_held.area)
+-		snd_dma_free_pages(&ylp_held);
+-	ylp_held = (struct snd_dma_buffer){};
+-	ylp_unmap_error = 0;
++	if (state->held.area)
++		snd_dma_free_pages(&state->held);
++	state->held = (struct snd_dma_buffer){};
++	state->unmap_error = 0;
+ }
+ 
+ static int ylp_apm_notify(struct notifier_block *nb, unsigned long event, void *data)
+ {
+-	struct platform_device *retired = NULL;
++	struct platform_device *retired[2] = {};
++	int stream;
+ 
+ 	scoped_guard(mutex, &ylp_apm_lock) {
+ 		if (event == QCOM_SSR_BEFORE_SHUTDOWN) {
+@@ -178,18 +188,24 @@ static int ylp_apm_notify(struct notifier_block *nb, unsigned long event, void *
+ 			ylp_stopping = false;
+ 		} else if (event == QCOM_SSR_AFTER_SHUTDOWN && ylp_stopping) {
+ 			ylp_stopping = false;
+-			ylp_mm3_free_held();
+-			retired = ylp_retired;
+-			ylp_retired = NULL;
++			for_each_pcm_streams(stream) {
++				struct ylp_pcm_state *state = &ylp_pcm[stream];
++
++				ylp_pcm_free_held(state);
++				retired[stream] = state->retired;
++				state->retired = NULL;
++				state->graph = (struct ylp_apm_graph){};
++			}
+ 			ylp_generation++;
+-			ylp_mm3 = (struct ylp_apm_graph){};
+ 			ylp_tx3 = (struct ylp_apm_graph){};
++			ylp_dp0 = (struct ylp_apm_graph){};
+ 		}
+ 	}
+ 
+ 	/* Never call platform bus notifiers under the graph state lock. */
+-	if (retired)
+-		platform_device_unregister(retired);
++	for_each_pcm_streams(stream)
++		if (retired[stream])
++			platform_device_unregister(retired[stream]);
+ 
+ 	return NOTIFY_OK;
+ }
+@@ -577,20 +593,22 @@ static int __q6apm_unmap_memory_fixed_region(struct q6apm *apm, unsigned int gra
+ 						    &info->mem_map_handle);
+ }
+ 
+-static int ylp_mm3_unmap(struct q6apm *apm, u32 *handle)
++static int ylp_pcm_unmap(struct q6apm *apm, int stream, u32 *handle)
+ {
++	struct ylp_apm_graph *state = &ylp_pcm[stream].graph;
++	int id = ylp_pcm_graph_id(stream);
+ 	int ret;
+ 
+ 	scoped_guard(mutex, &ylp_apm_lock) {
+ 		if (apm->ylp_generation != ylp_generation)
+ 			return -ESHUTDOWN;
+-		ret = ylp_mm3.running ? ylp_mm3.close_error : 0;
++		ret = state->running ? state->close_error : 0;
+ 	}
+ 	if (ret == -ENOMEM || ret == -EAGAIN) {
+ 		struct audioreach_graph graph = {
+ 			.apm = apm,
+-			.info = idr_find(&apm->graph_info_idr, 2),
+-			.id = 2,
++			.info = idr_find(&apm->graph_info_idr, id),
++			.id = id,
+ 		};
+ 
+ 		if (graph.info)
+@@ -603,69 +621,74 @@ static int ylp_mm3_unmap(struct q6apm *apm, u32 *handle)
+ 	return q6apm_unmap_handle(apm, handle);
+ }
+ 
+-int q6apm_mm3_map(struct device *dev, struct snd_pcm_substream *substream,
++int q6apm_ylp_map(struct device *dev, struct snd_pcm_substream *substream,
+ 		  phys_addr_t phys, size_t size)
+ {
+ 	struct q6apm *apm = dev_get_drvdata(dev->parent);
++	int stream = substream->stream;
++	struct ylp_pcm_map *map = &apm->ylp_pcm[stream];
++	struct ylp_pcm_state *state = &ylp_pcm[stream];
+ 	int ret;
+ 
+-	if (apm->ylp_capture)
++	if (map->owner)
+ 		return -EBUSY;
+ 
+ 	/* Retry an unsent release only on the original APM and DMA device. */
+ 	scoped_guard(mutex, &ylp_apm_lock) {
+ 		if (apm->ylp_generation != ylp_generation)
+ 			return -ESHUTDOWN;
+-		ret = ylp_unmap_error;
+-		if (ret && (!apm->ylp_retry_handle ||
+-			    ylp_held.dev.dev != substream->dma_buffer.dev.dev))
++		ret = state->unmap_error;
++		if (ret && (!map->retry_handle ||
++			    state->held.dev.dev != substream->dma_buffer.dev.dev))
+ 			return ret;
+ 	}
+ 	if (ret) {
+-		ret = ylp_mm3_unmap(apm, &apm->ylp_retry_handle);
++		ret = ylp_pcm_unmap(apm, stream, &map->retry_handle);
+ 		guard(mutex)(&ylp_apm_lock);
+ 		if (apm->ylp_generation != ylp_generation)
+ 			return -ESHUTDOWN;
+ 		if (ret) {
+ 			if (ret != -ENOMEM && ret != -EAGAIN)
+-				apm->ylp_retry_handle = 0;
+-			ylp_unmap_error = ret;
++				map->retry_handle = 0;
++			state->unmap_error = ret;
+ 			return ret;
+ 		}
+-		ylp_mm3_free_held();
++		ylp_pcm_free_held(state);
+ 	}
+ 
+-	ret = __q6apm_map_memory_fixed_region(dev, 2, phys, size, false);
++	ret = __q6apm_map_memory_fixed_region(dev, ylp_pcm_graph_id(stream), phys, size, false);
+ 	if (!ret) {
+-		apm->ylp_mm3_mapped = true;
+-		apm->ylp_capture = substream;
++		map->mapped = true;
++		map->owner = substream;
+ 	}
+ 
+ 	return ret;
+ }
+-EXPORT_SYMBOL_GPL(q6apm_mm3_map);
++EXPORT_SYMBOL_GPL(q6apm_ylp_map);
+ 
+ /*
+  * ASoC disconnects the streams first. The component can unmap before the
+  * topology disappears, or PCM destruction can get here first on unwind.
+  * Hand ALSA its fixed buffer back only once the remote end has let go.
+  */
+-void q6apm_mm3_release(struct q6apm *apm, struct snd_pcm_substream *substream)
++void q6apm_ylp_release(struct q6apm *apm, int stream, struct snd_pcm_substream *substream)
+ {
+-	struct snd_pcm_substream *owner = apm->ylp_capture;
++	struct ylp_pcm_map *map = &apm->ylp_pcm[stream];
++	struct ylp_pcm_state *state = &ylp_pcm[stream];
++	struct snd_pcm_substream *owner = map->owner;
+ 	struct audioreach_graph_info *info;
+ 	int ret;
+ 
+ 	if (!owner || (substream && owner != substream))
+ 		return;
+ 
+-	info = idr_find(&apm->graph_info_idr, 2);
+-	ret = info ? ylp_mm3_unmap(apm, &info->mem_map_handle) : -ENODEV;
++	info = idr_find(&apm->graph_info_idr, ylp_pcm_graph_id(stream));
++	ret = info ? ylp_pcm_unmap(apm, stream, &info->mem_map_handle) : -ENODEV;
+ 	/* An unsent command may be retried by pcm_free while the ID is live. */
+ 	if (!substream && (ret == -ENOMEM || ret == -EAGAIN))
+ 		return;
+ 
+-	apm->ylp_capture = NULL;
++	map->owner = NULL;
+ 	if (!ret)
+ 		return;
+ 
+@@ -673,19 +696,20 @@ void q6apm_mm3_release(struct q6apm *apm, struct snd_pcm_substream *substream)
+ 	if (apm->ylp_generation != ylp_generation)
+ 		return;
+ 
+-	dev_err(apm->dev, "MM3 buffer release unconfirmed (%d), retaining until ADSP stop\n", ret);
+-	ylp_unmap_error = ret;
++	dev_err(apm->dev, "MM%d buffer release unconfirmed (%d), retaining until ADSP stop\n",
++		ylp_pcm_graph_id(stream) + 1, ret);
++	state->unmap_error = ret;
+ 	if (info && (ret == -ENOMEM || ret == -EAGAIN))
+-		apm->ylp_retry_handle = info->mem_map_handle;
+-	ylp_held = owner->dma_buffer;
++		map->retry_handle = info->mem_map_handle;
++	state->held = owner->dma_buffer;
+ 	owner->dma_buffer = (struct snd_dma_buffer){};
+ }
+-EXPORT_SYMBOL_GPL(q6apm_mm3_release);
++EXPORT_SYMBOL_GPL(q6apm_ylp_release);
+ 
+ /*
+  * The DAI is a child of the audio service. PDR can remove both before
+  * ADSP has stopped. A device reference alone cannot keep DMA ops or the
+- * IOVA space alive. Give the fixed MM3 buffer its own DMA client in the
++ * IOVA space alive. Give the two fixed rings a shared DMA client in the
+  * same domain, with the exact same OF stream specifiers as the DAI.
+  */
+ #define YLP_MM3_DMA_NAME "q6apm-mm3-dma"
+@@ -754,9 +778,16 @@ void q6apm_mm3_detach(void *data)
+ 	/* The component and its PCMs have been disconnected by now. */
+ 	apm->ylp_dma = NULL;
+ 	scoped_guard(mutex, &ylp_apm_lock) {
+-		if (ylp_held.area && ylp_held.dev.dev == &dma->dev) {
+-			ylp_retired = dma;
+-			return;
++		int stream;
++
++		/* Retire a shared client once, even if both rings remain mapped. */
++		for_each_pcm_streams(stream) {
++			struct ylp_pcm_state *state = &ylp_pcm[stream];
++
++			if (state->held.area && state->held.dev.dev == &dma->dev) {
++				state->retired = dma;
++				return;
++			}
+ 		}
+ 	}
+ 	platform_device_unregister(dma);
+@@ -1420,12 +1451,14 @@ static void q6apm_audio_remove(struct snd_soc_component *component)
+ {
+ 	struct q6apm *apm = dev_get_drvdata(component->dev);
+ 	struct audioreach_graph_info *info;
+-	int id;
++	int id, stream;
+ 
+ 	/* Save the result while the topology still owns the map handles. */
+ 	idr_for_each_entry(&apm->graph_info_idr, info, id) {
+-		if (id == 2 && apm->ylp_mm3_mapped) {
+-			q6apm_mm3_release(apm, NULL);
++		stream = id == 2 ? SNDRV_PCM_STREAM_CAPTURE : SNDRV_PCM_STREAM_PLAYBACK;
++
++		if (id == ylp_pcm_graph_id(stream) && apm->ylp_pcm[stream].mapped) {
++			q6apm_ylp_release(apm, stream, NULL);
+ 			continue;
+ 		}
+ 		__q6apm_unmap_memory_fixed_region(apm, id, false);
+@@ -1435,7 +1468,8 @@ static void q6apm_audio_remove(struct snd_soc_component *component)
+ 	/* remove topology */
+ 	snd_soc_tplg_component_remove(component);
+ 	audioreach_tplg_cleanup(apm);
+-	apm->ylp_mm3_mapped = !!apm->ylp_capture;
++	for_each_pcm_streams(stream)
++		apm->ylp_pcm[stream].mapped = !!apm->ylp_pcm[stream].owner;
+ }
+ 
+ #define APM_AUDIO_DRV_NAME "q6apm-audio"
+@@ -1556,10 +1590,10 @@ static int __init apm_init(void)
+ 	int ret;
+ 
+ 	if (of_machine_is_compatible("honor,ylp-w00")) {
+-		/* A missing DMA client only affects MM3, not other APM users. */
++		/* Only YLP MM3 and MM5 need this DMA client. */
+ 		ylp_dma_status = platform_driver_register(&ylp_mm3_dma_driver);
+ 		if (ylp_dma_status)
+-			pr_warn("q6apm: MM3 DMA registration failed: %d\n", ylp_dma_status);
++			pr_warn("q6apm: YLP PCM DMA registration failed: %d\n", ylp_dma_status);
+ 		if (IS_REACHABLE(CONFIG_QCOM_RPROC_COMMON)) {
+ 			ylp_ssr = qcom_register_ssr_notifier("lpass", &ylp_apm_nb);
+ 			if (IS_ERR(ylp_ssr)) {
+diff --git a/sound/soc/qcom/qdsp6/q6apm.h b/sound/soc/qcom/qdsp6/q6apm.h
+index d16b91fcd37ae5317acf5659263bea8e73e475a3..743a7aa07a0a93aa745bab2d0e8686f4b1524298 100644
+--- a/sound/soc/qcom/qdsp6/q6apm.h
++++ b/sound/soc/qcom/qdsp6/q6apm.h
+@@ -90,6 +90,13 @@ struct q6apm_cmd {
+ 	u32 value;
+ };
+ 
++/* YLP has one fixed AudioReach ring in each direction. */
++struct ylp_pcm_map {
++	struct snd_pcm_substream *owner;
++	u32 retry_handle;
++	bool mapped;
++};
++
+ struct q6apm {
+ 	struct device *dev;
+ 	gpr_port_t *port;
+@@ -98,10 +105,8 @@ struct q6apm {
+ 	struct mutex lock;
+ 
+ 	u64 ylp_generation;
+-	u32 ylp_retry_handle;
+-	bool ylp_mm3_mapped;
++	struct ylp_pcm_map ylp_pcm[2];
+ 	struct platform_device *ylp_dma;
+-	struct snd_pcm_substream *ylp_capture;
+ 	struct device_node *dais_node;
+ 	struct list_head widget_list;
+ 	struct list_head control_list;
+@@ -183,9 +188,14 @@ int q6apm_write_async(struct q6apm_graph *graph, uint32_t len, uint32_t msw_ts,
+ 		      uint32_t lsw_ts, uint32_t wflags);
+ 
+ /* Memory Map related */
+-int q6apm_mm3_map(struct device *dev, struct snd_pcm_substream *substream,
++static inline int ylp_pcm_graph_id(int stream)
++{
++	return stream == SNDRV_PCM_STREAM_CAPTURE ? 2 : 4;
++}
++
++int q6apm_ylp_map(struct device *dev, struct snd_pcm_substream *substream,
+ 		  phys_addr_t phys, size_t size);
+-void q6apm_mm3_release(struct q6apm *apm, struct snd_pcm_substream *substream);
++void q6apm_ylp_release(struct q6apm *apm, int stream, struct snd_pcm_substream *substream);
+ struct device *q6apm_mm3_dma_device(struct device *dev);
+ void q6apm_mm3_detach(void *data);
+ int q6apm_map_memory_fixed_region(struct device *dev,

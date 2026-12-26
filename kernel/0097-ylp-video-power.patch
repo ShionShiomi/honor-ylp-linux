@@ -1,0 +1,389 @@
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_util.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_util.c
+index c7a5f4a0d05419b40fdb76fff0ce40c5315df199..604c54e606c70f42014b9e302d2ebfd9b8fd09ff 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_util.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_util.c
+@@ -608,6 +608,27 @@ const struct dpu_csc_cfg dpu_csc10_YUV2RGB_601L = {
+ 	{ 0x00, 0x3ff, 0x00, 0x3ff, 0x00, 0x3ff,},
+ };
+ 
++/* BT.709 limited range, rounded to the hardware's signed Q4.9 precision. */
++#define YUV2RGB_709L_MATRIX { \
++	0x00012a00, 0x00000000, 0x0001cb00, \
++	0x00012a00, 0xffffc980, 0xffff7780, \
++	0x00012a00, 0x00021d00, 0x00000000, \
++}
++
++const struct dpu_csc_cfg dpu_csc_YUV2RGB_709L = {
++	.csc_mv = YUV2RGB_709L_MATRIX,
++	.csc_pre_bv = { 0xfff0, 0xff80, 0xff80 },
++	.csc_pre_lv = { 0x10, 0xeb, 0x10, 0xf0, 0x10, 0xf0 },
++	.csc_post_lv = { 0x00, 0xff, 0x00, 0xff, 0x00, 0xff },
++};
++
++const struct dpu_csc_cfg dpu_csc10_YUV2RGB_709L = {
++	.csc_mv = YUV2RGB_709L_MATRIX,
++	.csc_pre_bv = { 0xffc0, 0xfe00, 0xfe00 },
++	.csc_pre_lv = { 0x40, 0x3ac, 0x40, 0x3c0, 0x40, 0x3c0 },
++	.csc_post_lv = { 0x00, 0x3ff, 0x00, 0x3ff, 0x00, 0x3ff },
++};
++
+ const struct dpu_csc_cfg dpu_csc10_rgb2yuv_601l = {
+ 	{
+ 		TO_S15D16(0x0083), TO_S15D16(0x0102), TO_S15D16(0x0032),
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_util.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_util.h
+index 628befc65ce35eae15aa7e1ceb4976fcbe412db8..8e27294f640331fc472361754dd8bcddb2c3a551 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_util.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_util.h
+@@ -30,6 +30,8 @@
+ 
+ extern const struct dpu_csc_cfg dpu_csc_YUV2RGB_601L;
+ extern const struct dpu_csc_cfg dpu_csc10_YUV2RGB_601L;
++extern const struct dpu_csc_cfg dpu_csc_YUV2RGB_709L;
++extern const struct dpu_csc_cfg dpu_csc10_YUV2RGB_709L;
+ extern const struct dpu_csc_cfg dpu_csc10_rgb2yuv_601l;
+ 
+ /*
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+index e96d7eaf24e16961aa441d2fefd34655cbea42e6..cc844820e7a8558fee5ae47797a23d43ebb9019a 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+@@ -14,6 +14,7 @@
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_uapi.h>
+ #include <drm/drm_blend.h>
++#include <drm/drm_color_mgmt.h>
+ #include <drm/drm_damage_helper.h>
+ #include <drm/drm_framebuffer.h>
+ #include <drm/drm_gem_atomic_helper.h>
+@@ -551,20 +552,19 @@ static void _dpu_plane_setup_pixel_ext(struct dpu_hw_scaler3_cfg *scale_cfg,
+ 	}
+ }
+ 
+-static const struct dpu_csc_cfg *_dpu_plane_get_csc(struct dpu_sw_pipe *pipe,
+-						    const struct msm_format *fmt)
++static const struct dpu_csc_cfg *
++_dpu_plane_get_csc(struct dpu_sw_pipe *pipe, const struct msm_format *fmt,
++		   enum drm_color_encoding encoding)
+ {
+-	const struct dpu_csc_cfg *csc_ptr;
++	bool bt709 = encoding == DRM_COLOR_YCBCR_BT709;
+ 
+ 	if (!MSM_FORMAT_IS_YUV(fmt))
+ 		return NULL;
+ 
+-	if (BIT(DPU_SSPP_CSC_10BIT) & pipe->sspp->cap->features)
+-		csc_ptr = &dpu_csc10_YUV2RGB_601L;
+-	else
+-		csc_ptr = &dpu_csc_YUV2RGB_601L;
++	if (test_bit(DPU_SSPP_CSC_10BIT, &pipe->sspp->cap->features))
++		return bt709 ? &dpu_csc10_YUV2RGB_709L : &dpu_csc10_YUV2RGB_601L;
+ 
+-	return csc_ptr;
++	return bt709 ? &dpu_csc_YUV2RGB_709L : &dpu_csc_YUV2RGB_601L;
+ }
+ 
+ static bool _dpu_plane_setup_scaler(struct dpu_sw_pipe *pipe,
+@@ -1478,7 +1478,7 @@ static void dpu_plane_flush_csc(struct dpu_plane *pdpu, struct dpu_sw_pipe *pipe
+ 	if (!pipe->sspp || !pipe->sspp->ops.setup_csc)
+ 		return;
+ 
+-	csc_ptr = _dpu_plane_get_csc(pipe, format);
++	csc_ptr = _dpu_plane_get_csc(pipe, format, pdpu->base.state->color_encoding);
+ 	if (!csc_ptr)
+ 		return;
+ 
+@@ -1983,6 +1983,16 @@ static struct drm_plane *dpu_plane_init_common(struct drm_device *dev,
+ 
+ 	pdpu->catalog = kms->catalog;
+ 
++	/* Only the YUV-capable VIG format list contains NV12. */
++	if (dpu_find_format(DRM_FORMAT_NV12, format_list, num_formats)) {
++		ret = drm_plane_create_color_properties(plane,
++				BIT(DRM_COLOR_YCBCR_BT601) | BIT(DRM_COLOR_YCBCR_BT709),
++				BIT(DRM_COLOR_YCBCR_LIMITED_RANGE),
++				DRM_COLOR_YCBCR_BT601, DRM_COLOR_YCBCR_LIMITED_RANGE);
++		if (ret)
++			return ERR_PTR(ret);
++	}
++
+ 	ret = drm_plane_create_zpos_property(plane, 0, 0, DPU_ZPOS_MAX);
+ 	if (ret)
+ 		DPU_ERROR("failed to install zpos property, rc = %d\n", ret);
+diff --git a/drivers/gpu/drm/msm/msm_fb.c b/drivers/gpu/drm/msm/msm_fb.c
+index 68917c20994faf580667f320d06b562ccd3fee62..25249269d483cec58ce9b40138d84afbd5cc5eaf 100644
+--- a/drivers/gpu/drm/msm/msm_fb.c
++++ b/drivers/gpu/drm/msm/msm_fb.c
+@@ -76,6 +76,19 @@ void msm_framebuffer_describe(struct drm_framebuffer *fb, struct seq_file *m)
+ }
+ #endif
+ 
++/*
++ * A multi-planar framebuffer can reference one GEM object at several
++ * offsets. Only its first plane owns a pin in the shared KMS VM.
++ */
++static int msm_framebuffer_first_plane(const struct drm_framebuffer *fb, int plane)
++{
++	for (int i = 0; i < plane; i++)
++		if (fb->obj[i] == fb->obj[plane])
++			return i;
++
++	return plane;
++}
++
+ /* prepare/pin all the fb's bo's for scanout.
+  */
+ int msm_framebuffer_prepare(struct drm_framebuffer *fb, bool needs_dirtyfb)
+@@ -89,6 +102,12 @@ int msm_framebuffer_prepare(struct drm_framebuffer *fb, bool needs_dirtyfb)
+ 	guard(mutex)(&msm_fb->prepare_lock);
+ 	if (!msm_fb->prepare_count) {
+ 		for (i = 0; i < n; i++) {
++			int first = msm_framebuffer_first_plane(fb, i);
++
++			if (first != i) {
++				msm_fb->iova[i] = msm_fb->iova[first];
++				continue;
++			}
+ 			msm_gem_vma_get(fb->obj[i]);
+ 			ret = msm_gem_get_and_pin_iova(fb->obj[i], vm, &msm_fb->iova[i]);
+ 			if (ret)
+@@ -107,6 +126,8 @@ int msm_framebuffer_prepare(struct drm_framebuffer *fb, bool needs_dirtyfb)
+ err_pin:
+ 	msm_gem_vma_put(fb->obj[i]);
+ 	while (i--) {
++		if (msm_framebuffer_first_plane(fb, i) != i)
++			continue;
+ 		msm_gem_unpin_iova(fb->obj[i], vm);
+ 		msm_gem_vma_put(fb->obj[i]);
+ 	}
+@@ -131,6 +152,8 @@ void msm_framebuffer_cleanup(struct drm_framebuffer *fb, bool needed_dirtyfb)
+ 	memset(msm_fb->iova, 0, sizeof(msm_fb->iova));
+ 
+ 	for (i = 0; i < n; i++) {
++		if (msm_framebuffer_first_plane(fb, i) != i)
++			continue;
+ 		msm_gem_unpin_iova(fb->obj[i], vm);
+ 		msm_gem_vma_put(fb->obj[i]);
+ 	}
+diff --git a/drivers/gpu/drm/msm/msm_gpu.h b/drivers/gpu/drm/msm/msm_gpu.h
+index de6b504e63eb5ea121af6ab31af80a4874156e68..4d113cf4a3eba56ec1702c69aacd437c4c333eea 100644
+--- a/drivers/gpu/drm/msm/msm_gpu.h
++++ b/drivers/gpu/drm/msm/msm_gpu.h
+@@ -168,6 +168,8 @@ struct msm_gpu_devfreq {
+ 
+ 	/** @suspended: tracks if we're suspended */
+ 	bool suspended;
++	/** @idle_deferred: sample unclamped GMU on demand, under devfreq->lock */
++	bool idle_deferred;
+ };
+ 
+ struct msm_gpu {
+diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu_devfreq.c
+index 0c0847a129bb3b88fdf6d33054840b334319e981..edb6bd8007f99da461eb3e9d7a1fda54d63e3a59 100644
+--- a/drivers/gpu/drm/msm/msm_gpu_devfreq.c
++++ b/drivers/gpu/drm/msm/msm_gpu_devfreq.c
+@@ -12,6 +12,8 @@
+ #include <linux/math64.h>
+ #include <linux/units.h>
+ 
++#define MSM_DEVFREQ_IDLE_MS 1
++
+ /*
+  * Power Management:
+  */
+@@ -40,6 +42,18 @@ static int msm_devfreq_target(struct device *dev, unsigned long *freq,
+ 		bool stage;
+ 
+ 		mutex_lock(&df->lock);
++		/*
++		 * Without an idle clamp the GMU keeps the last acknowledged
++		 * rate. Take the shadow only when a new target needs it, after
++		 * the same grace period as idle_work. A zero (unconfirmed)
++		 * rate must still go through the live request path.
++		 */
++		if (df->idle_deferred && !df->suspended &&
++		    ktime_ms_delta(ktime_get(), df->idle_time) >= MSM_DEVFREQ_IDLE_MS) {
++			df->idle_deferred = false;
++			if (!df->idle_freq)
++				df->idle_freq = gpu->funcs->gpu_get_freq(gpu);
++		}
+ 		stage = df->suspended || df->idle_freq;
+ 		ret = gpu->funcs->gpu_set_freq(gpu, opp, stage);
+ 		if (!ret && stage)
+@@ -343,6 +357,7 @@ int msm_devfreq_active(struct msm_gpu *gpu)
+ 	 */
+ 	mutex_lock(&df->devfreq->lock);
+ 
++	df->idle_deferred = false;
+ 	target_freq = df->idle_freq;
+ 
+ 	idle_time = ktime_to_ms(ktime_sub(ktime_get(), df->idle_time));
+@@ -403,12 +418,25 @@ static void msm_devfreq_idle_work(struct kthread_work *work)
+ void msm_devfreq_idle(struct msm_gpu *gpu)
+ {
+ 	struct msm_gpu_devfreq *df = &gpu->devfreq;
++	struct msm_drm_private *priv = gpu->dev->dev_private;
+ 
+ 	if (!has_devfreq(gpu))
+ 		return;
+ 
++	/*
++	 * Avoid waking a worker just to cache an unchanged rate between
++	 * frames. If devfreq is busy, don't block retirement behind it.
++	 */
++	if (gpu->funcs->gpu_set_freq && gpu->funcs->gpu_get_freq &&
++	    !READ_ONCE(priv->gpu_clamp_to_idle) && mutex_trylock(&df->devfreq->lock)) {
++		df->idle_time = ktime_get();
++		df->idle_deferred = true;
++		mutex_unlock(&df->devfreq->lock);
++		return;
++	}
++
+ 	df->idle_time = ktime_get();
+ 
+-	msm_hrtimer_queue_work(&df->idle_work, ms_to_ktime(1),
++	msm_hrtimer_queue_work(&df->idle_work, ms_to_ktime(MSM_DEVFREQ_IDLE_MS),
+ 			       HRTIMER_MODE_REL);
+ }
+diff --git a/drivers/media/platform/qcom/iris/iris_power.c b/drivers/media/platform/qcom/iris/iris_power.c
+index 7cf62eb8951fe74b2800e4b63fb0b5ae7c72dd21..4536b3a488b458acb0370b29121bb4818cdc3ebd 100644
+--- a/drivers/media/platform/qcom/iris/iris_power.c
++++ b/drivers/media/platform/qcom/iris/iris_power.c
+@@ -87,33 +87,85 @@ static int iris_set_clocks(struct iris_inst *inst)
+ 		freq += instance->power.min_freq;
+ 	}
+ 
++	/* Both queues vote. Power-on restores a nonzero request before
++	 * submissions resume. Zero instead selects the startup ceiling.
++	 */
++	if (freq && freq == core->power.clk_freq)
++		return 0;
++
+ 	ret = iris_opp_set_rate(core->dev, freq);
+-	if (!ret)
+-		core->power.clk_freq = freq;
++	/* A failed OPP transition may have partially changed the supplies. */
++	core->power.clk_freq = ret ? 0 : freq;
+ 
+ 	return ret;
+ }
+ 
+-static int iris_scale_clocks(struct iris_inst *inst)
++static int iris_scale_votes(struct iris_inst *inst)
+ {
+ 	const struct vpu_ops *vpu_ops = inst->core->iris_platform_data->vpu_ops;
+ 	struct v4l2_m2m_ctx *m2m_ctx = inst->m2m_ctx;
+ 	struct v4l2_m2m_buffer *buffer, *n;
+ 	struct iris_buffer *buf;
+ 	size_t data_size = 0;
++	int ret;
+ 
+ 	v4l2_m2m_for_each_src_buf_safe(m2m_ctx, buffer, n) {
+ 		buf = to_iris_buffer(&buffer->vb);
+ 		data_size = max(data_size, buf->data_size);
+ 	}
+ 
++	/* Firmware may return all input buffers before the final picture.
++	 * Preserve both contributions on CAPTURE refills and peer requests
++	 * until another packet arrives or the last port actually stops.
++	 */
++	if (!data_size)
++		return iris_set_interconnects(inst);
++
+ 	inst->max_input_data_size = data_size;
+-	if (!inst->max_input_data_size)
+-		return 0;
++	inst->power.min_freq = vpu_ops->calc_freq(inst, data_size);
++	ret = iris_set_clocks(inst);
++	if (ret)
++		return ret;
+ 
+-	inst->power.min_freq = vpu_ops->calc_freq(inst, inst->max_input_data_size);
++	return iris_vote_interconnects(inst);
++}
++
++void iris_release_power(struct iris_inst *inst)
++{
++	struct iris_core *core = inst->core;
++	int ret;
++
++	lockdep_assert_held(&inst->lock);
++	if (inst->active_ports)
++		return;
++
++	/* Retired queues can be released under init_lock. Do not take
++	 * pm_ref_rwsem here: open takes it before init_lock. The core lock
++	 * serializes removal through the entire non-resuming PM reference.
++	 */
++	guard(mutex)(&core->lock);
++
++	inst->max_input_data_size = 0;
++	if (!inst->power.min_freq)
++		return;
++	inst->power.min_freq = 0;
++	inst->power.icc_bw = 0;
++
++	if (core->removing || core->state != IRIS_CORE_INIT || inst->core_error ||
++	    !list_empty(&core->retired))
++		return;
++
++	/* Do not wake the VPU or postpone an already pending autosuspend. */
++	if (pm_runtime_get_if_active(core->dev) <= 0)
++		return;
++
++	ret = iris_set_clocks(inst);
++	if (!ret)
++		ret = iris_set_interconnects(inst);
++	if (ret)
++		dev_warn(core->dev, "failed to adjust stopped session votes: %d\n", ret);
+ 
+-	return iris_set_clocks(inst);
++	__pm_runtime_put_autosuspend(core->dev);
+ }
+ 
+ int iris_scale_power(struct iris_inst *inst)
+@@ -140,9 +192,7 @@ int iris_scale_power(struct iris_inst *inst)
+ 	} else if (inst->core_error) {
+ 		ret = -EIO;
+ 	} else {
+-		ret = iris_scale_clocks(inst);
+-		if (!ret)
+-			ret = iris_vote_interconnects(inst);
++		ret = iris_scale_votes(inst);
+ 	}
+ 	mutex_unlock(&core->lock);
+ 	pm_runtime_put_autosuspend(core->dev);
+diff --git a/drivers/media/platform/qcom/iris/iris_power.h b/drivers/media/platform/qcom/iris/iris_power.h
+index 55212660e72df182d1f4780734d0bb35b5a5ec82..88f9458144969b3171db7d3a83f5c48cb00ac257 100644
+--- a/drivers/media/platform/qcom/iris/iris_power.h
++++ b/drivers/media/platform/qcom/iris/iris_power.h
+@@ -9,5 +9,6 @@
+ struct iris_inst;
+ 
+ int iris_scale_power(struct iris_inst *inst);
++void iris_release_power(struct iris_inst *inst);
+ 
+ #endif
+diff --git a/drivers/media/platform/qcom/iris/iris_vb2.c b/drivers/media/platform/qcom/iris/iris_vb2.c
+index 71dcaead653ded2643c10fdf9507152fed52c78f..95ca62bbd42395dc065bdda68c797c3a01a660db 100644
+--- a/drivers/media/platform/qcom/iris/iris_vb2.c
++++ b/drivers/media/platform/qcom/iris/iris_vb2.c
+@@ -309,6 +309,7 @@ int iris_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
+ 
+ return_buffers:
+ 	iris_helper_buffers_done(inst, q->type, VB2_BUF_STATE_QUEUED);
++	iris_release_power(inst);
+ 	mutex_unlock(&inst->lock);
+ 
+ 	return ret;
+@@ -322,10 +323,9 @@ void iris_vb2_stop_streaming(struct vb2_queue *q)
+ 	if (!inst->closing)
+ 		iris_flush_deferred_buffers(inst, iris_v4l2_type_to_driver(q->type));
+ 	iris_helper_buffers_done(inst, q->type, VB2_BUF_STATE_ERROR);
++	iris_release_power(inst);
+ 
+ 	guard(mutex)(&inst->core->lock);
+-	if (!inst->active_ports)
+-		inst->max_input_data_size = 0;
+ 	if (inst->domain == DECODER && V4L2_TYPE_IS_OUTPUT(q->type)) {
+ 		inst->last_buf_ns = 0;
+ 		inst->frame_rate = MAXIMUM_FPS;
