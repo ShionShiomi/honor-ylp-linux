@@ -67,6 +67,24 @@ The tested return to Fastboot came from Linux. The menu's Fastboot and power
 actions, local shell, Linux B boot and B2 rescue boot have only offline
 coverage. The public ELF has no separate tablet boot test.
 
+## Boot success after switching root
+
+BM01 reads the selected kernel volume. It never marks success, decrements
+a retry counter or changes the firmware slot. Changing the kernel leaves
+the existing firmware success bit in place. The integrated system tracks
+first boot separately by recovery partition and full volume digest. Its
+Linux checks do not read or hash the `boot_a` or `boot_b` payloads.
+
+On the tested A path, early userspace performs a read-only check. A
+one-shot service then verifies that systemd took over the selected
+writable root and checks the slot again. A was already successful on both
+boots, so no update occurred. Only a pending A can qualify for a narrowly
+scoped success update. The primary retry field stays unchanged. The
+only tolerated discrepancy is a previously verified lag in the backup
+retry field. Other discrepancies stop the update. The conditional write
+path was exercised offline for this build. The public preview omits
+the device-specific service and boot integration.
+
 ## The five target partitions
 
 The integrated system uses existing GPT entries. Check the actual partition

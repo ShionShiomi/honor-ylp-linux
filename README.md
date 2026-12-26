@@ -17,8 +17,12 @@ for the integrated system and how the artifacts relate to one another.
 
 ## Current hardware status (2026-12-26)
 
-These results come from several NixOS builds on one YLP-W00 VB.
-**The combined build has only been checked offline.**
+The [latest integrated build](docs/hardware.md#december-26-daily-build)
+booted on one tablet and resumed from USB-connected sleep. The daily
+volume rebuilt from main matches the full volume read back from that
+tablet. The public preview has only been tested offline.
+
+The following results span several builds on the same YLP-W00 VB.
 
 - The integrated [BM01 boot manager](docs/hardware.md#bm01-boot-manager)
   booted Linux A to the desktop. The owner confirmed menu navigation
@@ -30,21 +34,23 @@ These results come from several NixOS builds on one YLP-W00 VB.
   ISP output and PipeWire video. The main camera passed an autofocus scan.
   GNOME Snapshot previewed the front camera. The flash stays disabled
   and the software ISP uses an uncalibrated profile.
-- [Three microphones and six speakers](docs/hardware.md#audio). The tablet
-  tests used manual voice processing and low-volume V9 speaker playback.
-  The new [PipeWire module](docs/build.md#automatic-microphone-processing)
-  starts noise suppression and automatic gain control when an application
-  records the internal microphone. Both stop with the last active stream. Automatic routing has offline coverage only.
-  V9 remains enabled by default on the integrated desktop.
+- [Three microphones and six speakers](docs/hardware.md#audio). A normal
+  recording activated all three inputs with DP unplugged, delivered
+  processed mono audio and released the hardware on stop. See the
+  [optional PipeWire 1.6.12 integration](docs/build.md#optional-dp-audio).
+  Earlier speaker checks covered low-volume V9 playback.
 - [Earlier touchscreen startup and adaptive backlight](docs/hardware.md#desktop-startup).
   On the December 25 test boot, touch input was ready before the login shell.
 - USB-C dual role, including 480 Mbps NCM peripheral and 5 Gbps Host
   mass storage (negotiated USB link rate, not disk throughput).
 - Battery-only s2idle wake, including an overnight 7 h 15 min run with
   83% → 81% indicated charge (about **135 mW** estimated average).
-- [Screen-on power measurements and HEVC tests](docs/hardware.md#screen-on-power-and-video)
-  with Droidloom. A temporary Codec2 build passed the 8-bit and 10-bit
-  output comparisons. The original service remains the default.
+- [GLES rendering and Iris decoding](docs/hardware.md#december-26-daily-build).
+  The 1080p30 H.264 test decoded 1,500 frames without rendering.
+  Charging noise obscured the power difference from screen-on idle.
+- [Droidloom](docs/hardware.md#screen-on-power-and-video) now runs the
+  pinned Codec2 fix on the integrated desktop. Earlier tests compared
+  HEVC 8-bit and 10-bit ByteBuffer output with reference samples.
 
 **[DisplayPort Alt Mode](docs/hardware.md#displayport-alt-mode) is implemented
 and awaits hardware testing.** See [hardware status](docs/hardware.md) for

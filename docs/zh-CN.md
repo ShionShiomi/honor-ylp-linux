@@ -16,12 +16,15 @@
 
 [BM01 启动管理器](boot-layout.zh-CN.md#bm01-菜单)已在集成版平板上从 Linux A 进入 NixOS 桌面。机主另行确认能唤出菜单、移动选项并用电源键确认。选择 Linux A/B 不切换 Android 槽位。菜单默认项只在本轮启动有效，重启恢复封装预设值。公开仓可[构建 ELF 并预览菜单](../u-boot/README.md#build-and-preview)。Linux B、B2 救援、菜单 Fastboot、Shell 和电源动作仍限离线验证。
 
-**本次联合构建只做了离线检查，尚未试启。** [联合内核与项目提交](sources.md)配对制卷，开发线和 main 的 64 MiB 卷逐字节一致，四项载荷与模拟队列通过。[公开构建](build.md#joint-camera-and-audio-checks)可选 `YLP_JOINT=1`，另提供[媒体组件源码](../nixos/media/)。 下列实测来自同一台平板上的不同专项版本。集成桌面用到的固件、校准和完整用户配置不随源码分发。
+**[日用整卷已在同板验收](hardware.md#december-26-daily-build)。** 项目 `73bf9633` 与 Linux `b41cb1985` 从 main 制出的 64 MiB 卷与平板整卷回读逐字节一致，保留原卷和已验收的桌面 `21b65db6`。接线状态下正常挂起 86.743 秒，短按电源键后亮屏，解锁和触控正常。内核与 PCM40 各完成一个周期，原 USB 口重新枚举，UFS MCQ 无故障。未测本版整夜待机。
+
+[补丁与版本](sources.md#board-driver-audit)记录了新增的七组修复。公开源码从 Linux v7.4 重放 93 份补丁，598 项文件与内核 main 一致。[公开构建](build.md#joint-camera-and-audio-checks)可选 `YLP_JOINT=1`，仅做离线验证。以下实测涵盖多次集成构建，所需固件、校准和个人桌面另行配套。
 
 - [三摄](hardware.md#cameras)均通过 RAW10 采集、CPU SoftISP 和 PipeWire 输出。主摄完成对比度自动对焦扫描，GNOME Snapshot 以前摄预览。未保存照片，软件 ISP 仍用未校准配置，闪光灯禁用。
-- [三麦](hardware.md#audio)此前在平板上手动完成 48 kHz 三路录音及弱声增益对照。新版集成桌面在应用录制内置麦克风时自动开启三麦降噪和增益，输出单声道。最后一个录音流暂停或关闭后停止处理，空闲 250 毫秒后挂起采集。主机已用合成音源验证自动启停，平板应用选路、硬件释放和语音质量仍待实测。公开仓提供[可选模块和验证入口](build.md#automatic-microphone-processing)，手动工具保留供诊断。物理同步与阵列几何未验证。
+- [三麦](hardware.md#audio)与 DP 音频共卡。采用[可选的 PipeWire 1.6.12 与 UCM 修正](build.md#optional-dp-audio)后，无外屏时普通录音可启用三路 48 kHz 输入和单声道增强输出。主动中断后确认硬件已释放。脚本对 `pw-cat` 退出码的断言失败，原始回读保留，未复录。音质和物理同步待验。
 - [六扬声器](hardware.md#audio)通过低音量试听及一次插线休眠恢复。集成桌面默认开启 V9，保留原有保护。默认开启后的首次实体输出仍待核验。
-- [亮屏与视频](hardware.md#screen-on-power-and-video)保留 165 Hz、CABL Medium 和原休眠策略。三段静态测量不足以证明净节电。Droidloom 0.1.0-73 临时 Codec2 修复通过 HEVC 8/10 位 ByteBuffer 逐样本比对，验收后恢复原服务。Surface 和 HDR 待验。
+- [亮屏与视频](hardware.md#december-26-daily-build)在 165 Hz、亮度 483、CABL Medium 下，USB 供电时整机估算空闲 3.880 W，无声 H.264 硬解不渲染 3.852 W。差值处于波动范围，无法据此量化硬解增量。
+- [Droidloom 0.1.0-73](hardware.md#screen-on-power-and-video) 的修复版 Codec2 已随集成桌面固定，运行进程与安装文件一致。HEVC 8/10 位逐样本对照来自此前的 ByteBuffer 测试，应用选路、Surface 和 HDR 待验。
 - [USB-C DP Alt Mode](hardware.md#displayport-alt-mode)已实现并完成离线检查，外屏协商、画面、双声道音频、USB 共存、热插拔和休眠恢复均待实机验收。
 
 ### 2026-12-25 更新

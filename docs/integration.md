@@ -195,20 +195,37 @@ interface. The preview lacks the protected speaker stack and leaves this
 policy disabled. The guard refuses entry when these prerequisites are absent.
 
 GNOME and logind request suspend. The prepare step checks the panel, PCM
-ownership and `wakeup_count`. The vendor `systemd-sleep suspend` command
+ownership and `wakeup_count`. An enabled DP output with DPMS On blocks
+entry. A connected dock may remain attached with the output blanked.
+The [tablet resume test](hardware.md#december-26-daily-build) used no
+external display. The vendor `systemd-sleep suspend` command
 issues a single `freeze` request. The kernel coordinates PCM40 with remote
 sleep and unwinds earlier clients on a veto. The finish step checks the
 same invocation, kernel cycle and PCM40 counter. No frozen user process
 has to acknowledge the transition.
 
-The separate PCM40 ALSA module needs the matching board implementation
-and protected speaker data, which are outside this repository. On the
-integrated source, apply the [supply sampling patch](../kernel/pcm40/temperature.patch)
-after the ownership changes. Apply the
-[start cancellation guard](../kernel/pcm40/cancel-start.patch) before
-adding the [sleep client](../kernel/pcm40/sleep.h)
-and applying its [registration patch](../kernel/pcm40/sleep.patch). These patches
-were applied without fuzz. They are independent of the Linux patch series.
+### PCM40 module
+
+The separate PCM40 ALSA module requires the existing board driver
+with counter and ownership changes, plus protected speaker data. These
+inputs are external. Keep this sequence separate from the Linux series.
+
+1. Apply [temperature.patch](../kernel/pcm40/temperature.patch) followed
+   by [cancel-start.patch](../kernel/pcm40/cancel-start.patch).
+2. Copy [sleep.h](../kernel/pcm40/sleep.h) into the module directory
+   and apply [sleep.patch](../kernel/pcm40/sleep.patch). Check that the
+   include sits after `ops36` and before `init36`. The corrected hunk
+   offsets prevent Git from placing the include inside `trigger36`.
+3. Apply [bulk-copy.patch](../kernel/pcm40/bulk-copy.patch) only when
+   `ylp_pcm_sample` passes S16_LE through unchanged. The stream still
+   takes a separate snapshot under the lock. The DSP keeps its own buffer.
+
+For each zero-context patch, use `git apply --check --unidiff-zero`
+before `git apply --unidiff-zero` on a matching source tree. This
+sequence and GNU `patch --batch --forward --fuzz=0 -p1` independently
+reproduced all 24 files used for the integrated module. The final
+`pcm.h` SHA-256 was
+`58dc8ce8e809a2404ba819547684fabae41cb94a6833d3d454ac11d280ee3419`.
 
 The module checks fresh temperature and voltage at startup. During playback
 it requests both after 120 ms and then every five seconds, aligned to the
@@ -221,6 +238,8 @@ module loaded and the sound card registered. Later [V9 tests](hardware.md#audio)
 verified low-volume playback. Recovery from a naturally occurring sampling
 rejection remains unverified. See
 [PCM40 sampling update](hardware.md#pcm40-sampling-update).
+
+### Legacy peripheral graph
 
 The [optional USB watcher](../nixos/usb/) supports systems using the old
 peripheral graph. It stands down on a native data graph, even if an older

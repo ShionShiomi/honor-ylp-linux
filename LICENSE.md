@@ -12,8 +12,8 @@ notices, copyright lines and SPDX identifiers with each file.
 * **kernel/** — Apply patches under the terms of each affected Linux file.
   The upstream [COPYING](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/COPYING?h=v7.4)
   and LICENSES directory explain the kernel default and exceptions.
-  The separate PCM40 sleep client, registration target and the startup
-  cancellation patch for sequence.h use GPL-2.0-only.
+  The separate PCM40 sleep client, registration target, supply sampling,
+  startup cancellation and bulk copy changes use GPL-2.0-only.
   Preserve dual-license choices in bindings, BSD-3-Clause-Clear in wireless
   code and GPL version choices where specified. The config, series and
   checksums describe the build. [CREDITS](kernel/CREDITS) records original
@@ -39,6 +39,12 @@ notices, copyright lines and SPDX identifiers with each file.
   standalone build expression use GPL-2.0-only. AudioReach
   topology input uses BSD-3-Clause. External dependencies, including
   the AudioReach macros, keep their own terms.
+  The optional DP Nix expressions specify GPL-2.0-only. The HiFi UCM
+  delta has no separate license declaration. The ACP changes follow
+  the [PipeWire 1.6.12 source files](https://gitlab.freedesktop.org/pipewire/pipewire/-/tree/1.6.12/spa/plugins/alsa/acp).
+  `acp.c` uses MIT (Wim Taymans, 2020). `alsa-ucm.c` and `alsa-ucm.h` use
+  LGPL-2.1-or-later (Wolfson Microelectronics PLC, 2011, and Feng Wei,
+  Freescale, 2012). The ALSA plugin follows upstream LGPL terms.
 * **Other nixos/ files** — The USB compatibility module, its mock and test script,
   the brightness test and the Python helpers and tests carrying SPDX
   identifiers specify GPL-2.0-only. Other files, including the desktop

@@ -8,10 +8,11 @@ patch series, build and verification record.
 | Input | Revision |
 | --- | --- |
 | Linux v7.4 | `87b69755cfd30f028f8f8822a7f1ea88036f7d88` |
-| Linux port main | `5e924399eb31610b1fd94aea4043543c5c6fd8a8` |
-| Joint boot volume integration | `977e0c7fa3632fd5cfc9d9ebf2df8da4bbe94023` |
-| Integration main at export | `0dbdc200a3573c68e715aacd66ac60e37c5152d4` |
-| Previous public snapshot | `3f14b04a64faf214775e7a44e61a14817bddef15` |
+| Linux port main | `b41cb1985ed040a81ea99d34623e2721ada804cc` |
+| Integration main used to produce the daily volume | `73bf9633966db8c3dbb13d8d37c6e3176692f41d` |
+| First boot of the same volume | `c982f3df48048aaba125f1a5ae72f0c21b1d289f` |
+| Desktop update paired with the volume | `1c8cf98c4f331c778fecd9986b4a138ecfd9199d` |
+| Previous public snapshot | [`5663524a`](https://github.com/ydog0654/honor-ylp-linux/commit/5663524a5c7b9c6f247cfee2a62e6bc21cbdb468) |
 
 The port and integration hashes identify snapshots in separate repositories.
 Only the [upstream commit](../kernel/upstream) is needed to build this
@@ -227,9 +228,48 @@ include the camera utility, voice tools and filter, V9 filter and AudioReach
 topology source. The integrated desktop configuration, modified camera
 stack, device-specific tuning and Droidloom Codec2 service are separate.
 
+## Board driver audit
+
+The audit followed 18 paths across shared resources, suspend, I/O,
+display and media. These seven patches follow 0087 in the Linux series.
+They retain the existing SS3 policy, panel bandwidth margin, Medium CABL
+support and speaker protection.
+
+| Patch | Behavior and scope |
+| --- | --- |
+| [0088](../kernel/0088-ylp-power-votes.patch) | Propagate regulator read errors, preserve CPU limit recheck deadlines, restore bandwidth monitoring and avoid redundant RPMh and interconnect work. |
+| [0089](../kernel/0089-ylp-wake-thermal.patch) | Balance RTC wake references, honor deferred wake setup and handle normalized TSENS mask bits without repeated register reads. |
+| [0090](../kernel/0090-ylp-bus-lifetimes.patch) | Handle partial GLINK frames and short UCSI replies. Reuse GPI and GENI setup where valid and avoid empty UFS frequency work. |
+| [0091](../kernel/0091-ylp-input-bluetooth.patch) | Protect QSH scan layout, propagate Pogo resume failures, reduce T174 processing and use Bluetooth serial write notifications. |
+| [0092](../kernel/0092-ylp-display-gpu.patch) | Coalesce internal-panel CABL events, advance DP AUX reads by acknowledged bytes and batch GPU activity accounting. |
+| [0093](../kernel/0093-ylp-media-queues.patch) | Prioritize CCI errors, skip copies for cancelled camera frames and wake active Iris queues on fatal errors while retaining DMA ownership until safe. |
+| [0094](../kernel/0094-ylp-tx-macro.patch) | Serialize TX clock requests, unwind failed starts and resolve the analog microphone route once per power-up. |
+
+The separate [PCM40 copy change](../kernel/pcm40/bulk-copy.patch)
+targets the external speaker module. See [integration order](integration.md#pcm40-module).
+The [optional DP audio fix](build.md#optional-dp-audio) pairs the
+desktop update above with PipeWire 1.6.12. Neither patch set belongs
+in the Linux series.
+
 ## Public verification
 
-### Desktop microphone update
+### Audit snapshot through 0094
+
+All **93 patches** applied to the pinned Linux v7.4 tree. All **598**
+files in the manifest matched the replay and the corresponding Linux
+main sources byte for byte. The integration used targeted ARM64 builds
+and driver replays. The public export reused those checks and did not
+repeat a full kernel build or boot the preview.
+
+The [media manifest](../nixos/media/files.sha256) covers 35 files.
+The optional ALSA plugin was checked on x86-64 with PipeWire 1.6.12.
+The UCM patch reproduced the integrated HiFi changes. The two desktop
+modules evaluated together for AArch64, retaining camera and fallback
+plugin paths. Host suspend checks covered active and blanked DP output.
+See the [daily results](hardware.md#december-26-daily-build) for the
+separate on-device tests with DP disconnected.
+
+### Earlier desktop microphone update
 
 The [filter and graph](../nixos/media/auto/) and their tests come from the
 integration revision above. The public package wraps the existing MIT voice
@@ -238,11 +278,10 @@ from the private desktop and leaves speakers untouched. The [media manifest](../
 covers the public source files used in this profile. The host plugin and
 [synthetic recording replay](build.md#automatic-microphone-processing)
 passed with PipeWire 1.6.11 and WirePlumber 0.5.19. The integration team
-also ran this test with PipeWire 1.6.12 and WirePlumber 0.5.21. Automatic
-routing still awaits verification on the tablet. The Linux patches, device
-trees and kernel checksums are unchanged.
+also ran this test with PipeWire 1.6.12 and WirePlumber 0.5.21. The
+[subsequent tablet check](hardware.md#audio) covered a single client.
 
-### Joint kernel snapshot
+### Earlier joint kernel snapshot through 0087
 
 The full series of **86 patches** applied to Linux v7.4. All **595** source
 digests matched. The joint ARM64 object and DT checks, Pogo replay and host

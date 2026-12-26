@@ -30,6 +30,18 @@ results are identified separately in the hardware document.
 
 ## 2026-12-26
 
+- Publish the [driver audit series](docs/sources.md#board-driver-audit)
+  through 0094 and the separate PCM40 bulk copy change. The Linux replay
+  covers 93 patches and 598 source digests. Correct the external PCM40
+  sleep patch offsets so Git and GNU patch reproduce the same sources.
+- Pair the [optional MM5 playback fix](docs/build.md#optional-dp-audio)
+  with PipeWire 1.6.12 so the microphone remains available without an
+  external display. Check DP output state before suspend.
+- Record the [integrated daily build](docs/hardware.md#december-26-daily-build),
+  [post-root confirmation](docs/boot-layout.md#boot-success-after-switching-root),
+  connected suspend and wake, three-microphone capture and release,
+  GLES, Iris, power measurements and the running Codec2 revision.
+
 - Publish the [BM01 U-Boot manager](u-boot/README.md), button-driven
   Linux A/B selection, an optional [volume manifest](docs/boot-layout.md#optional-volume-manifest)
   and a reproducible host menu preview. The integrated device booted
@@ -53,7 +65,7 @@ results are identified separately in the hardware document.
 - Record [separate hardware tests](docs/hardware.md#subsystem-tests)
   of RAW capture, software ISP, PipeWire, GNOME Snapshot, manually started
   microphone processing, V9 speaker playback and a version-specific
-  Codec2 change. The combined build has offline coverage only.
+  Codec2 change. The original joint build `977e0c7f` was checked offline.
 
 ## 2026-12-25
 
@@ -94,9 +106,11 @@ Earlier development and exact per-subsystem changes are recorded in
 
 ## 中文索引
 
+- 12 月 26 日同步[全板驱动审计](docs/sources.md#board-driver-audit)和 [MM3/MM5 共卡修正](docs/build.md#optional-dp-audio)。更新[切根后的启动确认](docs/boot-layout.zh-CN.md#切根后的启动确认)、日用卷挂起恢复、硬解功耗与 Codec2 进程核对结果。
+
 - 12 月 26 日发布 [BM01 启动管理器](docs/boot-layout.zh-CN.md#bm01-菜单)、版本清单和主机菜单预览。集成版默认 A 启动和菜单基本交互实测通过。
-- 12 月 26 日增加[三麦自动录音处理](docs/build.md#automatic-microphone-processing)。主机已验证自动启停，平板实测仍限手动录音。
-- 12 月 26 日合入三摄、三麦、扬声器 V9、亮屏优化和 DP 外接显示相关适配。各项[实测范围](docs/zh-CN.md#2026-12-26-更新)分开记录，DP 和联合构建待实机验收。
+- 12 月 26 日增加[三麦自动录音处理](docs/build.md#automatic-microphone-processing)。主机验证自动启停，平板验证无外屏时的采集和释放。
+- 12 月 26 日合入三摄、三麦、扬声器 V9、亮屏优化和 DP 外接显示相关适配。各项[实测范围](docs/zh-CN.md#2026-12-26-更新)分开记录，DP 仍待实机验收。
 - 12 月 25 日：补充中英文启动链、分区与镜像格式。
 - 12 月 24 日：原生 s2idle、RTC、双 PHY OTG、UFS MCQ、165 Hz 显示修正、Android 容器内核选项、文件系统及 PCM40 采样修正。
 - 12 月 22–23 日：7.4 正式版、独立 U-Boot 源码移植、显示管线与传感器集成。

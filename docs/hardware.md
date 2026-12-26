@@ -6,10 +6,10 @@
 
 ## Integrated system status (2026-12-26)
 
-**The combined build and the public source preview have offline coverage
-only.** Each hardware result below comes from a specific build on one
-YLP-W00 VB with its own boot integration, device tree, firmware, modules
-and userspace. The [source guide](sources.md) identifies what is public.
+The [daily build](#december-26-daily-build) ran on a YLP-W00 VB with the
+integrated boot chain, device tree, firmware, modules and desktop. This
+table combines results from several builds on that tablet. The
+[public source preview](sources.md) has offline coverage only.
 
 | Area | Observed on the integrated device | Remaining limits |
 | --- | --- | --- |
@@ -17,13 +17,48 @@ and userspace. The [source guide](sources.md) identifies what is public.
 | Display and GPU | Native dual-DSI 3200 × 2136 at 120/165 Hz and hardware-accelerated Wayland. | [165 Hz fix](#165-hz-peak-bandwidth) followed by no further artifacts reported in daily use; root cause and long-term reliability not established. |
 | Touch and Pogo | Touchscreen, keyboard and touchpad work. The live keymap now maps the Pogo Esc scan to Escape and preserves Back. | Physical Esc after the remap and Android app delivery await testing. Pen pressure and hover are unsupported. |
 | Wi-Fi, Bluetooth and sensors | Wireless traffic, Bluetooth and motion/light sensing demonstrated. | Reconnection and automatic brightness not fully validated; desktop auto-rotation not implemented. |
-| [Audio](#audio) | Three-channel capture, manually started speech processing and V9 speaker playback at low volume. | Automatic recording and release, array synchronization, calibrated audio, analog headsets and PCM40 recovery after a temperature-read rejection. |
+| [Audio](#audio) | Three-channel capture, automatic processing and release with DP unplugged. Earlier low-volume V9 playback. | Speech quality, array synchronization, calibrated audio, analog headsets and PCM40 recovery after a temperature-read rejection. |
 | USB-C | NCM peripheral at 480 Mbps. USB 3.0 storage mounted at a negotiated link rate of 5 Gbps. | An insertion produced a USB 2 path error. USB 2-only Host, both orientations, role changes and 10 Gbps await further testing. |
 | [DisplayPort Alt Mode](#displayport-alt-mode) | Implemented and checked offline. | No on-device negotiation, external picture or sound verified. |
 | Power and suspend | [Battery-only wake](#battery-only-resume) and overnight suspend succeeded; about 135 mW average estimated from the battery gauge. | Exact wake failure mechanism, deep-resource state and repeatability remain open. Peak charge negotiation not characterized. |
-| [Android apps and video](#screen-on-power-and-video) | Droidloom ran on the tablet. A temporary Codec2 build delivered HEVC 8-bit and 10-bit frames matching reference samples. | Surface output, HDR, application decoder selection and net power savings remain unverified. |
+| [Android apps and video](#screen-on-power-and-video) | Droidloom ran on the tablet. The pinned Codec2 process matched the tested fix. Earlier HEVC 8/10-bit ByteBuffer output matched reference samples. | Surface output, HDR, application decoder selection and net power savings remain unverified. |
 | [Cameras](#cameras) | Three RAW streams tested separately, main autofocus, CPU software ISP and PipeWire. GNOME Snapshot previewed the front camera. | Flash disabled. Uncalibrated ISP. No saved-photo, image-quality or long-run test. |
 | Backlight efficiency | Manual brightness and [Medium CABL](integration.md#optional-desktop-sources) demonstrated. | Savings vary with content. Brightness restoration across different saved levels needs further testing. |
+
+### December 26 daily build
+
+The [paired main revisions](sources.md) reproduced the **entire 64 MiB
+recovery_a volume** already read back from the tablet. Its SHA-256 is
+`afd9eff6090b1786dc10575f4d39cd22ca61571aa75f222056479b0df2719c49`.
+The tablet kept that volume and desktop revision `21b65db6`. No additional
+flash or reboot was necessary. The public build does not produce this volume.
+
+| Check | Observation on the integrated system |
+| --- | --- |
+| Boot | Linux `b41cb1985`, 37 bundled modules and two audio topologies matched. The new root confirmed A was already successful. No GPT write occurred. The owner verified display, brightness, touch and Pogo input. |
+| USB-connected suspend | One `s2idle` cycle with the desktop locked, displays off, no external display and no media stream. Linux accounted for **86.743 s** asleep. Entry and resume both returned zero. The kernel and PCM40 counters each advanced once. |
+| Resume | The owner pressed Power once, saw the screen light, unlocked and used touch. NCM reappeared on the same port in the same boot. DSI returned at brightness 483, UFS MCQ reported zero faults, four QSH sensors were present and PCM40 was armed. |
+| GPU and Iris | Adreno 840 passed a GLES pixel check. Iris decoded 1,500 H.264 frames in 50.134 s with zero errors and 3,031 additional interrupts. Both devices returned to runtime suspend. |
+| Microphone and Android container | With DP unplugged, ordinary recording activated three input channels and released the PCM on stop. The running Codec2 executable matched the installed fix. See [audio](#audio) and [video](#screen-on-power-and-video). |
+
+The power comparison used a static 3200 × 2136 desktop at 165 Hz,
+brightness 483 and Medium CABL. Each interval had eight samples five
+seconds apart. The silent 1080p30 H.264 stream went to a null sink.
+Iris was active only during decode. GPU runtime PM reported suspended
+at all 24 sample points.
+
+| Phase | Mean USB input | Mean battery charging | Estimated system power |
+| --- | ---: | ---: | ---: |
+| Screen on, idle | 4.5380 W | 0.6639 W | 3.8740 W |
+| Decode without rendering | 4.4756 W | 0.6234 W | 3.8522 W |
+| Screen on, idle again | 4.5717 W | 0.6859 W | 3.8858 W |
+
+Subtracting signed battery charging power from USB input gave **3.8799 W**
+across both idle intervals. The decode mean was 27.7 mW lower, while its
+median was 8.3 mW higher. The scatter and charging losses prevent an
+estimate of decoder power or savings. One connected resume also leaves
+the exact wake source, deepest-state residency, media restart and
+overnight battery use on this revision open.
 
 ### BM01 boot manager
 
@@ -44,7 +79,7 @@ The [public ELF](../u-boot/README.md#revisions-and-evidence) matched the
 one used for the integrated package after stripping debug information.
 The public build omits the device-specific packaging.
 
-### Combined candidate checked offline
+### Earlier joint build at 977e0c7f
 
 The [joint volume build](sources.md) at project revision `977e0c7f` produced the same 64 MiB recovery
 volume on the integration branch and on main. A readback of the local
@@ -62,11 +97,15 @@ the external display works.
 
 ## Subsystem tests
 
-The following runs used separate Linux 7.4 builds on 2026-12-26. The short
-revisions identify the Linux port used for each test. They do not identify
-the combined source revision.
+The following tests used several Linux 7.4 builds on 2026-12-26. Short
+Linux revisions identify the kernel for each test.
 
 ### Cameras
+
+On the earlier integrated volume `cce3b163` with Linux `b41cb1985`,
+each camera delivered four 640 × 480 RGBA frames through PipeWire in
+sequence. All three returned to their prior device and PM state. The
+autofocus and RAW tests below used a separate build.
 
 On `43ab6615b`, each sensor delivered four consecutive packed RAW10
 frames. CPU SoftISP produced four RGB888 frames per sensor. PipeWire
@@ -103,7 +142,7 @@ These are level changes. They do not measure noise rejection or prove
 physical synchronization, microphone positions or beamforming. That
 build required an explicit command to process speech.
 
-**Automatic microphone path, offline only.** The newer desktop policy
+**Automatic microphone path.** The desktop policy
 routes recordings of the internal MM3 array through a passive PipeWire
 filter. It consumes three channels at 48 kHz and supplies mono speech.
 A host [replay](build.md#automatic-microphone-processing) with synthetic
@@ -115,9 +154,21 @@ restarted processing without a command. An external source
 bypassed the filter, including after removal of the internal source.
 The filter matched the reference engine across three activations with
 variable block sizes. Its 1,920-sample processing delay is 40 ms at 48 kHz.
-End-to-end latency, application routing, physical capture shutdown and
-speech quality still need a tablet test.
-This userspace change keeps the joint boot volume unchanged.
+
+On the tablet, the original shared HiFi profile failed discovery when
+the unplugged DP output was probed before the microphones. The
+[optional ACP and UCM changes](build.md#optional-dp-audio) kept MM3
+available with DP disconnected. A `pw-cat` recording activated all
+three 48 kHz S16_LE inputs and delivered 91,136 processed mono samples,
+8,127 nonzero. No audio was saved. At the check about 694 ms after
+SIGINT the PCM was closed and both sources were suspended.
+
+The test script stopped on exit code 1. PipeWire 1.6.12's `pw-cat`
+exits its main loop on SIGINT and returns zero only after drain. The
+sample and release observations come from that same run. A SoundWire
+parity warning appeared at startup. Its connection to capture is unknown.
+Speech quality, physical synchronization, application-specific routing
+and end-to-end latency remain open.
 
 **Speakers.** On `d9832d7e8`, the six-speaker output passed left/right
 checks and a low-volume comparison with the effect off, V8 and V9.
@@ -146,6 +197,13 @@ all 460,800 YUV samples per clip matched the reference over four frames
 each, using NV12 for Main and P010 for Main 10. Both reached end of
 stream. The test restored the original service. It did not establish
 Surface or HDR output, nor a change in how often apps use the decoder.
+
+The later integrated desktop pins the repaired Codec2 service to its
+matching Droidloom 0.1.0-73 runtime, image and base. Both the installed
+file and running process matched `c875610f` without an override. The
+update check rejected mismatched package sets offline. No live upgrade,
+Android app decoding or Surface comparison ran in this check. The public
+repository omits the service binary and desktop updater.
 
 ### DisplayPort Alt Mode
 

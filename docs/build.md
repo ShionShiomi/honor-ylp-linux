@@ -22,7 +22,7 @@ tools/prepare.sh "$work/upstream" "$work/linux"
 An existing Linux Git repository with [the required commit](../kernel/upstream)
 works in place of `"$work/upstream"`. The script archives that commit
 without changing the input checkout. It applies the [series](../kernel/series)
-in file order, copies [the board sources](../board/) and checks all 595
+in file order, copies [the board sources](../board/) and checks all 598
 listed files. Look for `Verified Linux sources`. A missing commit, patch
 error or hash mismatch stops preparation. Use a fresh destination outside
 any Git checkout for each replay.
@@ -169,8 +169,38 @@ alsatplg -c "$work/mm3-mm5.conf" -o "$work/mm3-mm5.tplg"
 Both variants require 48 kHz S16_LE capture on three channels. The second
 adds two-channel DP playback. The compiler may report unresolved
 `TX_CODEC_DMA_TX_3 Capture` and `DISPLAY_PORT_RX_0 Playback` endpoints.
-The matching DSP port driver supplies them at runtime. Device binding and
-external audio on the combined system remain untested.
+The matching DSP port driver supplies them at runtime. MM3 capture
+worked on the integrated desktop with DP unplugged. External audio
+still awaits a real sink.
+
+### Optional DP audio
+
+Use this only with a combined MM3/MM5 card and the existing
+`YLP-W00-Mic1` UCM2 profile containing `If.dp` and `HDMI0`. The shared
+HiFi profile can otherwise disappear when ACP tries to open an unplugged
+DP output before probing the microphones. The [ALSA SPA change](../nixos/media/optional-dp/)
+skips that probe only for the expected MM5 mapping when a readable
+DP0 jack explicitly reports disconnected. Connected, absent or unreadable
+jack states take the normal probe path. Actual playback still requires
+link training and a working PCM.
+
+Use a separate Nixpkgs checkout with **PipeWire 1.6.12**. The public
+kernel shell supplies 1.6.11 and the plugin rejects that version. From
+the repository root, point `NIXPKGS` at the matching checkout and
+`UCM_ROOT` at a writable staging copy of the existing UCM2 tree.
+
+```sh
+nix-build --no-out-link -I "nixpkgs=$NIXPKGS" -E 'let pkgs = import <nixpkgs> {}; in pkgs.callPackage ./nixos/media/optional-dp {}'
+patch -d "$UCM_ROOT" --batch --forward --fuzz=0 -p1 < nixos/media/optional-dp/HiFi.patch
+```
+
+Install that profile with the desktop's existing `ALSA_CONFIG_UCM2`
+setting pointing to the updated tree. Add
+[`./nixos/media/optional-dp/module.nix`](../nixos/media/optional-dp/module.nix)
+to NixOS `imports`, adjusting the relative path. This puts the ALSA
+plugin first for WirePlumber and keeps PipeWire's camera and fallback
+plugin paths. For processed voice, also import the module below.
+The base UCM tree, board firmware and desktop are separate inputs.
 
 ### Automatic microphone processing
 
