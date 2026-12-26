@@ -15,11 +15,11 @@ An installer, a flashable image and the proprietary inputs are not provided.
 | Linux | [Pinned Linux](../kernel/upstream), [ordered patches](../kernel/series), [board sources](../board/), [pinned toolchain](../shell.nix) | ARM64 Image, preview DTBs and matching modules | Reproducible independently; [build guide](build.md) |
 | BM01 | [Pinned U-Boot](../u-boot/upstream), its patches, board source and defconfig | AArch64 ELF, menu preview | Reproducible independently; [instructions](../u-boot/README.md) |
 | NixOS | [Public minimal ARM64 stage 2 example](../nixos/default.nix), optional board/media components | Minimal system closure and ext4 root image | Evaluates/builds with an appropriate ARM64 builder; not the full desktop |
-| Integrated board | Full production configuration, Linux DT composition, matching local firmware/calibration and board metadata | Production Image, DTB and same-build modules | Composition and local input mapping not yet fully exported |
-| Early userspace | Full stage 1 source, matching modules and local firmware, root/boot parameter pairing | Gzip CPIO initramfs | Complete source/build entry not yet exported |
+| Integrated board | Full production configuration, Linux DT composition, matching local firmware/calibration and board metadata | Production Image, DTB and same-build modules | [Daily build](local-build.md) requires a local base DTB, PCM40 inputs and [firmware](firmware.md) |
+| Early userspace | Full stage 1 source, matching modules and local firmware, root/boot parameter pairing | Gzip CPIO initramfs | [BM01 A-slot builder](../stage1/README.md) with local inputs |
 | Boot integration | BM01 ELF, ARMd carrier, U-Boot control FDT, device selection record; separate rescue sources | Board-specific loader and rescue packages | Packaging and rescue build entry not yet exported |
 | Daily desktop | Full NixOS host configuration, UCM, optional media services, local device data and selected system generation | Integrated root closure | Public optional components only; daily desktop composition not yet fully exported |
-| Volume assembly | Matching Image, Linux DTB, initramfs, command line and intended system generation | Raw ext4 recovery volume and version manifest | Format documented; complete generation from a clean clone not yet exported |
+| Volume assembly | Matching Image, Linux DTB, initramfs, command line and intended system generation | Raw ext4 volume with four files | [Packer](../tools/volume.py) consumes local checksums and omits the optional menu manifest |
 
 Build Linux, BM01 and the minimal NixOS example independently with their
 documented entry points. Do not substitute an optional profile or a
@@ -54,9 +54,9 @@ source paths or extraction tools are published.
 | --- | --- | --- |
 | Adreno 840 | `qcom/gen80200_aqe.fw`, `qcom/gen80200_gmu.bin`, `qcom/gen80200_sqe.fw`, `qcom/kaanapali/gen80200_zap.mbn` | Matching stock vendor filesystem, under `/firmware/` by basename in the tested SP4 archive; integrated build embeds these in Image. Preserve the normal firmware authentication path. |
 | Iris | `qcom/kaanapali/ylp-w00/vpu40_2v.mbn` | Matching vendor filesystem `/firmware/vpu40_2v.mbn` in tested SP4; embedded in integrated Image. |
-| Wi-Fi | `ath12k/WCN7861/hw2.0/` including amss20, auxiliary/PHY code, trace config, regdb and matching board data | Compatible WCN7861 firmware and board data, local early firmware bundle. Exact original source-to-destination mapping still needs to be exported. |
-| Bluetooth | `qca/brhbtfw20.*`, matching board NVM, PERI firmware/NVM and Peach firmware | Same-board radio material, local early firmware bundle. Exact original source mapping still needs to be exported; do not substitute another board's NVM. |
-| Touch | `ilitek/ylp-w00-t174bj320-b2.ili`, `ilitek/ylp-w00-t174bj320.cal` | Matching panel firmware and board tuning material; integrated early firmware bundle. The original packaging/parameter extraction workflow is not published. |
+| Wi-Fi | `ath12k/WCN7861/hw2.0/` including amss20, auxiliary/PHY code, trace config, regdb and matching board data | Compatible WCN7861 firmware and board data, local early firmware bundle. See the [SP4 file map](firmware.md). |
+| Bluetooth | `qca/brhbtfw20.*`, matching board NVM, PERI firmware/NVM and Peach firmware | Same-board radio material, local early firmware bundle. Use the [W00 RF variant](firmware.md) of the NVM. |
+| Touch | `ilitek/ylp-w00-t174bj320-b2.ili`, `ilitek/ylp-w00-t174bj320.cal` | Matching panel firmware and board tuning material; integrated early firmware bundle. See the [SP4 HAL offsets](firmware.md). |
 | Audio and sensors | `qcom/kaanapali/ylp/adsp.mdt`, its matching segment files, `adsp_dtb.mdt` and matching segments; board topology and UCM | Compatible DSP firmware and board resources using the normal verified loader. The public topology/filter sources do not replace the complete protected audio payload or integrated UCM. |
 | Radio regulatory data | `regulatory.db` and matching `regulatory.db.p7s` | Matching signed regulatory files. Keep the pair together. |
 | Local provisioning | Device-specific data, appropriate NixOS configuration and account setup | Supply locally; never copy another device's identity, MAC, calibration, credentials or provisioning record. |

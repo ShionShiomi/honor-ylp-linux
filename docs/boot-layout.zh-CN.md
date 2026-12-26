@@ -2,7 +2,7 @@
 
 [English](boot-layout.md) · [项目导览](zh-CN.md) · [构建](build.md) · [U-Boot 源码](../u-boot/README.md)
 
-本文说明 2026-12-26 在 YLP-W00 VB（SM8850P）实测的 NixOS 启动结构。[公开 BM01 构建](../u-boot/README.md)生成供离线检查的 U-Boot ELF。实机使用另行封装的引导器，含板级控制树和选择记录。本仓不分发该封装、第一阶段、私有固件与校准数据、救援镜像或桌面闭包。
+本文说明 2026-12-26 在 YLP-W00 VB（SM8850P）实测的 NixOS 启动结构。[公开 BM01 构建](../u-boot/README.md)生成供离线检查的 U-Boot ELF。实机使用另行封装的引导器，含板级控制树和选择记录。本仓不分发该封装、[第一阶段](../stage1/README.md)成品、私有固件与校准数据、救援镜像或桌面闭包。
 
 ## 正常启动链
 

@@ -209,6 +209,10 @@ has to acknowledge the transition.
 
 ### PCM40 module
 
+For a complete build from the pinned 23 local inputs, use the
+[offline module recipe](local-build.md). It applies the six prerequisite
+changes before the four changes listed below.
+
 The separate PCM40 ALSA module requires the existing board driver
 with counter and ownership changes, plus protected speaker data. These
 inputs are external. Keep this sequence separate from the Linux series.

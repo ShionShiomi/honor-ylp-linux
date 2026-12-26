@@ -11,11 +11,11 @@
 | Linux | [固定上游](../kernel/upstream)、[有序补丁](../kernel/series)、[板级源码](../board/)、[编译环境](../shell.nix) | ARM64 Image、预览 DTB、配对模块 | 可独立复现，[构建指南](build.md) |
 | BM01 | [固定 U-Boot 上游](../u-boot/upstream)、补丁、板级源码和 defconfig | AArch64 ELF、菜单预览 | 可独立复现，[构建指南](../u-boot/README.md) |
 | NixOS | [最小 ARM64 stage 2 示例](../nixos/default.nix)、可选板级及媒体组件 | 最小系统闭包、ext4 根盘 | 有合适 ARM64 构建器时可构建；不是完整桌面 |
-| 日用板级组合 | 正式配置、Linux 组合 DT、匹配固件与校准、板级元数据 | 正式 Image、DTB 和同批模块 | 组合入口与本地输入映射尚未完整公开 |
-| 第一阶段 | 完整 stage 1 源码、同批模块、本地固件、切根与启动参数配对 | gzip CPIO initramfs | 完整源码与构建入口尚未公开 |
+| 日用板级组合 | 正式配置、Linux 组合 DT、匹配固件与校准、板级元数据 | 正式 Image、DTB 和同批模块 | [日用构建](local-build.md)需本地 Linux 基础树、PCM40 基件和[固件](firmware.md) |
+| 第一阶段 | 完整 stage 1 源码、同批模块、本地固件、切根与启动参数配对 | gzip CPIO initramfs | [已提供只读 A 槽入口](../stage1/README.md)，需配套本地输入 |
 | 引导集成 | BM01 ELF、ARMd 封装、U-Boot 控制 FDT 与设备选择记录；独立救援源码 | 引导与救援封装 | 完整封装与救援构建入口尚未公开 |
 | 日用桌面 | 完整 NixOS 主机配置、UCM、可选媒体服务、本地数据和系统代 | 集成根盘闭包 | 已公开可选组件；完整日用组合尚未公开 |
-| 启动卷封装 | 配对 Image、Linux DTB、initramfs、cmdline 和对应系统代 | 裸 ext4 recovery 卷及版本清单 | 格式已说明；从干净 checkout 一键生成的入口尚未公开 |
+| 启动卷封装 | 配对 Image、Linux DTB、initramfs、cmdline 和对应系统代 | 四文件 ext4 卷 | [封装器](../tools/volume.py)核对本地摘要，不含菜单清单 |
 
 先按各自指南独立构建 Linux、BM01 与最小 NixOS。预览 DTB 或选配配置不等同于实机已验的组合配置。仅编译出内核不代表完整系统已经可以部署。
 
@@ -35,9 +35,9 @@
 | --- | --- | --- |
 | Adreno 840 | `qcom/gen80200_aqe.fw`、`qcom/gen80200_gmu.bin`、`qcom/gen80200_sqe.fw`、`qcom/kaanapali/gen80200_zap.mbn` | 已验 SP4 的 vendor 文件系统中 `/firmware/` 下同 basename 文件；集成版内建于 Image，保持正常固件认证路径。 |
 | Iris 硬解 | `qcom/kaanapali/ylp-w00/vpu40_2v.mbn` | 已验 SP4 的 vendor 文件系统 `/firmware/vpu40_2v.mbn`；集成版内建于 Image。 |
-| Wi-Fi | `ath12k/WCN7861/hw2.0/`，含 amss20、辅助/PHY 代码、trace config、regdb 与配套 board data | 匹配 WCN7861 固件及板级输入，进入本地早期固件包；原始路径与目标映射尚待公开。 |
-| 蓝牙 | `qca/brhbtfw20.*`、板级 NVM、PERI 固件/NVM、Peach 固件 | 同板射频输入，进入本地早期固件包；原始映射尚待公开，不得替用其他板的 NVM。 |
-| 触摸 | `ilitek/ylp-w00-t174bj320-b2.ili`、`ilitek/ylp-w00-t174bj320.cal` | 匹配屏幕的固件与板级调校，进入本地早期固件包；原始封装和参数提取流程尚未公开。 |
+| Wi-Fi | `ath12k/WCN7861/hw2.0/`，含 amss20、辅助/PHY 代码、trace config、regdb 与配套 board data | 匹配 WCN7861 固件及板级输入，进入本地早期固件包；详见[SP4 文件映射](firmware.md)。 |
+| 蓝牙 | `qca/brhbtfw20.*`、板级 NVM、PERI 固件/NVM、Peach 固件 | 同板射频输入，进入本地早期固件包；需[W00 射频调整件](firmware.md)。 |
+| 触摸 | `ilitek/ylp-w00-t174bj320-b2.ili`、`ilitek/ylp-w00-t174bj320.cal` | 匹配屏幕的固件与板级调校，进入本地早期固件包；已核对[SP4 HAL 提取区间](firmware.md)。 |
 | 音频、传感器 | `qcom/kaanapali/ylp/adsp.mdt` 及匹配分段、`adsp_dtb.mdt` 及分段、板级拓扑与 UCM | 配套 DSP 固件和板级资源，使用正常认证加载；已公开拓扑/滤镜源码不等同于完整受保护的音频数据与集成 UCM。 |
 | 射频监管数据库 | `regulatory.db`、匹配的 `regulatory.db.p7s` | 配套签名数据库，必须配对。 |
 | 本地设备配置 | 设备专属数据、NixOS 本机配置、账户初始化 | 本地提供，不复制他人设备标识、MAC、校准、凭据或 provisioning 记录。 |

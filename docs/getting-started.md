@@ -43,7 +43,7 @@ device connection are required for these offline builds.
 | Kernel | ARM64 Image, matching modules and preview DTBs | Not an Android boot image; the integrated tree differs from the base DTB. |
 | U-Boot | AArch64 ELF | Not the deployed loader carrier or the tablet's control tree. |
 | NixOS | Minimal ARM64 stage 2 closure and ext4 root image | Not a complete GNOME desktop or standalone bootable image. |
-| Boot integration | Architecture and format documentation | Board-specific packaging, full stage 1, necessary local firmware/calibration and provisioning are not distributed. |
+| Boot integration | [Stage 1 and ext4 builders](local-build.md) | Board-specific loader packaging, necessary local firmware/calibration and provisioning are not distributed. |
 
 See [the build output descriptions](build.md#3-link-the-kernel-and-modules)
 and [the complete partition map](boot-layout.md). In the verified

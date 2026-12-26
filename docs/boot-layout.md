@@ -6,7 +6,7 @@ This reference covers the YLP-W00 VB (SM8850P) NixOS integration tested on
 2026-12-26. The [public BM01 build](../u-boot/README.md) produces a U-Boot
 ELF for offline inspection. The tablet test used a separately packaged
 loader with its board control tree and selection record. The package,
-stage 1, private firmware and calibration, rescue images and desktop
+the assembled [stage 1](../stage1/README.md), private firmware and calibration, rescue images and desktop
 closure remain outside this release.
 
 ## Normal boot

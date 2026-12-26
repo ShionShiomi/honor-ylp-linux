@@ -15,6 +15,10 @@ and personal desktop. There is no flashable image. Keep the base DTB off
 a working tablet. See [boot and partition formats](docs/boot-layout.md)
 for the integrated system and how the artifacts relate to one another.
 
+[Offline daily build](docs/local-build.md) documents the integrated kernel,
+external modules, [stage 1](stage1/README.md) and four-file ext4 packer.
+Check the [local firmware map](docs/firmware.md) and board dependencies first.
+
 **Building on an ARM64 tablet?** Follow the [native build and incremental
 update guide](docs/tablet-build.md) or [中文平板构建说明](docs/tablet-build.zh-CN.md).
 The default preview uses the same pinned tools and Kbuild targets on

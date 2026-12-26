@@ -28,6 +28,15 @@ notices, copyright lines and SPDX identifiers with each file.
   copyright 2016 The Inter Project Authors. Keep its [SIL Open Font
   License 1.1](u-boot/manager/ui/Inter-OFL.txt) with the generated glyphs.
   The shell expression, configuration and manifests describe the build.
+* **kernel/identity/** — The MACBT driver specifies GPL-2.0-only.
+  The signed provisioning record remains on the owner's system.
+  The PCM40 preparation patches apply to GPL-2.0-only driver files.
+  The checksums grant no rights to the required external files.
+* **stage1/** — The builder, Nix expressions, fs18, PD sources and slot
+  guard C code specify GPL-2.0-only. Keep the GPL-2.0-or-later notice
+  and attribution in [sha.h](stage1/sha.h), adapted from the pinned
+  U-Boot source. The root selector, early USB script, policy and service
+  templates have no separate license declaration.
 * **pogo/** — GPL-2.0-only as marked in the Python sources.
 * **tools/** — The preparation, build, DT check and test scripts specify
   GPL-2.0-only. The diagnostic helper has no separate license declaration.

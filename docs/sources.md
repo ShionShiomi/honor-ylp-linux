@@ -8,7 +8,9 @@ patch series, build and verification record.
 | Input | Revision |
 | --- | --- |
 | Linux v7.4 | `87b69755cfd30f028f8f8822a7f1ea88036f7d88` |
-| Linux port main | `b41cb1985ed040a81ea99d34623e2721ada804cc` |
+| Linux port used for the current 94 patches | `b3fb17068142719921658aa117e573086894b03d` |
+| Source of the local build inputs and recipes | `c5ed0a0419ed9b3027036537b01fb30e33e6e946` |
+| Linux port used for the retained daily volume | `b41cb1985ed040a81ea99d34623e2721ada804cc` |
 | Integration main used to produce the daily volume | `73bf9633966db8c3dbb13d8d37c6e3176692f41d` |
 | First boot of the same volume | `c982f3df48048aaba125f1a5ae72f0c21b1d289f` |
 | Desktop update paired with the volume | `1c8cf98c4f331c778fecd9986b4a138ecfd9199d` |
