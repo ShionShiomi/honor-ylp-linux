@@ -2,7 +2,7 @@
 
 **YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · [v0.1.1 source release](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.1)**
 
-[中文导览](docs/zh-CN.md) · [Getting started](docs/getting-started.md) · [Hardware status](docs/hardware.md) · [Build](docs/build.md) · [Full-system input checklist](docs/full-build.md) · [Boot layout](docs/boot-layout.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
+[中文导览](docs/zh-CN.md) · [Getting started](docs/getting-started.md) · [Agent guide](docs/agent-guide.md) · [Hardware status](docs/hardware.md) · [Build](docs/build.md) · [Full-system input checklist](docs/full-build.md) · [Boot layout](docs/boot-layout.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
 This independent port contains Linux patches, device trees, a U-Boot port,
 Pogo keyboard and touchpad support, and a minimal NixOS stage 2 example.
@@ -93,6 +93,7 @@ the test conditions, open issues and details of each build.
 | Goal | Read next |
 | --- | --- |
 | Understand the project and reproduce the public source | [Getting started](docs/getting-started.md) |
+| Hand off a reproducible build to an agent | [Agent guide](docs/agent-guide.md) · [中文](docs/agent-guide.zh-CN.md) |
 | Build the kernel, DTBs and optional profiles | [Build guide](docs/build.md) |
 | Understand which image belongs to which layer | [Boot chain and partition formats](docs/boot-layout.md) |
 | Build the independent U-Boot source port | [U-Boot guide](u-boot/README.md) |

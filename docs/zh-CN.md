@@ -1,6 +1,6 @@
 # 荣耀 MagicPad 3 Pro 主线 Linux 适配
 
-[English](../README.md) · [快速开始](getting-started.md#中文快速开始) · [硬件状态](hardware.md) · [启动链与分区](boot-layout.zh-CN.md) · [完整构建依赖](full-build.zh-CN.md) · [贡献指南](../CONTRIBUTING.md#中文) · [更新记录](../CHANGELOG.md)
+[English](../README.md) · [快速开始](getting-started.md#中文快速开始) · [Agent 指南](agent-guide.zh-CN.md) · [硬件状态](hardware.md) · [启动链与分区](boot-layout.zh-CN.md) · [完整构建依赖](full-build.zh-CN.md) · [贡献指南](../CONTRIBUTING.md#中文) · [更新记录](../CHANGELOG.md)
 
 **YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · [v0.1.1 源码发布版](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.1)**
 
@@ -77,6 +77,7 @@ PCM40 在温度读取被拒后的自然恢复、显示稳定性、睡眠重复�
 | 目的 | 阅读 |
 | --- | --- |
 | 第一次接触项目 | [快速开始](getting-started.md#中文快速开始) |
+| 让 Agent 独立接手构建 | [Agent 指南](agent-guide.zh-CN.md) · [English](agent-guide.md) |
 | 构建内核及选择 USB、容器、文件系统配置 | [构建步骤](build.md) |
 | 理解分区、镜像格式和 Linux 如何被引导 | [启动链与分区](boot-layout.zh-CN.md) |
 | 构建 BM01、预览菜单、查阅版本清单 | [U-Boot](../u-boot/README.md) · [清单格式](boot-layout.zh-CN.md#可选版本清单) |

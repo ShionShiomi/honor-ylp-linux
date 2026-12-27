@@ -4,6 +4,8 @@
 
 ## 1. Choose your goal
 
+For a complete handoff to a coding agent, start with the [Agent guide](agent-guide.md) or [中文 Agent 指南](agent-guide.zh-CN.md).
+
 [v0.1.0](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.0) is a source release
 for the HONOR MagicPad 3 Pro YLP-W00 VB (SM8850P). Start with the
 preview target to inspect the port without a tablet. Keep the preview
