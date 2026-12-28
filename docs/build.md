@@ -12,12 +12,19 @@ shell supplies the compiler but does not put the Nix CLI on `PATH`.
 
 For U-Boot, start with the [separate U-Boot guide](../u-boot/README.md).
 It uses its own source repository, shell, compiler and output directory.
-For v0.1.0 builds with local board inputs, follow the [daily build guide](local-build.md).
+For v0.1.2 builds with local board inputs, follow the [daily build guide](local-build.md).
 It covers the integrated kernel, early modules, [stage 1](../stage1/README.md)
 and volume assembly. The [full-system inventory](full-build.md) lists the
 remaining inputs and packaging gaps.
 
 ## 1. Prepare a clean source tree
+
+Use the [v0.1.2 source tag](getting-started.md#2-get-the-source). In an
+existing clean clone, run `git fetch --tags origin` then
+`git switch --detach v0.1.2`. Keep the source manifest and the board
+files from the same revision. The short check builds the WCN7861 suspend
+objects and checks RC0 timing in a separate radio composition. The preview
+base still has PCIe0 disabled.
 
 Start in the host shell. Create the workspace outside Nix's temporary
 directory so the sources and build outputs survive shell exit. Choose a
@@ -39,8 +46,8 @@ tools/prepare.sh "$work/upstream" "$work/linux"
 
 An existing Linux Git repository with [the required commit](../kernel/upstream)
 works in place of `"$work/upstream"`. The script archives that commit
-without changing the input checkout. It applies the 96 [patches](../kernel/series)
-in file order, copies the 42 [board sources](../board/) and checks all 605
+without changing the input checkout. It applies the 99 [patches](../kernel/series)
+in file order, copies the 42 [board sources](../board/) and checks all 627
 listed files. Look for `Verified Linux sources`. A missing commit, patch
 error or hash mismatch stops preparation. Use a fresh destination outside
 any Git checkout for each replay.
@@ -295,6 +302,12 @@ Use the same source tree with a separate output directory per profile.
 The default (`YLP_TRACE=0`) skips detailed suspend sampling. It keeps
 `/proc/ylp_sleep_result`, error propagation and shared memory power votes.
 Stage display, debugfs and dynamic debug remain disabled.
+
+On an integrated YLP-W00, `ylp_sleep.residency=N` is the normal setting.
+The optional live parameter `/sys/module/ylp_sleep/parameters/residency`
+selects PSCI, APSS and SoC boundary samples. It does not measure PCIe L1.2.
+Keep the same sampling choice across power comparisons. A successful
+PSCI request alone cannot establish the duration spent in SS3.
 
 ```sh
 YLP_TRACE=stats tools/build.sh "$work/linux" "$work/stats" check

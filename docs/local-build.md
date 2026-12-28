@@ -3,15 +3,25 @@
 [English inventory](full-build.md) · [中文依赖表](full-build.zh-CN.md) · [Firmware / 固件](firmware.md) · [Licensing / 许可](../LICENSE.md)
 
 Start with the [public preview](build.md) if you have no local inputs.
-The commands below use the v0.1.0 port of Linux v7.4. The kernel
+The commands below use the v0.1.2 port of Linux v7.4. The kernel
 revision for the December 26 retained volume is older. No command here
 installs a system or selects a boot slot. Keep all outputs private.
 
-无同板输入时先按[预览构建](build.md)验证公开代码。下列步骤使用 v0.1.0 发布的
+无同板输入时先按[预览构建](build.md)验证公开代码。下列步骤使用 v0.1.2 发布的
 Linux v7.4 适配源码，12 月 26 日早期留用卷的内核版本另列。以下命令只生成普通文件，不接触
 平板。所有输出留在仓库外的私有目录。
 
 ## 1. Linux
+
+Use a clean `v0.1.2` checkout. The release pairs the updated
+[series](../kernel/series) and [Peach fragment](../board/honor-ylp-w00-peach.dtsi)
+with the PCM40 changes and [Pogo client](../pogo/auto.py). Rebuild the
+matching early and second-stage modules and regenerate the stage 1 sums.
+A matching release string alone does not establish module identity.
+
+请使用干净的 `v0.1.2` 工作树。内核补丁、Peach 板树、PCM40 和 Pogo 服务
+按本版配对，重新生成早期模块、第二阶段模块和第一阶段清单。即使内核
+版本字符串相同，也要核对实际模块摘要。
 
 Run from the checkout root. For offline use, cache the pinned Nixpkgs
 and tool dependencies in advance. In the host shell, set and export
@@ -51,6 +61,16 @@ notes，请使用同次构建的两项文件。
 
 ## 2. Board and modules / 板树与模块
 
+The [composer](../tools/daily/compose.py) verifies the previous joint
+tree, then reads `t-power-on-us` from the compiled dual-radio source
+and copies that one cell to RC0. The final SHA-256 must be
+`66e3ab4a6f98f54722e300f7fa0888316b9abb74eb64e77bfee2513b5634fc60`.
+See [sleep selection and fallback](integration.md#wcn7861-sleep).
+
+组合脚本校验原三摄、DP、三麦组合后，从编译后的双无线板树读取
+`t-power-on-us` 并仅将此属性写入输出文件的 RC0 节点。核对最终摘要
+及 80 µs 取值。默认断联保链，显式全停和可选 WoW 见[待机选择](integration.md#wcn7861-sleep)。
+
 `BASE_DTB` is the previous integrated **Linux** board tree with SHA-256
 `000d922076124a3be4154b477db95f01588e596eedcc6d535c186121ac9f33ce`.
 Set `BASE_DTB` to its absolute path **inside the daily shell**.
@@ -79,6 +99,7 @@ The provider checks a local signed record at runtime. No record is included.
 ```sh
 : "${BASE_DTB:?}"
 python3 -IB tools/daily/compose.py "$WORK/linux" "$BASE_DTB" "$WORK/board.dtb"
+test "$(fdtget -tu "$WORK/board.dtb" /soc@0/pcie@1c00000/pcie@0 t-power-on-us)" = 80
 tools/daily/modules.sh "$WORK" "$WORK/modules"
 mkdir "$WORK/local" "$WORK/payload"
 cp -R "$WORK/modules/early/." "$WORK/local/"

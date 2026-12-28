@@ -61,6 +61,7 @@ dtc -I dts -O dtb -b 0 -Wno-unique_unit_address -Wno-unit_address_vs_reg \
     -Wno-avoid_unnecessary_addr_size -o "$dtb" "$tmp/radio.dts"
 check_common
 expect s /soc@0/pcie@1c00000 status okay
+expect u /soc@0/pcie@1c00000/pcie@0 t-power-on-us 80
 expect s "$pcie" status okay
 expect x "$pcie" vdda-phy-supply "$l3i"
 expect x "$pcie" vdda-pll-supply "$l1d"

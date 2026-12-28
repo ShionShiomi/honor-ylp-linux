@@ -6,7 +6,7 @@
 
 For a complete handoff to a coding agent, start with the [Agent guide](agent-guide.md) or [中文 Agent 指南](agent-guide.zh-CN.md).
 
-[v0.1.0](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.0) is a source release
+[v0.1.2](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.2) is a source release
 for the HONOR MagicPad 3 Pro YLP-W00 VB (SM8850P). Start with the
 preview target to inspect the port without a tablet. Keep the preview
 DTB and U-Boot ELF off a working device. This repository distributes
@@ -33,7 +33,7 @@ git clone https://github.com/ydog0654/honor-ylp-linux.git
 cd honor-ylp-linux
 ```
 
-For the exact v0.1.0 source snapshot, run `git switch --detach v0.1.0`
+For the exact v0.1.2 source snapshot, run `git switch --detach v0.1.2`
 in this checkout. Use `git switch main` to return to the current docs and
 development branch. The [revision table](sources.md) distinguishes the
 public tag from the separate integration commits.
@@ -73,7 +73,7 @@ include the tested conditions. See [Contributing](../CONTRIBUTING.md).
 
 ## 中文快速开始
 
-1. [v0.1.0](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.0) 面向 YLP-W00 VB，仅发布源码。先看[硬件状态](hardware.md)与[启动链、分区、镜像格式](boot-layout.zh-CN.md)。
-2. 在安装 Git 和 Nix 的 ARM64 平板或 x86-64 Linux 主机上执行上面的 clone 命令。需要精确复现首版源码时执行 `git switch --detach v0.1.0`，用 `git switch main` 返回最新文档和主线。按[平板本地构建与增量更新](tablet-build.zh-CN.md)复用工作目录，或按[构建指南](build.md)逐步检查源码和可选配置。U-Boot 使用[独立构建指南](../u-boot/README.md)。
+1. [v0.1.2](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.2) 面向 YLP-W00 VB，仅发布源码。先看[硬件状态](hardware.md)与[启动链、分区、镜像格式](boot-layout.zh-CN.md)。
+2. 在安装 Git 和 Nix 的 ARM64 平板或 x86-64 Linux 主机上执行上面的 clone 命令。需要精确复现本版源码时执行 `git switch --detach v0.1.2`，用 `git switch main` 返回最新文档和主线。按[平板本地构建与增量更新](tablet-build.zh-CN.md)复用工作目录，或按[构建指南](build.md)逐步检查源码和可选配置。U-Boot 使用[独立构建指南](../u-boot/README.md)。
 3. 预览目标生成裸内核、模块和基础设备树。U-Boot ELF 与最小 NixOS 根盘各自独立构建。另有[日用构建入口](local-build.md)可生成第一阶段和 64 MiB 启动卷，需要自行准备匹配的基础设备树、PCM40 输入、固件及系统配对记录。详见[完整构建依赖清单](full-build.zh-CN.md)。
 4. 改动或报告问题时记录源码版本、配置、树变体和真实测试范围，区分离线验证与集成实机结果。详见[贡献指南](../CONTRIBUTING.md#中文)，版本变化见[更新记录](../CHANGELOG.md)。

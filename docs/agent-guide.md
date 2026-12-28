@@ -4,7 +4,7 @@
 
 This is the handoff guide for coding agents and developers reproducing the
 HONOR MagicPad 3 Pro **YLP-W00 VB / SM8850P / ARM64** port. The current public
-source release is v0.1.1, based on Linux v7.4. The objective is to reproduce
+source release is v0.1.2, based on Linux v7.4. The objective is to reproduce
 the available components, identify missing local inputs, and deliver a
 matched build, not to guess an installation method.
 
@@ -71,12 +71,11 @@ ASCII-only paths. Serialize heavy builds and VMs when memory is constrained.
 ```sh
 git clone https://github.com/ydog0654/honor-ylp-linux.git
 cd honor-ylp-linux
-git switch --detach v0.1.1
+git switch --detach v0.1.2
 git rev-parse HEAD
 ```
 
-This is a navigation document on main; it need not be present in the selected
-tag. Use the selected revision's own build entry points, ordered patch series,
+Record the tag and its resolved commit. Use the selected revision's own build entry points, ordered patch series,
 configuration and hashes. Check [Linux upstream](../kernel/upstream),
 [series](../kernel/series), [manifest](../kernel/files.sha256), and the
 [separate U-Boot source pin](../u-boot/README.md). Do not substitute a rolling
@@ -136,8 +135,8 @@ and a known-good rollback artifact. Do not garbage-collect their store paths.
 Offline validation checks builds and pairing with ordinary files and targeted
 tests. Physical acceptance is separate: record the tested device, boot route,
 display, touch, storage, audio/video, wireless, USB and suspend/resume results.
-DisplayPort Alt Mode, USB 10 Gbps, Linux B and B2 rescue boot remain
-unaccepted on hardware; flash remains disabled. See [hardware evidence](hardware.md)
+Manual Linux B selection and return to A have been tested. DisplayPort Alt Mode,
+USB 10 Gbps and B2 rescue boot still need hardware tests. Flash remains disabled. See [hardware evidence](hardware.md)
 and the actual receipts for the selected version.
 
 ## 7. Report the outcome

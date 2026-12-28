@@ -9,23 +9,40 @@
 ## Integrated system status
 
 The table combines evidence from several integrated builds on one
-YLP-W00 VB. See [v0.1.0](#v010) for the release boot and media tests
+YLP-W00 VB. See [v0.1.2](#v012) for wireless sleep, [v0.1.0](#v010) for the release boot and media tests
 and [December 26](#december-26-daily-build) for the earlier daily build.
 The [public preview target](build.md) has offline coverage only.
 
 | Area | Observed on the integrated device | Remaining limits |
 | --- | --- | --- |
-| Boot and storage | [BM01](#bm01-boot-manager) booted NixOS from UFS. MCQ and post-suspend storage recovery demonstrated. | Linux B, B2 rescue and menu power actions await device tests. |
+| Boot and storage | [BM01](#bm01-boot-manager) booted NixOS from UFS. MCQ, storage resume, manual Linux B boot and return to A passed. | B2 rescue and menu power actions await device tests. |
 | Display and GPU | Native dual-DSI 3200 × 2136 at 120/165 Hz and hardware-accelerated Wayland. | [165 Hz fix](#165-hz-peak-bandwidth) followed by no further artifacts reported in daily use; root cause and long-term reliability not established. |
 | Touch and Pogo | Touchscreen, keyboard and touchpad work. The live keymap now maps the Pogo Esc scan to Escape and preserves Back. | Physical Esc after the remap and Android app delivery await testing. Pen pressure and hover are unsupported. |
-| Wi-Fi, Bluetooth and sensors | Wireless traffic, Bluetooth and motion/light sensing demonstrated. | Reconnection and automatic brightness not fully validated; desktop auto-rotation not implemented. |
+| Wi-Fi, Bluetooth and sensors | Wireless traffic, Bluetooth and motion/light sensing demonstrated. | Connection retention via WoW and automatic brightness remain unverified. No desktop auto-rotation. |
+| [WCN7861 s2idle](#v012) | PDEV accepted, MHI M3 completed, firmware generation preserved on resume. No L2 timeout in this trial. | Association may drop. L1.2 residency unmeasured. Full shutdown can still time out waiting for L2. |
 | [Audio](#audio) | Three-channel capture, automatic processing and release with DP unplugged. Earlier low-volume V9 playback. | Speech quality, array synchronization, calibrated audio, analog headsets and PCM40 recovery after a temperature-read rejection. |
 | USB-C | NCM peripheral at 480 Mbps. USB 3.0 storage mounted at a negotiated link rate of 5 Gbps. | An insertion produced a USB 2 path error. USB 2-only Host, both orientations, role changes and 10 Gbps await further testing. |
 | [DisplayPort Alt Mode](#displayport-alt-mode) | Implemented and checked offline. | No on-device negotiation, external picture or sound verified. |
-| Power and suspend | [Earlier battery-only tests](#battery-only-resume) included an overnight run estimated at 135 mW. The audit build resumed on a power-key press after 255 seconds. | No new standby power estimate. [PCIe L2 timeout](#v010) remains open. Early wakes stopped after rollback according to the owner. |
+| Power and suspend | [Earlier battery-only tests](#battery-only-resume) included an overnight run estimated at 135 mW. That run predates PDEV. | Long-duration power on this policy and actual SS3 residency need independent measurements. |
 | [Video and Android apps](#v010) | mpv and Firefox used Iris for H.264. One foreground HEVC stream used Surface import in Droidloom. Earlier [ByteBuffer tests](#screen-on-power-and-video) matched 8/10-bit samples. | Apps can still choose software decoding. HDR, sustained playback and net power savings across workloads remain unverified. |
 | [Cameras](#cameras) | Three RAW streams tested separately, main autofocus, CPU software ISP and PipeWire. GNOME Snapshot switched sources and saved three photos. | Flash disabled. ISP parameters estimated. Full calibration, camera resume and long-run tests pending. |
 | Backlight efficiency | Manual brightness and [Medium CABL](integration.md#optional-desktop-sources) demonstrated. | Savings vary with content. Brightness restoration across different saved levels needs further testing. |
+
+### v0.1.2
+
+The owner reported a successful **disconnected** suspend on integrated B
+build `473078a7`, project `24b92a73` and Linux `cf414f201`. This build
+selected PDEV explicitly. The release makes that same path the default
+on YLP-W00. The default change was tested offline, including the fallback
+and failure paths. The public preview keeps PCIe0 disabled.
+
+| What was checked | Result and scope |
+| --- | --- |
+| Target and transport | PDEV suspend and MHI M3 confirmed on the tablet. The firmware generation was unchanged after resume. Wi-Fi may reassociate. |
+| Link | No L2 timeout in that cycle. The retained path skips the L2 request. The full shutdown handshake remains a separate issue. |
+| Power | No direct L1.2 residency, long-duration power or SoC SS3 measurement for this trial. Earlier estimates apply only to their original builds. |
+| Optional WoW | A separate trial received a firmware NACK with reason 0 and fell back to full stop. No connected-standby claim. |
+| Earlier B integration | Manual Linux B selection and return to A, cold Wi-Fi, bidirectional traffic, fixed 165 Hz, touch, H.264 playback with sound, PCM40 drain and reopen, three cameras and independent microphone channels were exercised across builds. |
 
 ### v0.1.0
 
@@ -57,7 +74,7 @@ Earlier suspend tests logged a PCIe L2 timeout (state `0x12`). An
 experimental reset change broke Wi-Fi resume and is excluded. Some earlier
 USB-connected runs woke early. The owner observed no recurrence after
 rollback. The wake source was not established. DisplayPort Alt Mode,
-USB 10 Gbps and Linux B/B2 boot remain unverified on hardware. Camera
+USB 10 Gbps and B2 rescue boot remain unverified on hardware. Camera
 flash stays disabled.
 
 ### December 26 daily build
@@ -108,7 +125,7 @@ The Android A success flag stayed set and the GPT was unchanged. Both boot
 partitions matched their intended contents on readback. This check did not
 include starting the B2 rescue system in `boot_b`. The observed return to
 bootloader Fastboot came from Linux. The menu's Fastboot, reboot, power off,
-local shell, Linux B and rescue paths have only offline coverage.
+local shell and B2 rescue paths have only offline coverage. A later test covered manual Linux B selection and return to A.
 
 The [public ELF](../u-boot/README.md#revisions-and-evidence) matched the
 one used for the integrated package after stripping debug information.

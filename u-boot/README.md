@@ -38,7 +38,8 @@ For the Linux side, the [local build](../docs/local-build.md) covers
 with matching local inputs. The four-file packer omits `/ylp.manifest`.
 Stage 1 requires a successful firmware A slot even when the menu offers
 both Linux volumes. The [v0.1.0 tablet check](../docs/hardware.md#v010)
-covered Linux A. Linux B and B2 rescue boot remain untested on hardware.
+covered Linux A. [Later trials](../docs/hardware.md#v012) covered manual Linux B
+selection and return to A. B2 rescue boot remains untested on hardware.
 
 ## Build and preview
 

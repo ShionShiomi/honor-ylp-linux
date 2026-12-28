@@ -94,3 +94,6 @@
 0095-ylp-camera-experience.patch
 0096-ylp-driver-lifetimes.patch
 0097-ylp-video-power.patch
+0098-ylp-system-pm.patch
+0099-ylp-media-input.patch
+0100-ylp-wcn-standby.patch

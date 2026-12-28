@@ -8,6 +8,8 @@ patch series, build and verification record.
 | Input | Revision |
 | --- | --- |
 | Linux v7.4 | `87b69755cfd30f028f8f8822a7f1ea88036f7d88` |
+| Linux port for v0.1.2 | `462470117e989c05a3cd629ac9ad77d510de4ef8` |
+| Integration main for v0.1.2 | `84dda88a72df3716ded9fc9947a8ef797efbdfb5` |
 | Linux port used for the 96 patches and v0.1.0 daily build | `b8205657a9acdb4f9c740253a7dc2d4f5453a3ab` |
 | Integration main for v0.1.1 (userspace) | `445037c3ce24159baee12bec3795010a6e3ae298` |
 | Integration main for v0.1.0 | `9465565b725bfc495c888963967bc386a3e30ea2` |
@@ -15,7 +17,7 @@ patch series, build and verification record.
 | December 26 integration main | `73bf9633966db8c3dbb13d8d37c6e3176692f41d` |
 | December 26 first boot | `c982f3df48048aaba125f1a5ae72f0c21b1d289f` |
 | December 26 desktop update | `1c8cf98c4f331c778fecd9986b4a138ecfd9199d` |
-| Tagged source release | [v0.1.0](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.0) |
+| Tagged source release | [v0.1.2](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.2) |
 | Previous public snapshot | [`b6285505`](https://github.com/ydog0654/honor-ylp-linux/commit/b6285505c6e4542c720fe7c3f3e8f4fc02424c3e) |
 
 The port and integration hashes identify snapshots in separate repositories.
@@ -26,6 +28,23 @@ the historical gap before 0004. The order matters. Use the complete series
 and the matching [board files](../board/) together.
 
 ## What changed
+
+### v0.1.2
+
+The patch series follows the final integrated files. It excludes the withdrawn
+L23 register sampling and does not require a zero Q6 warm entry before reset.
+A clean replay of **99 patches** and **42 board files** from Linux v7.4
+matched all **627** source entries. The public short ARM64 check and the
+daily board composition passed offline. See [hardware scope](hardware.md#v012)
+for the separate tablet evidence.
+
+| Source | Changes |
+| --- | --- |
+| [0098](../kernel/0098-ylp-system-pm.patch) | RPMh and interconnect resource lifetime, GPI ring ordering, UFS MCQ and Hibern8, USB-C partner state, thermal reads and optional residency sampling |
+| [0099](../kernel/0099-ylp-media-input.patch) | Adreno and DPU, CABL readback, Iris queue and PM ownership, camera CCI, MM3 capture completion, touch and QSH events |
+| [0100](../kernel/0100-ylp-wcn-standby.patch) | PCIe and MHI reset and resume, QRTR, wake IRQ ownership, mac80211 recovery, WCN7861 PDEV default and optional WoW |
+| [Board](../board/honor-ylp-w00-peach.dtsi) and [daily composition](../tools/daily/compose.py) | Carry the 80 µs RC0 power-on time through the integrated DTB |
+| [PCM40](../kernel/pcm40/) and [Pogo](../pogo/auto.py) | Drain on rendered completion, separate monitoring and data requests, reuse open sysfs files for Pogo sensor and display snapshots |
 
 ### v0.1.0
 

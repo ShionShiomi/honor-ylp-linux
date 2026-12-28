@@ -1,0 +1,23 @@
+Subject: [PATCH] ALSA: ylp-pcm40: publish the last draining period after EOS
+
+WR_DONE returns a staging slot. It does not acknowledge rendering.
+Publishing a full final period here lets snd_pcm_update_state() stop
+playback and wake drain waiters before drain27() sees EOS_RENDERED.
+Use the existing tail path and report the full period after that reply.
+
+---
+--- a/pcm.h
++++ b/pcm.h
+@@ -220,0 +221,6 @@
++				/* ALSA stops a drained stream on the last elapsed
++				 * period. Keep it pending until EOS_RENDERED.
++				 */
++				if (sub->runtime->state == SNDRV_PCM_STATE_DRAINING &&
++				    snd_pcm_playback_hw_avail(sub->runtime) == SAMPLES16)
++					break;
+@@ -300,1 +306,4 @@
+-		snd_pcm_stop(sub, SNDRV_PCM_STATE_SETUP);
++		if (held == SAMPLES16)
++			snd_pcm_period_elapsed_under_stream_lock(sub);
++		if (sub->runtime->state == SNDRV_PCM_STATE_DRAINING)
++			snd_pcm_stop(sub, SNDRV_PCM_STATE_SETUP);

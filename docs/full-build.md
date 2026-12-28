@@ -3,7 +3,7 @@
 [中文版](full-build.zh-CN.md) · [Public build](build.md) · [Boot layout](boot-layout.md) · [Integration](integration.md)
 
 This document distinguishes a clean-checkout source build from a complete
-YLP-W00 VB installation. It describes the public v0.1.0 source release
+YLP-W00 VB installation. It describes the public v0.1.2 source release
 and the additional inputs used for the integrated daily build.
 **A clone alone cannot yet reproduce the complete integrated tablet.**
 An installer, a flashable image and the proprietary inputs are not provided.
@@ -108,6 +108,6 @@ user's lawfully supplied local inputs:
    tasks. This document does not supply flashing instructions; an offline
    replay is not an on-device acceptance result.
 
-v0.1.0 is a source release. The public preview is an independent build
+v0.1.2 is a source release. The public preview is an independent build
 target. Reproducing the full installation still requires the steps above. See
 [licensing by directory](../LICENSE.md) and [hardware evidence](hardware.md).

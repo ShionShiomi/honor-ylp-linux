@@ -200,6 +200,8 @@ objects=(
     drivers/pci/controller/dwc/pcie-qcom.o
     drivers/bus/mhi/host/pm.o
     drivers/net/wireless/ath/ath12k/pci.o
+    drivers/net/wireless/ath/ath12k/{core,htc,mhi,wmi,wow}.o
+    net/mac80211/pm.o
     drivers/bluetooth/hci_qca.o
 
     drivers/soundwire/qcom.o

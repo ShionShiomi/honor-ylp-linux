@@ -1,0 +1,30 @@
+Subject: [PATCH] ALSA: ylp-pcm40: avoid rewriting unchanged monitor snapshots
+
+get19 accepts only complete replies and fills get_len bytes before success.
+All readers use that span. Preserve the initial snapshots and flag every
+subsequent change, but leave equal reports in place.
+
+---
+--- a/wire.h
++++ b/wire.h
+@@ -298 +297,0 @@
+-	memset(state.get, 0, sizeof(state.get));
+--- a/sequence.h
++++ b/sequence.h
+@@ -393,6 +393,10 @@
+-		if (state.period && state.report_len[i] != state.get_len - 4)
+-			return -EPROTO;
+-		state.report_len[i] = state.get_len - 4;
+-		if (state.period && memcmp(state.report[i],state.get+4,state.report_len[i]))
+-			delta |= BIT(i);
+-		memcpy(state.report[i],state.get+4,state.report_len[i]);
++		if (state.period) {
++			if (state.report_len[i] != state.get_len - 4)
++				return -EPROTO;
++			if (!memcmp(state.report[i], state.get + 4, state.report_len[i]))
++				continue;
++			delta |= BIT(i);
++		} else {
++			state.report_len[i] = state.get_len - 4;
++		}
++		memcpy(state.report[i], state.get + 4, state.report_len[i]);

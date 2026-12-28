@@ -1,0 +1,3997 @@
+diff --git a/drivers/base/power/power.h b/drivers/base/power/power.h
+index 8823aceeac8b579865f891beb7c5d97288b8472d..07aa5ceb034da727b0db6fc5f5aebb8bb17fc218 100644
+--- a/drivers/base/power/power.h
++++ b/drivers/base/power/power.h
+@@ -30,6 +30,8 @@ extern u64 pm_runtime_active_time(struct device *dev);
+ 					 WAKE_IRQ_DEDICATED_MANAGED | \
+ 					 WAKE_IRQ_DEDICATED_REVERSE)
+ #define WAKE_IRQ_DEDICATED_ENABLED	BIT(3)
++#define WAKE_IRQ_ARMED			BIT(4)
++#define WAKE_IRQ_DEDICATED_SUSPEND	BIT(5)
+ 
+ struct wake_irq {
+ 	struct device *dev;
+diff --git a/drivers/base/power/wakeirq.c b/drivers/base/power/wakeirq.c
+index ad23f0fa5d1a5a9eb49b1af2288ee4908082b13e..9eb8241c747af8b3c7d3965d5aec4461547ebd3c 100644
+--- a/drivers/base/power/wakeirq.c
++++ b/drivers/base/power/wakeirq.c
+@@ -351,6 +351,48 @@ void dev_pm_enable_wake_irq_complete(struct device *dev)
+ 	}
+ }
+ 
++/* The IRQ core rolls back wake_depth on both enable and disable errors. */
++static void dev_pm_set_irq_wake(struct wake_irq *wirq, bool on)
++{
++	bool armed = wirq->status & WAKE_IRQ_ARMED;
++	int ret;
++
++	if (armed == on)
++		return;
++
++	ret = irq_set_irq_wake(wirq->irq, on);
++	if (ret) {
++		dev_warn_ratelimited(wirq->dev, "Failed to %s wake IRQ %d: %d\n",
++				     on ? "arm" : "disarm", wirq->irq, ret);
++		return;
++	}
++
++	if (on)
++		wirq->status |= WAKE_IRQ_ARMED;
++	else
++		wirq->status &= ~WAKE_IRQ_ARMED;
++}
++
++static bool wake_irq_needs_enable(struct wake_irq *wirq)
++{
++	struct irq_data *data;
++
++	if (!(wirq->status & WAKE_IRQ_DEDICATED_ALLOCATED) ||
++	    (wirq->status & WAKE_IRQ_DEDICATED_ENABLED))
++		return false;
++
++	/*
++	 * A level such as PCIe WAKE# may stay asserted until the device
++	 * resumes.  If the irqchip supports it, leave the line disabled
++	 * for IRQ PM to enable while armed and disable before replay.
++	 * Otherwise the wake thread can keep retriggering between
++	 * resume_device_irqs() and dev_pm_disarm_wake_irq().
++	 */
++	data = irq_get_irq_data(wirq->irq);
++	return !irqd_is_level_type(data) ||
++	       !(irq_data_get_irq_chip(data)->flags & IRQCHIP_ENABLE_WAKEUP_ON_SUSPEND);
++}
++
+ /**
+  * dev_pm_arm_wake_irq - Arm device wake-up
+  * @wirq: Device wake-up interrupt
+@@ -364,11 +406,12 @@ void dev_pm_arm_wake_irq(struct wake_irq *wirq)
+ 		return;
+ 
+ 	if (device_may_wakeup(wirq->dev)) {
+-		if (wirq->status & WAKE_IRQ_DEDICATED_ALLOCATED &&
+-		    !(wirq->status & WAKE_IRQ_DEDICATED_ENABLED))
++		if (wake_irq_needs_enable(wirq)) {
+ 			enable_irq(wirq->irq);
++			wirq->status |= WAKE_IRQ_DEDICATED_SUSPEND;
++		}
+ 
+-		enable_irq_wake(wirq->irq);
++		dev_pm_set_irq_wake(wirq, true);
+ 	}
+ }
+ 
+@@ -385,10 +428,11 @@ void dev_pm_disarm_wake_irq(struct wake_irq *wirq)
+ 		return;
+ 
+ 	if (device_may_wakeup(wirq->dev)) {
+-		disable_irq_wake(wirq->irq);
++		dev_pm_set_irq_wake(wirq, false);
+ 
+-		if (wirq->status & WAKE_IRQ_DEDICATED_ALLOCATED &&
+-		    !(wirq->status & WAKE_IRQ_DEDICATED_ENABLED))
++		if (wirq->status & WAKE_IRQ_DEDICATED_SUSPEND) {
++			wirq->status &= ~WAKE_IRQ_DEDICATED_SUSPEND;
+ 			disable_irq_nosync(wirq->irq);
++		}
+ 	}
+ }
+diff --git a/drivers/bus/mhi/host/main.c b/drivers/bus/mhi/host/main.c
+index a10c9df3dfb45c2ac5c3cbeeebe7fb64619daf2a..2a1652f1f5a2ecc79051d08d495491f8e7a0101a 100644
+--- a/drivers/bus/mhi/host/main.c
++++ b/drivers/bus/mhi/host/main.c
+@@ -464,7 +464,7 @@ irqreturn_t mhi_irq_handler(int irq_number, void *dev)
+ 	}
+ 
+ 	er_ctxt = &mhi_cntrl->mhi_ctxt->er_ctxt[mhi_event->er_index];
+-	ptr = le64_to_cpu(er_ctxt->rp);
++	ptr = le64_to_cpu(READ_ONCE(er_ctxt->rp));
+ 
+ 	if (!is_valid_ring_ptr(ev_ring, ptr)) {
+ 		dev_err(&mhi_cntrl->mhi_dev->dev,
+@@ -810,6 +810,29 @@ static void mhi_process_cmd_completion(struct mhi_controller *mhi_cntrl,
+ 	mhi_del_ring_element(mhi_cntrl, mhi_ring);
+ }
+ 
++/* The device publishes completed events by advancing the context RP.
++ * Consume that range before sampling again, including across ring wrap.
++ */
++static struct mhi_ring_element *mhi_event_rp(struct mhi_controller *mhi_cntrl,
++					     struct mhi_ring *ring,
++					     struct mhi_event_ctxt *ctxt)
++{
++	dma_addr_t ptr = le64_to_cpu(READ_ONCE(ctxt->rp));
++	struct mhi_ring_element *rp;
++
++	if (!is_valid_ring_ptr(ring, ptr)) {
++		dev_err(&mhi_cntrl->mhi_dev->dev,
++			"Event ring rp points outside of the event ring\n");
++		return NULL;
++	}
++
++	rp = mhi_to_virtual(ring, ptr);
++	if (rp != ring->rp)
++		dma_rmb();
++
++	return rp;
++}
++
+ int mhi_process_ctrl_ev_ring(struct mhi_controller *mhi_cntrl,
+ 			     struct mhi_event *mhi_event,
+ 			     u32 event_quota)
+@@ -822,7 +845,6 @@ int mhi_process_ctrl_ev_ring(struct mhi_controller *mhi_cntrl,
+ 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
+ 	u32 chan;
+ 	int count = 0;
+-	dma_addr_t ptr = le64_to_cpu(er_ctxt->rp);
+ 
+ 	/*
+ 	 * This is a quick check to avoid unnecessary event processing
+@@ -832,13 +854,10 @@ int mhi_process_ctrl_ev_ring(struct mhi_controller *mhi_cntrl,
+ 	if (unlikely(MHI_EVENT_ACCESS_INVALID(mhi_cntrl->pm_state)))
+ 		return -EIO;
+ 
+-	if (!is_valid_ring_ptr(ev_ring, ptr)) {
+-		dev_err(&mhi_cntrl->mhi_dev->dev,
+-			"Event ring rp points outside of the event ring\n");
++	dev_rp = mhi_event_rp(mhi_cntrl, ev_ring, er_ctxt);
++	if (!dev_rp)
+ 		return -EIO;
+-	}
+ 
+-	dev_rp = mhi_to_virtual(ev_ring, ptr);
+ 	local_rp = ev_ring->rp;
+ 
+ 	while (dev_rp != local_rp) {
+@@ -962,14 +981,11 @@ int mhi_process_ctrl_ev_ring(struct mhi_controller *mhi_cntrl,
+ 		mhi_recycle_ev_ring_element(mhi_cntrl, ev_ring);
+ 		local_rp = ev_ring->rp;
+ 
+-		ptr = le64_to_cpu(er_ctxt->rp);
+-		if (!is_valid_ring_ptr(ev_ring, ptr)) {
+-			dev_err(&mhi_cntrl->mhi_dev->dev,
+-				"Event ring rp points outside of the event ring\n");
+-			return -EIO;
++		if (local_rp == dev_rp) {
++			dev_rp = mhi_event_rp(mhi_cntrl, ev_ring, er_ctxt);
++			if (!dev_rp)
++				return -EIO;
+ 		}
+-
+-		dev_rp = mhi_to_virtual(ev_ring, ptr);
+ 		count++;
+ 	}
+ 
+@@ -994,18 +1010,14 @@ int mhi_process_data_event_ring(struct mhi_controller *mhi_cntrl,
+ 	int count = 0;
+ 	u32 chan;
+ 	struct mhi_chan *mhi_chan;
+-	dma_addr_t ptr = le64_to_cpu(er_ctxt->rp);
+ 
+ 	if (unlikely(MHI_EVENT_ACCESS_INVALID(mhi_cntrl->pm_state)))
+ 		return -EIO;
+ 
+-	if (!is_valid_ring_ptr(ev_ring, ptr)) {
+-		dev_err(&mhi_cntrl->mhi_dev->dev,
+-			"Event ring rp points outside of the event ring\n");
++	dev_rp = mhi_event_rp(mhi_cntrl, ev_ring, er_ctxt);
++	if (!dev_rp)
+ 		return -EIO;
+-	}
+ 
+-	dev_rp = mhi_to_virtual(ev_ring, ptr);
+ 	local_rp = ev_ring->rp;
+ 
+ 	while (dev_rp != local_rp && event_quota > 0) {
+@@ -1037,14 +1049,11 @@ int mhi_process_data_event_ring(struct mhi_controller *mhi_cntrl,
+ 		mhi_recycle_ev_ring_element(mhi_cntrl, ev_ring);
+ 		local_rp = ev_ring->rp;
+ 
+-		ptr = le64_to_cpu(er_ctxt->rp);
+-		if (!is_valid_ring_ptr(ev_ring, ptr)) {
+-			dev_err(&mhi_cntrl->mhi_dev->dev,
+-				"Event ring rp points outside of the event ring\n");
+-			return -EIO;
++		if (local_rp == dev_rp) {
++			dev_rp = mhi_event_rp(mhi_cntrl, ev_ring, er_ctxt);
++			if (!dev_rp)
++				return -EIO;
+ 		}
+-
+-		dev_rp = mhi_to_virtual(ev_ring, ptr);
+ 		count++;
+ 	}
+ 	read_lock_bh(&mhi_cntrl->pm_lock);
+@@ -1131,15 +1140,43 @@ static int mhi_queue(struct mhi_device *mhi_dev, struct mhi_buf_info *buf_info,
+ 	struct mhi_controller *mhi_cntrl = mhi_dev->mhi_cntrl;
+ 	struct mhi_chan *mhi_chan = (dir == DMA_TO_DEVICE) ? mhi_dev->ul_chan :
+ 							     mhi_dev->dl_chan;
++	bool reserve = mhi_cntrl->quiesce_dma;
+ 	unsigned long flags;
+ 	int ret;
+ 
+-	if (unlikely(MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state)))
++	/* A controller retaining live channels across system sleep must
++	 * exclude M3 entry before mapping the buffer and advancing WP.
++	 * Reserve against the final pending check in mhi_pm_suspend().
++	 * Drop pm_lock before taking the channel lock (OOB takes it first).
++	 */
++	if (reserve) {
++		read_lock_irqsave(&mhi_cntrl->pm_lock, flags);
++		/* The RDDM execution environment can precede SYS_ERR. */
++		if (unlikely(mhi_cntrl->ee == MHI_EE_RDDM)) {
++			read_unlock_irqrestore(&mhi_cntrl->pm_lock, flags);
++			return -EIO;
++		}
++		if (unlikely(!(mhi_cntrl->pm_state & (MHI_PM_M0 | MHI_PM_M2)))) {
++			ret = mhi_cntrl->pm_state & (MHI_PM_M3_ENTER | MHI_PM_M3 |
++						    MHI_PM_M3_EXIT) ? -EHOSTDOWN : -EIO;
++			read_unlock_irqrestore(&mhi_cntrl->pm_lock, flags);
++			return ret;
++		}
++		atomic_inc(&mhi_cntrl->pending_pkts);
++		mhi_cntrl->runtime_get(mhi_cntrl);
++		read_unlock_irqrestore(&mhi_cntrl->pm_lock, flags);
++	} else if (unlikely(MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state))) {
+ 		return -EIO;
++	}
+ 
+ 	ret = mhi_gen_tre(mhi_cntrl, mhi_chan, buf_info, mflags);
+-	if (unlikely(ret))
++	if (unlikely(ret)) {
++		if (reserve) {
++			atomic_dec(&mhi_cntrl->pending_pkts);
++			mhi_cntrl->runtime_put(mhi_cntrl);
++		}
+ 		return ret;
++	}
+ 
+ 	read_lock_irqsave(&mhi_cntrl->pm_lock, flags);
+ 
+@@ -1147,19 +1184,23 @@ static int mhi_queue(struct mhi_device *mhi_dev, struct mhi_buf_info *buf_info,
+ 	 * for host->device buffer, balanced put is done on buffer completion
+ 	 * for device->host buffer, balanced put is after ringing the DB
+ 	 */
+-	mhi_cntrl->runtime_get(mhi_cntrl);
++	if (!reserve)
++		mhi_cntrl->runtime_get(mhi_cntrl);
+ 
+ 	/* Assert dev_wake (to exit/prevent M1/M2)*/
+ 	mhi_cntrl->wake_toggle(mhi_cntrl);
+ 
+-	if (mhi_chan->dir == DMA_TO_DEVICE)
++	if (!reserve && mhi_chan->dir == DMA_TO_DEVICE)
+ 		atomic_inc(&mhi_cntrl->pending_pkts);
+ 
+ 	if (likely(MHI_DB_ACCESS_VALID(mhi_cntrl)))
+ 		mhi_ring_chan_db(mhi_cntrl, mhi_chan);
+ 
+-	if (dir == DMA_FROM_DEVICE)
++	if (dir == DMA_FROM_DEVICE) {
++		if (reserve)
++			atomic_dec(&mhi_cntrl->pending_pkts);
+ 		mhi_cntrl->runtime_put(mhi_cntrl);
++	}
+ 
+ 	read_unlock_irqrestore(&mhi_cntrl->pm_lock, flags);
+ 
+@@ -1522,7 +1563,6 @@ static void mhi_mark_stale_events(struct mhi_controller *mhi_cntrl,
+ 	struct mhi_ring *ev_ring;
+ 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
+ 	unsigned long flags;
+-	dma_addr_t ptr;
+ 
+ 	dev_dbg(dev, "Marking all events for chan: %d as stale\n", chan);
+ 
+@@ -1531,14 +1571,9 @@ static void mhi_mark_stale_events(struct mhi_controller *mhi_cntrl,
+ 	/* mark all stale events related to channel as STALE event */
+ 	spin_lock_irqsave(&mhi_event->lock, flags);
+ 
+-	ptr = le64_to_cpu(er_ctxt->rp);
+-	if (!is_valid_ring_ptr(ev_ring, ptr)) {
+-		dev_err(&mhi_cntrl->mhi_dev->dev,
+-			"Event ring rp points outside of the event ring\n");
+-		dev_rp = ev_ring->rp;
+-	} else {
+-		dev_rp = mhi_to_virtual(ev_ring, ptr);
+-	}
++	dev_rp = mhi_event_rp(mhi_cntrl, ev_ring, er_ctxt);
++	if (!dev_rp)
++		goto unlock;
+ 
+ 	local_rp = ev_ring->rp;
+ 	while (dev_rp != local_rp) {
+@@ -1552,6 +1587,7 @@ static void mhi_mark_stale_events(struct mhi_controller *mhi_cntrl,
+ 	}
+ 
+ 	dev_dbg(dev, "Finished marking events as stale events\n");
++unlock:
+ 	spin_unlock_irqrestore(&mhi_event->lock, flags);
+ }
+ 
+diff --git a/drivers/bus/mhi/host/pm.c b/drivers/bus/mhi/host/pm.c
+index 198d9872eebd4cf8797599e260f90cc3523b932e..f4110bddb43ac5cdb4c5b797f1e445af1b22cafe 100644
+--- a/drivers/bus/mhi/host/pm.c
++++ b/drivers/bus/mhi/host/pm.c
+@@ -269,8 +269,9 @@ int mhi_pm_m0_transition(struct mhi_controller *mhi_cntrl)
+ 	int i;
+ 
+ 	write_lock_irq(&mhi_cntrl->pm_lock);
+-	mhi_cntrl->dev_state = MHI_STATE_M0;
+ 	cur_state = mhi_tryset_pm_state(mhi_cntrl, MHI_PM_M0);
++	if (!mhi_cntrl->quiesce_dma || cur_state == MHI_PM_M0)
++		mhi_cntrl->dev_state = MHI_STATE_M0;
+ 	write_unlock_irq(&mhi_cntrl->pm_lock);
+ 	if (unlikely(cur_state != MHI_PM_M0)) {
+ 		dev_err(dev, "Unable to transition to M0 state\n");
+@@ -280,6 +281,11 @@ int mhi_pm_m0_transition(struct mhi_controller *mhi_cntrl)
+ 
+ 	/* Wake up the device */
+ 	read_lock_bh(&mhi_cntrl->pm_lock);
++	/* M3 entry may have won the lock after the M0 event above. */
++	if (mhi_cntrl->quiesce_dma && mhi_cntrl->pm_state != MHI_PM_M0) {
++		read_unlock_bh(&mhi_cntrl->pm_lock);
++		return -EIO;
++	}
+ 	mhi_cntrl->wake_get(mhi_cntrl, true);
+ 
+ 	/* Ring all event rings and CMD ring only if we're in mission mode */
+@@ -309,6 +315,9 @@ int mhi_pm_m0_transition(struct mhi_controller *mhi_cntrl)
+ 	for (i = 0; i < mhi_cntrl->max_chan; i++, mhi_chan++) {
+ 		struct mhi_ring *tre_ring = &mhi_chan->tre_ring;
+ 
++		if (!mhi_chan->configured)
++			continue;
++
+ 		if (mhi_chan->db_cfg.reset_req) {
+ 			write_lock_irq(&mhi_chan->lock);
+ 			mhi_chan->db_cfg.db_mode = true;
+@@ -331,6 +340,26 @@ int mhi_pm_m0_transition(struct mhi_controller *mhi_cntrl)
+ 	return 0;
+ }
+ 
++static int mhi_pm_sleep_request(struct mhi_controller *mhi_cntrl, enum mhi_state target)
++{
++	enum mhi_pm_state state;
++	int ret;
++
++	ret = mhi_set_mhi_state(mhi_cntrl, target);
++	if (!ret || !mhi_cntrl->quiesce_dma)
++		return 0;
++
++	/*
++	 * The MHICTRL read failed before the write. Do not reopen the
++	 * channels on an inaccessible link or wait for an unsent request.
++	 */
++	state = mhi_tryset_pm_state(mhi_cntrl, MHI_PM_LD_ERR_FATAL_DETECT);
++	if (state == MHI_PM_LD_ERR_FATAL_DETECT)
++		wake_up_all(&mhi_cntrl->state_event);
++
++	return ret;
++}
++
+ /*
+  * After receiving the MHI state change event from the device indicating the
+  * transition to M1 state, the host can transition the device to M2 state
+@@ -343,8 +372,7 @@ void mhi_pm_m1_transition(struct mhi_controller *mhi_cntrl)
+ 
+ 	write_lock_irq(&mhi_cntrl->pm_lock);
+ 	state = mhi_tryset_pm_state(mhi_cntrl, MHI_PM_M2);
+-	if (state == MHI_PM_M2) {
+-		mhi_set_mhi_state(mhi_cntrl, MHI_STATE_M2);
++	if (state == MHI_PM_M2 && !mhi_pm_sleep_request(mhi_cntrl, MHI_STATE_M2)) {
+ 		mhi_cntrl->dev_state = MHI_STATE_M2;
+ 
+ 		write_unlock_irq(&mhi_cntrl->pm_lock);
+@@ -378,8 +406,9 @@ int mhi_pm_m3_transition(struct mhi_controller *mhi_cntrl)
+ 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
+ 
+ 	write_lock_irq(&mhi_cntrl->pm_lock);
+-	mhi_cntrl->dev_state = MHI_STATE_M3;
+ 	state = mhi_tryset_pm_state(mhi_cntrl, MHI_PM_M3);
++	if (!mhi_cntrl->quiesce_dma || state == MHI_PM_M3)
++		mhi_cntrl->dev_state = MHI_STATE_M3;
+ 	write_unlock_irq(&mhi_cntrl->pm_lock);
+ 	if (state != MHI_PM_M3) {
+ 		dev_err(dev, "Unable to transition to M3 state\n");
+@@ -489,6 +518,7 @@ static int mhi_pm_disable_transition(struct mhi_controller *mhi_cntrl,
+ 				      bool destroy_device)
+ {
+ 	enum mhi_pm_state cur_state;
++	enum mhi_ee_type ee;
+ 	struct mhi_event *mhi_event;
+ 	struct mhi_cmd_ctxt *cmd_ctxt;
+ 	struct mhi_cmd *mhi_cmd;
+@@ -526,7 +556,9 @@ static int mhi_pm_disable_transition(struct mhi_controller *mhi_cntrl,
+ 		 */
+ 		mhi_write_reg(mhi_cntrl, mhi_cntrl->bhi, BHI_INTVEC, 0);
+ 
+-		if (!MHI_IN_PBL(mhi_get_exec_env(mhi_cntrl))) {
++		/* Classify one BHI_EXECENV sample after RESET. */
++		ee = mhi_get_exec_env(mhi_cntrl);
++		if (!MHI_IN_PBL(ee)) {
+ 			/* wait for ready to be set */
+ 			ret = mhi_poll_reg_field(mhi_cntrl, mhi_cntrl->regs,
+ 						 MHISTATUS, MHISTATUS_READY_MASK,
+@@ -637,6 +669,7 @@ static void mhi_pm_sys_error_transition(struct mhi_controller *mhi_cntrl)
+ {
+ 	enum mhi_pm_state cur_state, prev_state;
+ 	enum dev_st_transition next_state;
++	enum mhi_ee_type ee;
+ 	struct mhi_event *mhi_event;
+ 	struct mhi_cmd_ctxt *cmd_ctxt;
+ 	struct mhi_cmd *mhi_cmd;
+@@ -766,7 +799,8 @@ static void mhi_pm_sys_error_transition(struct mhi_controller *mhi_cntrl)
+ 	}
+ 
+ 	/* Transition to next state */
+-	if (MHI_IN_PBL(mhi_get_exec_env(mhi_cntrl))) {
++	ee = mhi_get_exec_env(mhi_cntrl);
++	if (MHI_IN_PBL(ee)) {
+ 		write_lock_irq(&mhi_cntrl->pm_lock);
+ 		cur_state = mhi_tryset_pm_state(mhi_cntrl, MHI_PM_POR);
+ 		write_unlock_irq(&mhi_cntrl->pm_lock);
+@@ -834,6 +868,10 @@ void mhi_pm_sys_err_handler(struct mhi_controller *mhi_cntrl)
+ 
+ 	/* skip if controller supports RDDM */
+ 	if (mhi_cntrl->rddm_image) {
++		/* A control-ring SYS_ERR has no worker to wake PM waiters.
++		 * The subsequent RDDM notification may never arrive.
++		 */
++		wake_up_all(&mhi_cntrl->state_event);
+ 		dev_dbg(dev, "Controller supports RDDM, skip SYS_ERROR\n");
+ 		return;
+ 	}
+@@ -928,6 +966,40 @@ void mhi_pm_st_worker(struct work_struct *work)
+ 	}
+ }
+ 
++static bool mhi_pm_sleep_error(struct mhi_controller *mhi_cntrl)
++{
++	u32 pm_state = READ_ONCE(mhi_cntrl->pm_state);
++
++	return MHI_PM_IN_ERROR_STATE(pm_state) ||
++	       (mhi_cntrl->quiesce_dma && (pm_state == MHI_PM_DISABLE ||
++					    READ_ONCE(mhi_cntrl->ee) == MHI_EE_RDDM));
++}
++
++/*
++ * Only accepted control-ring events complete M3_ENTER and M3_EXIT on
++ * controllers requiring DMA confirmation. M0 may already have advanced
++ * to M2 by the time the waiter runs. M2 alone is a host request.
++ */
++static bool mhi_pm_sleep_complete(struct mhi_controller *mhi_cntrl, enum mhi_state target)
++{
++	enum mhi_state state = READ_ONCE(mhi_cntrl->dev_state);
++	u32 pm_state;
++
++	if (state != target && !(target == MHI_STATE_M0 && state == MHI_STATE_M2))
++		return false;
++
++	if (!mhi_cntrl->quiesce_dma)
++		return true;
++
++	pm_state = READ_ONCE(mhi_cntrl->pm_state);
++	if (state == MHI_STATE_M3)
++		return pm_state == MHI_PM_M3;
++	if (state == MHI_STATE_M2)
++		return pm_state == MHI_PM_M2;
++
++	return pm_state == MHI_PM_M0;
++}
++
+ int mhi_pm_suspend(struct mhi_controller *mhi_cntrl)
+ {
+ 	struct mhi_chan *itr, *tmp;
+@@ -938,7 +1010,14 @@ int mhi_pm_suspend(struct mhi_controller *mhi_cntrl)
+ 	if (mhi_cntrl->pm_state == MHI_PM_DISABLE)
+ 		return -EINVAL;
+ 
+-	if (MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state))
++	if (mhi_cntrl->quiesce_dma && mhi_cntrl->no_m3)
++		return -EOPNOTSUPP;
++
++	if (mhi_cntrl->quiesce_dma &&
++	    !(READ_ONCE(mhi_cntrl->pm_state) & (MHI_PM_M0 | MHI_PM_M2)))
++		return -EIO;
++
++	if (mhi_pm_sleep_error(mhi_cntrl))
+ 		return -EIO;
+ 
+ 	/* Return busy if there are any pending resources */
+@@ -954,22 +1033,31 @@ int mhi_pm_suspend(struct mhi_controller *mhi_cntrl)
+ 	ret = wait_event_timeout(mhi_cntrl->state_event,
+ 				 mhi_cntrl->dev_state == MHI_STATE_M0 ||
+ 				 mhi_cntrl->dev_state == MHI_STATE_M1 ||
+-				 MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state),
++				 mhi_pm_sleep_error(mhi_cntrl),
+ 				 msecs_to_jiffies(mhi_cntrl->timeout_ms));
+ 
+-	read_lock_bh(&mhi_cntrl->pm_lock);
++	/* Keep M1 from taking the device back to M2 between dropping
++	 * our wake reference and requesting M3.
++	 */
++	write_lock_irq(&mhi_cntrl->pm_lock);
+ 	mhi_cntrl->wake_put(mhi_cntrl, false);
+-	read_unlock_bh(&mhi_cntrl->pm_lock);
+ 
+-	if (!ret || MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state)) {
++	if (!ret || mhi_pm_sleep_error(mhi_cntrl)) {
++		write_unlock_irq(&mhi_cntrl->pm_lock);
+ 		dev_err(dev,
+ 			"Could not enter M0/M1 state");
+ 		return -EIO;
+ 	}
+ 
+-	write_lock_irq(&mhi_cntrl->pm_lock);
++	if (mhi_cntrl->quiesce_dma &&
++	    (!(mhi_cntrl->pm_state & (MHI_PM_M0 | MHI_PM_M2)) ||
++	     mhi_cntrl->ee == MHI_EE_RDDM)) {
++		write_unlock_irq(&mhi_cntrl->pm_lock);
++		return -EIO;
++	}
+ 
+-	if (atomic_read(&mhi_cntrl->dev_wake) ||
++	if ((mhi_cntrl->quiesce_dma && mhi_cntrl->pm_state == MHI_PM_M2) ||
++	    atomic_read(&mhi_cntrl->dev_wake) ||
+ 	    atomic_read(&mhi_cntrl->pending_pkts)) {
+ 		write_unlock_irq(&mhi_cntrl->pm_lock);
+ 		return -EBUSY;
+@@ -1003,16 +1091,18 @@ int mhi_pm_suspend(struct mhi_controller *mhi_cntrl)
+ 		}
+ 	} else {
+ 		/* Set MHI to M3 and wait for completion */
+-		mhi_set_mhi_state(mhi_cntrl, MHI_STATE_M3);
++		ret = mhi_pm_sleep_request(mhi_cntrl, MHI_STATE_M3);
+ 		write_unlock_irq(&mhi_cntrl->pm_lock);
++		if (ret)
++			return ret;
+ 		dev_dbg(dev, "Waiting for M3 completion\n");
+ 
+ 		ret = wait_event_timeout(mhi_cntrl->state_event,
+-					 mhi_cntrl->dev_state == MHI_STATE_M3 ||
+-					 MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state),
++					 mhi_pm_sleep_complete(mhi_cntrl, MHI_STATE_M3) ||
++					 mhi_pm_sleep_error(mhi_cntrl),
+ 					 msecs_to_jiffies(mhi_cntrl->timeout_ms));
+ 
+-		if (!ret || MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state)) {
++		if (!ret || mhi_pm_sleep_error(mhi_cntrl)) {
+ 			dev_err(dev,
+ 				"Did not enter M3 state, MHI state: %s, PM state: %s\n",
+ 				mhi_state_str(mhi_cntrl->dev_state),
+@@ -1038,24 +1128,30 @@ static int __mhi_pm_resume(struct mhi_controller *mhi_cntrl, bool force)
+ 	struct mhi_chan *itr, *tmp;
+ 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
+ 	enum mhi_pm_state cur_state;
++	enum mhi_state state;
+ 	int ret;
+ 
+ 	dev_dbg(dev, "Entered with PM state: %s, MHI state: %s\n",
+ 		to_mhi_pm_state_str(mhi_cntrl->pm_state),
+ 		mhi_state_str(mhi_cntrl->dev_state));
+ 
++	if (mhi_cntrl->quiesce_dma &&
++	    (mhi_cntrl->pm_state != MHI_PM_M3 || mhi_cntrl->no_m3))
++		return -EIO;
++
+ 	if (mhi_cntrl->pm_state == MHI_PM_DISABLE)
+ 		return 0;
+ 
+-	if (MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state))
++	if (mhi_pm_sleep_error(mhi_cntrl))
+ 		return -EIO;
+ 
+-	if (!mhi_cntrl->no_m3 &&
+-	    mhi_get_mhi_state(mhi_cntrl) != MHI_STATE_M3) {
+-		dev_warn(dev, "Resuming from non M3 state (%s)\n",
+-			 mhi_state_str(mhi_get_mhi_state(mhi_cntrl)));
+-		if (!force)
+-			return -EINVAL;
++	if (!mhi_cntrl->no_m3) {
++		state = mhi_get_mhi_state(mhi_cntrl);
++		if (state != MHI_STATE_M3) {
++			dev_warn(dev, "Resuming from non M3 state (%s)\n", mhi_state_str(state));
++			if (!force || mhi_cntrl->quiesce_dma)
++				return -EINVAL;
++		}
+ 	}
+ 
+ 	/* Notify clients about exiting LPM */
+@@ -1067,6 +1163,11 @@ static int __mhi_pm_resume(struct mhi_controller *mhi_cntrl, bool force)
+ 	}
+ 
+ 	write_lock_irq(&mhi_cntrl->pm_lock);
++	if (mhi_cntrl->quiesce_dma &&
++	    (mhi_cntrl->pm_state != MHI_PM_M3 || mhi_cntrl->ee == MHI_EE_RDDM)) {
++		write_unlock_irq(&mhi_cntrl->pm_lock);
++		return -EIO;
++	}
+ 	cur_state = mhi_tryset_pm_state(mhi_cntrl, MHI_PM_M3_EXIT);
+ 	if (cur_state != MHI_PM_M3_EXIT) {
+ 		write_unlock_irq(&mhi_cntrl->pm_lock);
+@@ -1087,16 +1188,17 @@ static int __mhi_pm_resume(struct mhi_controller *mhi_cntrl, bool force)
+ 	}
+ 
+ 	/* Set MHI to M0 and wait for completion */
+-	mhi_set_mhi_state(mhi_cntrl, MHI_STATE_M0);
++	ret = mhi_pm_sleep_request(mhi_cntrl, MHI_STATE_M0);
+ 	write_unlock_irq(&mhi_cntrl->pm_lock);
++	if (ret)
++		return ret;
+ 
+ 	ret = wait_event_timeout(mhi_cntrl->state_event,
+-				 mhi_cntrl->dev_state == MHI_STATE_M0 ||
+-				 mhi_cntrl->dev_state == MHI_STATE_M2 ||
+-				 MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state),
++				 mhi_pm_sleep_complete(mhi_cntrl, MHI_STATE_M0) ||
++				 mhi_pm_sleep_error(mhi_cntrl),
+ 				 msecs_to_jiffies(mhi_cntrl->timeout_ms));
+ 
+-	if (!ret || MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state)) {
++	if (!ret || mhi_pm_sleep_error(mhi_cntrl)) {
+ 		dev_err(dev,
+ 			"Did not enter M0 state, MHI state: %s, PM state: %s\n",
+ 			mhi_state_str(mhi_cntrl->dev_state),
+@@ -1260,6 +1362,12 @@ int mhi_async_power_up(struct mhi_controller *mhi_cntrl)
+ 	}
+ 
+ 	state = mhi_get_mhi_state(mhi_cntrl);
++	if (state == MHI_STATE_MAX) {
++		dev_err(dev, "Failed to read MHI state on power up\n");
++		ret = -EIO;
++		goto error_exit;
++	}
++
+ 	dev_dbg(dev, "Attempting power on with EE: %s, state: %s\n",
+ 		TO_MHI_EXEC_STR(current_ee), mhi_state_str(state));
+ 
+@@ -1382,8 +1490,22 @@ int mhi_sync_power_up(struct mhi_controller *mhi_cntrl)
+ 	int ret = mhi_async_power_up(mhi_cntrl);
+ 	u32 timeout_ms;
+ 
+-	if (ret)
++	if (ret) {
++		/*
++		 * Prepare already rang the RDDM RX doorbell. Even an early
++		 * failure before enabling IRQs can leave that table live.
++		 * The previous shutdown's dma_quiesced no longer applies.
++		 */
++		if (mhi_cntrl->quiesce_dma && mhi_cntrl->rddm_image &&
++		    !mhi_cntrl->quiesce_error) {
++			mhi_cntrl->quiesce_error = mhi_cntrl->quiesce_dma(mhi_cntrl);
++			mhi_cntrl->dma_quiesced = !mhi_cntrl->quiesce_error;
++			if (mhi_cntrl->quiesce_error)
++				dev_err(&mhi_cntrl->mhi_dev->dev, "Cannot stop RDDM DMA: %d\n",
++					mhi_cntrl->quiesce_error);
++		}
+ 		return ret;
++	}
+ 
+ 	/* Some devices need more time to set ready during power up */
+ 	timeout_ms = mhi_cntrl->ready_timeout_ms ?
+diff --git a/drivers/net/wireless/ath/ath12k/ce.c b/drivers/net/wireless/ath/ath12k/ce.c
+index 2c138e5602ac2055efeb62a33915662f7d64b48c..f4953662aa42dce4dfcb6566184947125a70ca6f 100644
+--- a/drivers/net/wireless/ath/ath12k/ce.c
++++ b/drivers/net/wireless/ath/ath12k/ce.c
+@@ -29,11 +29,6 @@ static int ath12k_ce_rx_buf_enqueue_pipe(struct ath12k_ce_pipe *pipe,
+ 
+ 	ath12k_hal_srng_access_begin(ab, srng);
+ 
+-	if (unlikely(ath12k_hal_srng_src_num_free(ab, srng, false) < 1)) {
+-		ret = -ENOSPC;
+-		goto exit;
+-	}
+-
+ 	desc = ath12k_hal_srng_src_get_next_entry(ab, srng);
+ 	if (!desc) {
+ 		ret = -ENOSPC;
+diff --git a/drivers/net/wireless/ath/ath12k/core.c b/drivers/net/wireless/ath/ath12k/core.c
+index 627ab6d64612a2f8a229c1406d5442704ec3a4d5..105bf184fcce18de182df380a54765ce94a3212e 100644
+--- a/drivers/net/wireless/ath/ath12k/core.c
++++ b/drivers/net/wireless/ath/ath12k/core.c
+@@ -149,7 +149,7 @@ static int ath12k_core_continue_suspend_resume(struct ath12k_base *ab)
+ 	 * so pass 0 as a dummy pdev_id here.
+ 	 */
+ 	ar = ab->pdevs[0].ar;
+-	/* Peach has no WoWLAN path. Refuse to suspend a live HIF. */
++	/* Full stop only. A retained Peach bypasses core power cycling. */
+ 	if (!ar || !ar->ah || ar->ah->state != ATH12K_HW_STATE_OFF)
+ 		return ab->hw_rev == ATH12K_HW_WCN7861_HW20 ? -EBUSY : 0;
+ 
+@@ -179,6 +179,16 @@ int ath12k_core_suspend(struct ath12k_base *ab)
+ 			return ret;
+ 		}
+ 
++		/* mac80211 already stopped the radio. PCI owns both halves
++		 * of an optional PDEV transaction, including early aborts.
++		 */
++		if (ab->hw_rev == ATH12K_HW_WCN7861_HW20 && ab->num_radios == 1) {
++			ret = ath12k_peach_pdev_suspend(ar);
++			if (ret <= 0) {
++				wiphy_unlock(ath12k_ar_to_hw(ar)->wiphy);
++				return ret;
++			}
++		}
+ 		wiphy_unlock(ath12k_ar_to_hw(ar)->wiphy);
+ 	}
+ 
+@@ -1803,6 +1813,17 @@ static void ath12k_core_post_reconfigure_recovery(struct ath12k_base *ab)
+ 	complete(&ab->driver_recovery);
+ }
+ 
++void ath12k_core_reset_complete(struct ath12k_base *ab)
++{
++	if (!xchg(&ab->is_reset, false))
++		return;
++
++	atomic_set(&ab->fail_cont_count, 0);
++	atomic_dec(&ab->reset_count);
++	complete(&ab->reset_complete);
++	ath12k_dbg(ab, ATH12K_DBG_BOOT, "reset success\n");
++}
++
+ static void ath12k_core_restart(struct work_struct *work)
+ {
+ 	struct ath12k_base *ab = container_of(work, struct ath12k_base, restart_work);
+@@ -1829,13 +1850,8 @@ static void ath12k_core_restart(struct work_struct *work)
+ 	set_bit(ATH12K_FLAG_QMI_FW_READY_COMPLETE, &ab->dev_flags);
+ 
+ 	if (ab->is_reset) {
+-		if (!test_bit(ATH12K_FLAG_REGISTERED, &ab->dev_flags)) {
+-			atomic_dec(&ab->reset_count);
+-			complete(&ab->reset_complete);
+-			ab->is_reset = false;
+-			atomic_set(&ab->fail_cont_count, 0);
+-			ath12k_dbg(ab, ATH12K_DBG_BOOT, "reset success\n");
+-		}
++		if (!test_bit(ATH12K_FLAG_REGISTERED, &ab->dev_flags))
++			ath12k_core_reset_complete(ab);
+ 
+ 		mutex_lock(&ag->mutex);
+ 
+@@ -1846,6 +1862,19 @@ static void ath12k_core_restart(struct work_struct *work)
+ 
+ 		for (i = 0; i < ag->num_hw; i++) {
+ 			ah = ath12k_ag_to_ah(ag, i);
++			/* cfg80211 closes all interfaces on a WoW resume error.
++			 * With Peach's sole radio stopped, mac80211 has nothing
++			 * to reconfigure and will not call reconfig_complete.
++			 */
++			if (ab->hw_rev == ATH12K_HW_WCN7861_HW20) {
++				guard(wiphy)(ah->hw->wiphy);
++
++				if (ah->state == ATH12K_HW_STATE_OFF) {
++					ieee80211_wake_queues(ah->hw);
++					ath12k_core_reset_complete(ab);
++					continue;
++				}
++			}
+ 			ieee80211_restart_hw(ah->hw);
+ 		}
+ 
+@@ -2483,7 +2512,12 @@ struct ath12k_base *ath12k_core_alloc(struct device *dev, size_t priv_size,
+ 	if (!ab->workqueue)
+ 		goto err_sc_free;
+ 
+-	ab->workqueue_aux = create_singlethread_workqueue("ath12k_aux_wq");
++	/* Only reset_work uses this queue. Defer firmware reset until
++	 * system PM and cfg80211 have finished unwinding a failed WoW
++	 * transition. The FW_READY workqueue must run during resume.
++	 */
++	ab->workqueue_aux = alloc_ordered_workqueue("ath12k_aux_wq",
++						    WQ_MEM_RECLAIM | WQ_FREEZABLE);
+ 	if (!ab->workqueue_aux)
+ 		goto err_free_wq;
+ 
+diff --git a/drivers/net/wireless/ath/ath12k/core.h b/drivers/net/wireless/ath/ath12k/core.h
+index 52df58ca52c2e4265e188c899249b3c62e3e54fb..84288cf67afbc60ab15f73e837be62770677e0ed 100644
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -983,7 +983,16 @@ struct ath12k_base {
+ 	struct {
+ 		struct completion wakeup_completed;
+ 		u32 wmi_conf_rx_decap_mode;
++		u32 generation;
++		u32 vdev_id;
++		bool mhi_resumed;
++		bool htc_pending;
++		u8 nack_meta;
++		bool pdev_sleep;
+ 	} wow;
++	u32 wake_msi;
++	/* A retained transport, owned by wiphy (WoW) or PCI (PDEV). */
++	bool wow_armed;
+ 
+ 	struct ath12k_ce ce;
+ 	struct timer_list rx_replenish_retry;
+@@ -1295,6 +1304,7 @@ int ath12k_core_fetch_regdb(struct ath12k_base *ab, struct ath12k_board_data *bd
+ int ath12k_core_check_dt(struct ath12k_base *ath12k);
+ int ath12k_core_check_smbios(struct ath12k_base *ab);
+ void ath12k_core_halt(struct ath12k *ar);
++void ath12k_core_reset_complete(struct ath12k_base *ab);
+ void ath12k_core_restart_failed(struct ath12k_base *ab, int error);
+ int ath12k_core_resume_early(struct ath12k_base *ab);
+ int ath12k_core_resume(struct ath12k_base *ab);
+diff --git a/drivers/net/wireless/ath/ath12k/dp_rx.c b/drivers/net/wireless/ath/ath12k/dp_rx.c
+index 9972bcadb813900ec3fa5017186e61404d47bd53..10fd29e39030b8dcbb535cc816587d4a44feffae 100644
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
+@@ -134,12 +134,8 @@ static int ath12k_dp_rx_refill(struct ath12k_dp *dp,
+ 			break;
+ 		}
+ 
+-		if (!IS_ALIGNED((unsigned long)skb->data,
+-				DP_RX_BUFFER_ALIGN_SIZE)) {
+-			skb_pull(skb,
+-				 PTR_ALIGN(skb->data, DP_RX_BUFFER_ALIGN_SIZE) -
+-				 skb->data);
+-		}
++		skb_reserve(skb, PTR_ALIGN(skb->data, DP_RX_BUFFER_ALIGN_SIZE) -
++			    skb->data);
+ 
+ 		paddr = dma_map_single(dp->dev, skb->data,
+ 				       skb->len + skb_tailroom(skb),
+@@ -1514,6 +1510,29 @@ static void ath12k_dp_rx_frag_timer(struct timer_list *timer)
+ 	spin_unlock_bh(&rx_tid->dp->dp_lock);
+ }
+ 
++/* Call after draining NAPI. A fragment timer holding the first fragment's
++ * link descriptor can still write the WBM ring. Check ownership under the
++ * timer's lock, including callbacks already dequeued for execution.
++ */
++bool ath12k_dp_rx_frags_pending(struct ath12k_base *ab)
++{
++	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
++	struct ath12k_dp_link_peer *peer;
++	int i;
++
++	guard(spinlock_bh)(&dp->dp_lock);
++	list_for_each_entry(peer, &dp->peers, list) {
++		if (!peer->primary_link || !peer->dp_peer || !peer->dp_peer->dp_setup_done)
++			continue;
++
++		for (i = 0; i <= IEEE80211_NUM_TIDS; i++)
++			if (peer->dp_peer->rx_tid[i].dst_ring_desc)
++				return true;
++	}
++
++	return false;
++}
++
+ int ath12k_dp_rx_peer_frag_setup(struct ath12k *ar, const u8 *peer_mac, int vdev_id)
+ {
+ 	struct ath12k_base *ab = ar->ab;
+diff --git a/drivers/net/wireless/ath/ath12k/dp_rx.h b/drivers/net/wireless/ath/ath12k/dp_rx.h
+index 82700474548a5b1d25fc842b554ae5951d16d613..70898c7d715afbf51c582008fd83663fa21245d8 100644
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.h
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.h
+@@ -233,6 +233,7 @@ int ath12k_dp_rx_bufs_replenish(struct ath12k_dp *dp,
+ 				struct list_head *used_list,
+ 				int req_entries);
+ int ath12k_dp_rx_pdev_mon_attach(struct ath12k *ar);
++bool ath12k_dp_rx_frags_pending(struct ath12k_base *ab);
+ int ath12k_dp_rx_peer_frag_setup(struct ath12k *ar, const u8 *peer_mac, int vdev_id);
+ 
+ u8 ath12k_dp_rx_h_l3pad(struct ath12k_base *ab,
+diff --git a/drivers/net/wireless/ath/ath12k/hal.c b/drivers/net/wireless/ath/ath12k/hal.c
+index 370ebeb0db4007c1e1e4d9b0038c229662656c96..628b34bd256af85afb21f3be936126793b02820e 100644
+--- a/drivers/net/wireless/ath/ath12k/hal.c
++++ b/drivers/net/wireless/ath/ath12k/hal.c
+@@ -326,6 +326,13 @@ void *ath12k_hal_srng_dst_peek(struct ath12k_base *ab, struct hal_srng *srng)
+ }
+ EXPORT_SYMBOL(ath12k_hal_srng_dst_peek);
+ 
++/* Software cursors advance one whole entry in a ring of num_entries. */
++static inline u32 ath12k_hal_srng_next(const struct hal_srng *srng, u32 pos)
++{
++	pos += srng->entry_size;
++	return pos == srng->ring_size ? 0 : pos;
++}
++
+ void *ath12k_hal_srng_dst_get_next_entry(struct ath12k_base *ab,
+ 					 struct hal_srng *srng)
+ {
+@@ -338,8 +345,7 @@ void *ath12k_hal_srng_dst_get_next_entry(struct ath12k_base *ab,
+ 
+ 	desc = srng->ring_base_vaddr + srng->u.dst_ring.tp;
+ 
+-	srng->u.dst_ring.tp = (srng->u.dst_ring.tp + srng->entry_size) %
+-			      srng->ring_size;
++	srng->u.dst_ring.tp = ath12k_hal_srng_next(srng, srng->u.dst_ring.tp);
+ 
+ 	return desc;
+ }
+@@ -399,7 +405,7 @@ void *ath12k_hal_srng_src_next_peek(struct ath12k_base *ab,
+ 
+ 	lockdep_assert_held(&srng->lock);
+ 
+-	next_hp = (srng->u.src_ring.hp + srng->entry_size) % srng->ring_size;
++	next_hp = ath12k_hal_srng_next(srng, srng->u.src_ring.hp);
+ 
+ 	if (next_hp == srng->u.src_ring.cached_tp)
+ 		return NULL;
+@@ -418,13 +424,7 @@ void *ath12k_hal_srng_src_get_next_entry(struct ath12k_base *ab,
+ 
+ 	lockdep_assert_held(&srng->lock);
+ 
+-	/* TODO: Using % is expensive, but we have to do this since size of some
+-	 * SRNG rings is not power of 2 (due to descriptor sizes). Need to see
+-	 * if separate function is defined for rings having power of 2 ring size
+-	 * (TCL2SW, REO2SW, SW2RXDMA and CE rings) so that we can avoid the
+-	 * overhead of % by using mask (with &).
+-	 */
+-	next_hp = (srng->u.src_ring.hp + srng->entry_size) % srng->ring_size;
++	next_hp = ath12k_hal_srng_next(srng, srng->u.src_ring.hp);
+ 
+ 	if (next_hp == srng->u.src_ring.cached_tp)
+ 		return NULL;
+@@ -448,8 +448,7 @@ void *ath12k_hal_srng_src_peek(struct ath12k_base *ab, struct hal_srng *srng)
+ {
+ 	lockdep_assert_held(&srng->lock);
+ 
+-	if (((srng->u.src_ring.hp + srng->entry_size) % srng->ring_size) ==
+-	    srng->u.src_ring.cached_tp)
++	if (ath12k_hal_srng_next(srng, srng->u.src_ring.hp) == srng->u.src_ring.cached_tp)
+ 		return NULL;
+ 
+ 	return srng->ring_base_vaddr + srng->u.src_ring.hp;
+@@ -464,8 +463,7 @@ void *ath12k_hal_srng_src_reap_next(struct ath12k_base *ab,
+ 
+ 	lockdep_assert_held(&srng->lock);
+ 
+-	next_reap_hp = (srng->u.src_ring.reap_hp + srng->entry_size) %
+-		       srng->ring_size;
++	next_reap_hp = ath12k_hal_srng_next(srng, srng->u.src_ring.reap_hp);
+ 
+ 	if (next_reap_hp == srng->u.src_ring.cached_tp)
+ 		return NULL;
+@@ -487,8 +485,7 @@ void *ath12k_hal_srng_src_get_next_reaped(struct ath12k_base *ab,
+ 		return NULL;
+ 
+ 	desc = srng->ring_base_vaddr + srng->u.src_ring.hp;
+-	srng->u.src_ring.hp = (srng->u.src_ring.hp + srng->entry_size) %
+-			      srng->ring_size;
++	srng->u.src_ring.hp = ath12k_hal_srng_next(srng, srng->u.src_ring.hp);
+ 
+ 	return desc;
+ }
+diff --git a/drivers/net/wireless/ath/ath12k/htc.c b/drivers/net/wireless/ath/ath12k/htc.c
+index 7227bed91ade7a93c5bb389d52f2a311cc663143..7cb0fc7b64efc72922d43ccd7256b7a38a6d2e68 100644
+--- a/drivers/net/wireless/ath/ath12k/htc.c
++++ b/drivers/net/wireless/ath/ath12k/htc.c
+@@ -5,6 +5,7 @@
+  */
+ #include <linux/skbuff.h>
+ #include <linux/ctype.h>
++#include <linux/suspend.h>
+ 
+ #include "debug.h"
+ #include "hif.h"
+@@ -232,8 +233,31 @@ static int ath12k_htc_process_trailer(struct ath12k_htc *htc,
+ 	return status;
+ }
+ 
+-static void ath12k_htc_suspend_complete(struct ath12k_base *ab, bool ack)
++static void ath12k_htc_suspend_complete(struct ath12k_base *ab, __le32 word)
+ {
++	bool ack = le32_get_bits(word, HTC_MSG_MESSAGEID) ==
++		   ATH12K_HTC_MSG_SEND_SUSPEND_COMPLETE;
++
++	/* Only NACK carries a reason. Keep the raw metadata as its
++	 * numbering varies across firmware versions.
++	 */
++	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20) {
++		/* The offloads stay armed between requests. Only the first
++		 * reply to an outstanding request can complete that request.
++		 */
++		if (!xchg(&ab->wow.htc_pending, false)) {
++			ath12k_warn(ab, "unsolicited HTC suspend reply %08x\n",
++				    le32_to_cpu(word));
++			return;
++		}
++		ab->wow.nack_meta = le32_get_bits(word, HTC_MSG_METADATA);
++		ath12k_info(ab, "%s HTC %s word=%08x meta=%u armed=%d generation=%u\n",
++			    ab->wow.pdev_sleep ? "PDEV" : "WoW",
++			    ack ? "ACK" : "NACK", le32_to_cpu(word),
++			    le32_get_bits(word, HTC_MSG_METADATA),
++			    READ_ONCE(ab->wow_armed), READ_ONCE(ab->wow.generation));
++	}
++
+ 	ath12k_dbg(ab, ATH12K_DBG_BOOT, "boot suspend complete %d\n", ack);
+ 
+ 	assign_bit(ATH12K_FLAG_HTC_SUSPEND_COMPLETE, &ab->dev_flags, ack);
+@@ -241,8 +265,17 @@ static void ath12k_htc_suspend_complete(struct ath12k_base *ab, bool ack)
+ 	complete(&ab->htc_suspend);
+ }
+ 
+-static void ath12k_htc_wakeup_from_suspend(struct ath12k_base *ab)
++void ath12k_htc_wakeup_from_suspend(struct ath12k_base *ab)
+ {
++	if (!READ_ONCE(ab->wow_armed))
++		return;
++
++	/* No EP wakeup source is enabled without a network trigger. */
++	if (READ_ONCE(ab->wow.pdev_sleep))
++		pm_system_wakeup();
++	else
++		pm_wakeup_hard_event(ab->dev);
++
+ 	ath12k_dbg(ab, ATH12K_DBG_BOOT, "boot wakeup from suspend is received\n");
+ }
+ 
+@@ -260,7 +293,10 @@ void ath12k_htc_rx_completion_handler(struct ath12k_base *ab,
+ 	bool trailer_present;
+ 
+ 	hdr = (struct ath12k_htc_hdr *)skb->data;
+-	skb_pull(skb, sizeof(*hdr));
++	if (!skb_pull(skb, sizeof(*hdr))) {
++		ath12k_warn(ab, "short HTC header: %u bytes\n", skb->len);
++		goto out;
++	}
+ 
+ 	eid = le32_get_bits(hdr->htc_info, HTC_HDR_ENDPOINTID);
+ 
+@@ -322,6 +358,13 @@ void ath12k_htc_rx_completion_handler(struct ath12k_base *ab,
+ 	if (eid == ATH12K_HTC_EP_0) {
+ 		struct ath12k_htc_msg *msg = (struct ath12k_htc_msg *)skb->data;
+ 
++		/* Padding and credit records are not part of the control word. */
++		if (payload_len - trailer_len < sizeof(msg->msg_svc_id)) {
++			ath12k_warn(ab, "short HTC EP0 message: %u bytes\n",
++				    payload_len - trailer_len);
++			goto out;
++		}
++
+ 		switch (le32_get_bits(msg->msg_svc_id, HTC_MSG_MESSAGEID)) {
+ 		case ATH12K_HTC_MSG_READY_ID:
+ 		case ATH12K_HTC_MSG_CONNECT_SERVICE_RESP_ID:
+@@ -345,10 +388,8 @@ void ath12k_htc_rx_completion_handler(struct ath12k_base *ab,
+ 			complete(&htc->ctl_resp);
+ 			break;
+ 		case ATH12K_HTC_MSG_SEND_SUSPEND_COMPLETE:
+-			ath12k_htc_suspend_complete(ab, true);
+-			break;
+ 		case ATH12K_HTC_MSG_NACK_SUSPEND:
+-			ath12k_htc_suspend_complete(ab, false);
++			ath12k_htc_suspend_complete(ab, msg->msg_svc_id);
+ 			break;
+ 		case ATH12K_HTC_MSG_WAKEUP_FROM_SUSPEND_ID:
+ 			ath12k_htc_wakeup_from_suspend(ab);
+diff --git a/drivers/net/wireless/ath/ath12k/htc.h b/drivers/net/wireless/ath/ath12k/htc.h
+index 05b3e593542d3503bf5ac00f7019665b9ca234c3..77432b305738fe499180169d89a6630ce16335a6 100644
+--- a/drivers/net/wireless/ath/ath12k/htc.h
++++ b/drivers/net/wireless/ath/ath12k/htc.h
+@@ -39,6 +39,7 @@ struct ath12k_base;
+ #define HTC_SVC_RESP_MSG_SERVICEMETALENGTH   GENMASK(7, 0)
+ 
+ #define HTC_MSG_MESSAGEID                        GENMASK(15, 0)
++#define HTC_MSG_METADATA                         GENMASK(23, 16)
+ #define HTC_SETUP_COMPLETE_EX_MSG_SETUPFLAGS     GENMASK(31, 0)
+ #define HTC_SETUP_COMPLETE_EX_MSG_MAXMSGSPERBUNDLEDRECV      GENMASK(7, 0)
+ #define HTC_SETUP_COMPLETE_EX_MSG_RSVD0          GENMASK(15, 8)
+@@ -301,6 +302,7 @@ struct ath12k_htc {
+ 	u8 wmi_ep_count;
+ };
+ 
++void ath12k_htc_wakeup_from_suspend(struct ath12k_base *ab);
+ int ath12k_htc_init(struct ath12k_base *ab);
+ int ath12k_htc_wait_target(struct ath12k_htc *htc);
+ int ath12k_htc_start(struct ath12k_htc *htc);
+diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/ath12k/mac.c
+index 1f3f8eb289afcb1efe40785b14d6cdda1923af04..6b99a97dcbb78bc15e9651a2c6a8856aa96d99c9 100644
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -9988,6 +9988,7 @@ static void ath12k_drain_tx(struct ath12k_hw *ah)
+ int ath12k_mac_op_start(struct ieee80211_hw *hw)
+ {
+ 	struct ath12k_hw *ah = ath12k_hw_to_ah(hw);
++	struct ath12k_base *ab = ath12k_ah_to_ar(ah, 0)->ab;
+ 	struct ath12k *ar;
+ 	int ret, i;
+ 
+@@ -9996,6 +9997,13 @@ int ath12k_mac_op_start(struct ieee80211_hw *hw)
+ 
+ 	lockdep_assert_wiphy(hw->wiphy);
+ 
++	/* A userspace reopen must not race a reset after WoW failure. */
++	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20 &&
++	    ah->state == ATH12K_HW_STATE_OFF &&
++	    (test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags) ||
++	     test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags) || READ_ONCE(ab->is_reset)))
++		return -EBUSY;
++
+ 	ath12k_drain_tx(ah);
+ 
+ 	guard(mutex)(&ah->hw_mutex);
+@@ -13674,13 +13682,8 @@ ath12k_mac_op_reconfig_complete(struct ieee80211_hw *hw,
+ 			/* When there are multiple radios in an SOC,
+ 			 * the recovery has to be done for each radio
+ 			 */
+-			if (recovery_count == ab->num_radios) {
+-				atomic_dec(&ab->reset_count);
+-				complete(&ab->reset_complete);
+-				ab->is_reset = false;
+-				atomic_set(&ab->fail_cont_count, 0);
+-				ath12k_dbg(ab, ATH12K_DBG_BOOT, "reset success\n");
+-			}
++			if (recovery_count == ab->num_radios)
++				ath12k_core_reset_complete(ab);
+ 		}
+ 
+ 		list_for_each_entry(arvif, &ar->arvifs, list) {
+@@ -15761,7 +15764,7 @@ int ath12k_mac_vif_set_keepalive(struct ath12k_link_vif *arvif,
+ 		return 0;
+ 
+ 	arg.vdev_id = arvif->vdev_id;
+-	arg.enabled = 1;
++	arg.enabled = interval != WMI_STA_KEEPALIVE_INTERVAL_DISABLE;
+ 	arg.method = method;
+ 	arg.interval = interval;
+ 
+diff --git a/drivers/net/wireless/ath/ath12k/mhi.c b/drivers/net/wireless/ath/ath12k/mhi.c
+index 3ef11f4c99ae95141f0afd634a6d18693d3bfa3e..d9d5da47166ee24d6951f76294ffc02b0c1c24c8 100644
+--- a/drivers/net/wireless/ath/ath12k/mhi.c
++++ b/drivers/net/wireless/ath/ath12k/mhi.c
+@@ -32,36 +32,57 @@ void ath12k_mhi_set_mhictrl_reset(struct ath12k_base *ab)
+ 	 * to clear SYSERR.
+ 	 */
+ 	ath12k_pci_write32(ab, MHICTRL, MHICTRL_RESET_MASK);
++	/* Flush the posted write before starting the reset delay. */
++	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20)
++		ath12k_pci_read32(ab, MHICTRL);
+ 
+ 	mdelay(10);
+ }
+ 
+-static void ath12k_mhi_reset_txvecdb(struct ath12k_base *ab)
++static int ath12k_mhi_validate_peach_bhie(u32 bhie, size_t len)
+ {
+-	ath12k_pci_write32(ab, PCIE_TXVECDB, 0);
+-}
++	if (PCI_POSSIBLE_ERROR(bhie))
++		return -ENOLINK;
+ 
+-static void ath12k_mhi_reset_txvecstatus(struct ath12k_base *ab)
+-{
+-	ath12k_pci_write32(ab, PCIE_TXVECSTATUS, 0);
+-}
++	/* The Peach loader reads TXVECDB at target 0x01e0e360, BAR
++	 * offset 0x260. The legacy bank would hit channel doorbells.
++	 */
++	if (bhie != ATH12K_BHIE_PEACH)
++		return -EINVAL;
+ 
+-static void ath12k_mhi_reset_rxvecdb(struct ath12k_base *ab)
+-{
+-	ath12k_pci_write32(ab, PCIE_RXVECDB, 0);
+-}
++	if (len < bhie + ATH12K_BHIE_RXVECSTATUS + sizeof(u32))
++		return -ERANGE;
+ 
+-static void ath12k_mhi_reset_rxvecstatus(struct ath12k_base *ab)
+-{
+-	ath12k_pci_write32(ab, PCIE_RXVECSTATUS, 0);
++	return 0;
+ }
+ 
+-void ath12k_mhi_clear_vector(struct ath12k_base *ab)
++int ath12k_mhi_clear_vector(struct ath12k_base *ab)
+ {
+-	ath12k_mhi_reset_txvecdb(ab);
+-	ath12k_mhi_reset_txvecstatus(ab);
+-	ath12k_mhi_reset_rxvecdb(ab);
+-	ath12k_mhi_reset_rxvecstatus(ab);
++	u32 bhie = ATH12K_BHIE_LEGACY;
++	int ret;
++
++	/* Reset runs outside the lifetime of mhi_controller::bhie. Peach
++	 * exposes BHIe at BAR + 0x224, 0x100 below the legacy layout.
++	 * Check the entire vector bank before issuing the first write.
++	 */
++	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20) {
++		if (ab->mem_len < ATH12K_MHI_BHIEOFF + sizeof(u32))
++			return -ERANGE;
++
++		bhie = ath12k_pci_read32(ab, ATH12K_MHI_BHIEOFF);
++		ret = ath12k_mhi_validate_peach_bhie(bhie, ab->mem_len);
++		if (ret) {
++			ath12k_warn(ab, "unexpected BHIe offset %#x during reset\n", bhie);
++			return bhie ? ret : -ENODATA;
++		}
++	}
++
++	ath12k_pci_write32(ab, bhie + ATH12K_BHIE_TXVECDB, 0);
++	ath12k_pci_write32(ab, bhie + ATH12K_BHIE_TXVECSTATUS, 0);
++	ath12k_pci_write32(ab, bhie + ATH12K_BHIE_RXVECDB, 0);
++	ath12k_pci_write32(ab, bhie + ATH12K_BHIE_RXVECSTATUS, 0);
++
++	return 0;
+ }
+ 
+ static int ath12k_mhi_get_msi(struct ath12k_pci *ab_pci)
+@@ -192,6 +213,28 @@ static int ath12k_mhi_op_read_reg(struct mhi_controller *mhi_cntrl,
+ {
+ 	*out = readl(addr);
+ 
++	/* MHI samples both offsets after reset. Zero would direct INTVEC
++	 * to ERDBOFF or the RDDM vector clear to ECABAP, CRCBAP and CRDB.
++	 */
++	if (to_pci_dev(mhi_cntrl->cntrl_dev)->device != WCN7861_DEVICE_ID)
++		return 0;
++
++	if (addr == mhi_cntrl->regs + ATH12K_MHI_BHIOFF) {
++		if (PCI_POSSIBLE_ERROR(*out))
++			return -ENOLINK;
++		return *out == ATH12K_BHI_PEACH ? 0 : -EINVAL;
++	}
++
++	if (addr == mhi_cntrl->regs + ATH12K_MHI_BHIEOFF)
++		return ath12k_mhi_validate_peach_bhie(*out, mhi_cntrl->reg_len);
++
++	/* Don't derive RESET writes or a READY acknowledgment from a
++	 * failed PCI read. Other registers can contain arbitrary data.
++	 */
++	if (PCI_POSSIBLE_ERROR(*out) &&
++	    (addr == mhi_cntrl->regs + MHICTRL || addr == mhi_cntrl->regs + MHISTATUS))
++		return -ENOLINK;
++
+ 	return 0;
+ }
+ 
+@@ -343,6 +386,8 @@ static char *ath12k_mhi_state_to_str(enum ath12k_mhi_state mhi_state)
+ 		return "POWER_OFF_KEEP_DEV";
+ 	case ATH12K_MHI_FORCE_POWER_OFF:
+ 		return "FORCE_POWER_OFF";
++	case ATH12K_MHI_FORCE_POWER_OFF_KEEP_DEV:
++		return "FORCE_POWER_OFF_KEEP_DEV";
+ 	case ATH12K_MHI_SUSPEND:
+ 		return "SUSPEND";
+ 	case ATH12K_MHI_RESUME:
+@@ -374,7 +419,9 @@ static void ath12k_mhi_set_state_bit(struct ath12k_pci *ab_pci,
+ 	case ATH12K_MHI_POWER_OFF:
+ 	case ATH12K_MHI_POWER_OFF_KEEP_DEV:
+ 	case ATH12K_MHI_FORCE_POWER_OFF:
++	case ATH12K_MHI_FORCE_POWER_OFF_KEEP_DEV:
+ 		clear_bit(ATH12K_MHI_POWER_ON, &ab_pci->mhi_state);
++		clear_bit(ATH12K_MHI_SUSPEND, &ab_pci->mhi_state);
+ 		clear_bit(ATH12K_MHI_TRIGGER_RDDM, &ab_pci->mhi_state);
+ 		clear_bit(ATH12K_MHI_RDDM_DONE, &ab_pci->mhi_state);
+ 		break;
+@@ -412,6 +459,7 @@ static int ath12k_mhi_check_state_bit(struct ath12k_pci *ab_pci,
+ 			return 0;
+ 		break;
+ 	case ATH12K_MHI_FORCE_POWER_OFF:
++	case ATH12K_MHI_FORCE_POWER_OFF_KEEP_DEV:
+ 		if (test_bit(ATH12K_MHI_POWER_ON, &ab_pci->mhi_state))
+ 			return 0;
+ 		break;
+@@ -489,6 +537,9 @@ static int ath12k_mhi_set_state(struct ath12k_pci *ab_pci,
+ 	case ATH12K_MHI_FORCE_POWER_OFF:
+ 		ret = mhi_power_down(ab_pci->mhi_ctrl, false);
+ 		break;
++	case ATH12K_MHI_FORCE_POWER_OFF_KEEP_DEV:
++		ret = mhi_power_down_keep_dev(ab_pci->mhi_ctrl, false);
++		break;
+ 	case ATH12K_MHI_SUSPEND:
+ 		ret = mhi_pm_suspend(ab_pci->mhi_ctrl);
+ 		break;
+@@ -508,7 +559,9 @@ static int ath12k_mhi_set_state(struct ath12k_pci *ab_pci,
+ 	if (ret) {
+ 		/* Host teardown can complete despite a device reset error. */
+ 		if ((mhi_state == ATH12K_MHI_POWER_OFF ||
+-		     mhi_state == ATH12K_MHI_POWER_OFF_KEEP_DEV) &&
++		     mhi_state == ATH12K_MHI_POWER_OFF_KEEP_DEV ||
++		     mhi_state == ATH12K_MHI_FORCE_POWER_OFF ||
++		     mhi_state == ATH12K_MHI_FORCE_POWER_OFF_KEEP_DEV) &&
+ 		    !ab_pci->mhi_ctrl->quiesce_error)
+ 			ath12k_mhi_set_state_bit(ab_pci, mhi_state);
+ 		goto out;
+@@ -541,13 +594,19 @@ int ath12k_mhi_start(struct ath12k_pci *ab_pci)
+ 	return ret;
+ }
+ 
+-int ath12k_mhi_stop(struct ath12k_pci *ab_pci, bool is_suspend)
++int ath12k_mhi_stop(struct ath12k_pci *ab_pci, bool is_suspend, bool graceful)
+ {
++	enum ath12k_mhi_state state;
+ 	int ret, err;
+ 
+ 	/* Keep the channel devices for QRTR resume. */
+-	ret = ath12k_mhi_set_state(ab_pci, is_suspend ? ATH12K_MHI_POWER_OFF_KEEP_DEV :
+-				   ATH12K_MHI_POWER_OFF);
++	if (graceful)
++		state = is_suspend ? ATH12K_MHI_POWER_OFF_KEEP_DEV : ATH12K_MHI_POWER_OFF;
++	else
++		state = is_suspend ? ATH12K_MHI_FORCE_POWER_OFF_KEEP_DEV :
++				     ATH12K_MHI_FORCE_POWER_OFF;
++
++	ret = ath12k_mhi_set_state(ab_pci, state);
+ 	if (test_bit(ATH12K_MHI_POWER_ON, &ab_pci->mhi_state))
+ 		return ret;
+ 
+@@ -555,14 +614,14 @@ int ath12k_mhi_stop(struct ath12k_pci *ab_pci, bool is_suspend)
+ 	return ret ?: err;
+ }
+ 
+-void ath12k_mhi_suspend(struct ath12k_pci *ab_pci)
++int ath12k_mhi_suspend(struct ath12k_pci *ab_pci)
+ {
+-	ath12k_mhi_set_state(ab_pci, ATH12K_MHI_SUSPEND);
++	return ath12k_mhi_set_state(ab_pci, ATH12K_MHI_SUSPEND);
+ }
+ 
+-void ath12k_mhi_resume(struct ath12k_pci *ab_pci)
++int ath12k_mhi_resume(struct ath12k_pci *ab_pci)
+ {
+-	ath12k_mhi_set_state(ab_pci, ATH12K_MHI_RESUME);
++	return ath12k_mhi_set_state(ab_pci, ATH12K_MHI_RESUME);
+ }
+ 
+ void ath12k_mhi_coredump(struct mhi_controller *mhi_ctrl, bool in_panic)
+diff --git a/drivers/net/wireless/ath/ath12k/mhi.h b/drivers/net/wireless/ath/ath12k/mhi.h
+index 9dc4c2d6972952d9b2a3e0b015a201e46148d928..9c7312af717e9a7d90db94630056f3c52e4b4c18 100644
+--- a/drivers/net/wireless/ath/ath12k/mhi.h
++++ b/drivers/net/wireless/ath/ath12k/mhi.h
+@@ -8,12 +8,19 @@
+ 
+ #include "pci.h"
+ 
+-#define PCIE_TXVECDB				0x360
+-#define PCIE_TXVECSTATUS			0x368
+-#define PCIE_RXVECDB				0x394
+-#define PCIE_RXVECSTATUS			0x39C
++#define ATH12K_MHI_BHIOFF			0x28
++#define ATH12K_MHI_BHIEOFF			0x2c
++#define ATH12K_BHI_PEACH			0x100
++#define ATH12K_BHIE_PEACH			0x224
++#define ATH12K_BHIE_LEGACY			0x324
++#define ATH12K_BHIE_TXVECDB			0x3c
++#define ATH12K_BHIE_TXVECSTATUS			0x44
++#define ATH12K_BHIE_RXVECDB			0x70
++#define ATH12K_BHIE_RXVECSTATUS			0x78
+ 
+ #define MHISTATUS				0x48
++#define MHISTATUS_MHISTATE_MASK			GENMASK(15, 8)
++#define MHISTATUS_SYSERR_MASK			BIT(2)
+ #define MHICTRL					0x38
+ #define MHICTRL_RESET_MASK			0x2
+ 
+@@ -29,16 +36,17 @@ enum ath12k_mhi_state {
+ 	ATH12K_MHI_TRIGGER_RDDM,
+ 	ATH12K_MHI_RDDM,
+ 	ATH12K_MHI_RDDM_DONE,
++	ATH12K_MHI_FORCE_POWER_OFF_KEEP_DEV,
+ };
+ 
+ int ath12k_mhi_start(struct ath12k_pci *ar_pci);
+-int ath12k_mhi_stop(struct ath12k_pci *ar_pci, bool is_suspend);
++int ath12k_mhi_stop(struct ath12k_pci *ar_pci, bool is_suspend, bool graceful);
+ int ath12k_mhi_register(struct ath12k_pci *ar_pci);
+ void ath12k_mhi_unregister(struct ath12k_pci *ar_pci);
+ void ath12k_mhi_set_mhictrl_reset(struct ath12k_base *ab);
+-void ath12k_mhi_clear_vector(struct ath12k_base *ab);
++int ath12k_mhi_clear_vector(struct ath12k_base *ab);
+ 
+-void ath12k_mhi_suspend(struct ath12k_pci *ar_pci);
+-void ath12k_mhi_resume(struct ath12k_pci *ar_pci);
++int ath12k_mhi_suspend(struct ath12k_pci *ar_pci);
++int ath12k_mhi_resume(struct ath12k_pci *ar_pci);
+ void ath12k_mhi_coredump(struct mhi_controller *mhi_ctrl, bool in_panic);
+ #endif
+diff --git a/drivers/net/wireless/ath/ath12k/pci.c b/drivers/net/wireless/ath/ath12k/pci.c
+index e145b26af5a653fb3037b7430e09f7f1b405073d..c17e12b2867c4f95bf802c006db26d978080006b 100644
+--- a/drivers/net/wireless/ath/ath12k/pci.c
++++ b/drivers/net/wireless/ath/ath12k/pci.c
+@@ -10,6 +10,7 @@
+ #include <linux/msi.h>
+ #include <linux/pci.h>
+ #include <linux/pm_runtime.h>
++#include <linux/suspend.h>
+ #include <linux/of.h>
+ #include <linux/time.h>
+ #include <linux/vmalloc.h>
+@@ -21,6 +22,8 @@
+ #include "debug.h"
+ #include "hal.h"
+ #include "qmi.h"
++#include "pci_wow.h"
++#include "wow.h"
+ 
+ #define ATH12K_PCI_BAR_NUM		0
+ #define ATH12K_PCI_DMA_MASK		36
+@@ -171,17 +174,40 @@ static inline bool ath12k_pci_is_offset_within_mhi_region(u32 offset)
+ 	return (offset >= PCI_MHIREGLEN_REG && offset <= PCI_MHI_REGION_END);
+ }
+ 
+-static void ath12k_pci_restore_window(struct ath12k_base *ab)
++/* Check Peach bank selections before the first access. A zero offset
++ * restores the cached selector unconditionally after global reset.
++ */
++static int ath12k_pci_reset_window(struct ath12k_base *ab, u32 offset)
+ {
+ 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
++	u32 window, expected, val;
++	int ret = 0;
++
++	if (offset && ab->hw_rev != ATH12K_HW_WCN7861_HW20)
++		return 0;
+ 
+ 	spin_lock_bh(&ab_pci->window_lock);
++	window = ab_pci->register_window;
++	if (offset)
++		window = u32_get_bits(offset, WINDOW_VALUE_MASK);
++
++	expected = WINDOW_ENABLE_BIT | window;
++	if (!offset || window != ab_pci->register_window)
++		iowrite32(expected, ab->mem + ab_pci->window_reg_addr);
++	val = ioread32(ab->mem + ab_pci->window_reg_addr);
++	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20 && val != expected) {
++		ab_pci->register_window = 0;
++		ret = PCI_POSSIBLE_ERROR(val) ? -ENOLINK : -EIO;
++	} else {
++		ab_pci->register_window = window;
++	}
++	spin_unlock_bh(&ab_pci->window_lock);
+ 
+-	iowrite32(WINDOW_ENABLE_BIT | ab_pci->register_window,
+-		  ab->mem + ab_pci->window_reg_addr);
+-	ioread32(ab->mem + ab_pci->window_reg_addr);
++	if (ret)
++		ath12k_err(ab, "reset window %s %#x read back as %#x\n",
++			   offset ? "select" : "restore", expected, val);
+ 
+-	spin_unlock_bh(&ab_pci->window_lock);
++	return ret;
+ }
+ 
+ static int ath12k_pci_soc_global_reset(struct ath12k_base *ab)
+@@ -190,8 +216,10 @@ static int ath12k_pci_soc_global_reset(struct ath12k_base *ab)
+ 
+ 	val = ath12k_pci_read32(ab, PCIE_SOC_GLOBAL_RESET);
+ 
+-	if (PCI_POSSIBLE_ERROR(val))
++	if (PCI_POSSIBLE_ERROR(val)) {
++		ath12k_err(ab, "SOC_GLOBAL_RESET before assert: %#x\n", val);
+ 		return -ENOLINK;
++	}
+ 
+ 	val |= PCIE_SOC_GLOBAL_RESET_V;
+ 
+@@ -214,18 +242,16 @@ static int ath12k_pci_soc_global_reset(struct ath12k_base *ab)
+ 
+ 	val = ath12k_pci_read32(ab, PCIE_SOC_GLOBAL_RESET);
+ 	if (PCI_POSSIBLE_ERROR(val)) {
+-		ath12k_warn(ab, "link down error during global reset\n");
++		ath12k_err(ab, "SOC_GLOBAL_RESET after deassert: %#x\n", val);
+ 		return -ENOLINK;
+ 	}
++	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20 && (val & PCIE_SOC_GLOBAL_RESET_V))
++		return -EIO;
+ 
+-	/* Restore window register as its content is cleared during
+-	 * hardware global reset, such that it aligns with host cache.
+-	 */
+-	ath12k_pci_restore_window(ab);
+ 	return 0;
+ }
+ 
+-static void ath12k_pci_clear_dbg_registers(struct ath12k_base *ab)
++static int ath12k_pci_clear_dbg_registers(struct ath12k_base *ab)
+ {
+ 	u32 val;
+ 
+@@ -243,19 +269,32 @@ static void ath12k_pci_clear_dbg_registers(struct ath12k_base *ab)
+ 	 * continuing warm path and entering dead loop.
+ 	 */
+ 	ath12k_pci_write32(ab, WLAON_WARM_SW_ENTRY, 0);
++	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20)
++		ath12k_pci_read32(ab, WLAON_WARM_SW_ENTRY);
+ 	mdelay(10);
+ 
+ 	val = ath12k_pci_read32(ab, WLAON_WARM_SW_ENTRY);
+ 	ath12k_dbg(ab, ATH12K_DBG_PCI, "WLAON_WARM_SW_ENTRY 0x%x\n", val);
+ 
++	/* Q6's boot entry can still be visible on resume. This pre-reset
++	 * read checks access only. The global reset and MHI registers
++	 * provide the reset status.
++	 */
++	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20 && PCI_POSSIBLE_ERROR(val)) {
++		ath12k_err(ab, "WLAON_WARM_SW_ENTRY after clear: %#x\n", val);
++		return -ENOLINK;
++	}
++
+ 	/* A read clear register. clear the register to prevent
+ 	 * Q6 from entering wrong code path.
+ 	 */
+ 	val = ath12k_pci_read32(ab, WLAON_SOC_RESET_CAUSE_REG);
+ 	ath12k_dbg(ab, ATH12K_DBG_PCI, "soc reset cause:%d\n", val);
++
++	return 0;
+ }
+ 
+-static void ath12k_pci_enable_ltssm(struct ath12k_base *ab)
++static int ath12k_pci_enable_ltssm(struct ath12k_base *ab)
+ {
+ 	u32 val;
+ 	int i;
+@@ -273,14 +312,24 @@ static void ath12k_pci_enable_ltssm(struct ath12k_base *ab)
+ 
+ 	ath12k_dbg(ab, ATH12K_DBG_PCI, "pci ltssm 0x%x\n", val);
+ 
+-	val = ath12k_pci_read32(ab, GCC_GCC_PCIE_HOT_RST(ab));
+-	val |= GCC_GCC_PCIE_HOT_RST_VAL;
+-	ath12k_pci_write32(ab, GCC_GCC_PCIE_HOT_RST(ab), val);
+-	val = ath12k_pci_read32(ab, GCC_GCC_PCIE_HOT_RST(ab));
+-
+-	ath12k_dbg(ab, ATH12K_DBG_PCI, "pci pcie_hot_rst 0x%x\n", val);
++	/* WCN7861 shares the QCC2072 ring layout, but the QCC2072 hot
++	 * reset register at 0x01e65304 is outside the WCN7861 GCC block.
++	 */
++	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20) {
++		if (PCI_POSSIBLE_ERROR(val)) {
++			ath12k_err(ab, "PARF LTSSM inaccessible before reset: %#x\n", val);
++			return -ENOLINK;
++		}
++	} else {
++		val = ath12k_pci_read32(ab, GCC_GCC_PCIE_HOT_RST(ab));
++		val |= GCC_GCC_PCIE_HOT_RST_VAL;
++		ath12k_pci_write32(ab, GCC_GCC_PCIE_HOT_RST(ab), val);
++		val = ath12k_pci_read32(ab, GCC_GCC_PCIE_HOT_RST(ab));
++		ath12k_dbg(ab, ATH12K_DBG_PCI, "pci pcie_hot_rst 0x%x\n", val);
++	}
+ 
+ 	mdelay(5);
++	return 0;
+ }
+ 
+ static void ath12k_pci_clear_all_intrs(struct ath12k_base *ab)
+@@ -293,39 +342,138 @@ static void ath12k_pci_clear_all_intrs(struct ath12k_base *ab)
+ 	ath12k_pci_write32(ab, PCIE_PCIE_INT_ALL_CLEAR, PCIE_INT_CLEAR_ALL);
+ }
+ 
+-static void ath12k_pci_set_wlaon_pwr_ctrl(struct ath12k_base *ab)
++static int ath12k_pci_set_wlaon_pwr_ctrl(struct ath12k_base *ab)
+ {
+ 	u32 val;
+ 
+ 	val = ath12k_pci_read32(ab, WLAON_QFPROM_PWR_CTRL_REG);
++	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20 && PCI_POSSIBLE_ERROR(val)) {
++		ath12k_err(ab, "WLAON_QFPROM_PWR_CTRL before update: %#x\n", val);
++		return -ENOLINK;
++	}
++
+ 	val &= ~QFPROM_PWR_CTRL_VDD4BLOW_MASK;
+ 	ath12k_pci_write32(ab, WLAON_QFPROM_PWR_CTRL_REG, val);
++
++	return 0;
+ }
+ 
+-static void ath12k_pci_force_wake(struct ath12k_base *ab)
++static void ath12k_pci_force_wake(struct ath12k_base *ab, bool is_suspend)
+ {
+-	ath12k_pci_write32(ab, PCIE_SOC_WAKE_PCIE_LOCAL_REG, 1);
++	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
++
++	if (is_suspend && test_and_clear_bit(ATH12K_PCI_SUSPEND_WAKE, &ab_pci->flags)) {
++		/* Direct BAR register. The late callback already acquired M0. */
++		iowrite32(1, ab->mem + PCIE_SOC_WAKE_PCIE_LOCAL_REG);
++		/* Drain the posted write while the M0 reference is still held. */
++		ioread32(ab->mem + MHISTATUS);
++		ab_pci->pci_ops->release(ab);
++	} else {
++		ath12k_pci_write32(ab, PCIE_SOC_WAKE_PCIE_LOCAL_REG, 1);
++	}
+ 	mdelay(5);
+ }
+ 
++static int ath12k_pci_peach_check_reset(struct ath12k_base *ab)
++{
++	enum mhi_state state;
++	u32 ctrl, status;
++
++	/* A stopped target may be in RESET, not necessarily READY. */
++	ctrl = ath12k_pci_read32(ab, MHICTRL);
++	status = ath12k_pci_read32(ab, MHISTATUS);
++	if (PCI_POSSIBLE_ERROR(ctrl) || PCI_POSSIBLE_ERROR(status))
++		return -ENOLINK;
++
++	/* No new M0 request was issued after shutdown. */
++	state = u32_get_bits(status, MHISTATUS_MHISTATE_MASK);
++	if ((ctrl & MHICTRL_RESET_MASK) || (status & MHISTATUS_SYSERR_MASK) ||
++	    state == MHI_STATE_SYS_ERR ||
++	    (state >= MHI_STATE_M0 && state <= MHI_STATE_M3_FAST)) {
++		ath12k_warn(ab, "incomplete suspend reset: ctrl %#x status %#x\n",
++			    ctrl, status);
++		return -EIO;
++	}
++
++	return 0;
++}
++
+ static int ath12k_pci_sw_reset(struct ath12k_base *ab, bool power_on)
+ {
++	bool defer_vectors;
++	u32 ctrl;
+ 	int ret;
+ 
+ 	if (power_on) {
+-		ath12k_pci_enable_ltssm(ab);
++		ret = ath12k_pci_reset_window(ab, PCIE_PCIE_PARF_LTSSM);
++		if (ret)
++			return ret;
++
++		ret = ath12k_pci_enable_ltssm(ab);
++		if (ret)
++			return ret;
++
+ 		ath12k_pci_clear_all_intrs(ab);
+-		ath12k_pci_set_wlaon_pwr_ctrl(ab);
++
++		ret = ath12k_pci_reset_window(ab, WLAON_WARM_SW_ENTRY);
++		if (ret)
++			return ret;
++
++		ret = ath12k_pci_set_wlaon_pwr_ctrl(ab);
++		if (ret)
++			return ret;
+ 	}
+ 
+-	ath12k_mhi_clear_vector(ab);
+-	ath12k_pci_clear_dbg_registers(ab);
++	/* On power-up MHI only requires BHIEOFF after reset. If the bank
++	 * is not published yet, leave it untouched until then. Never defer
++	 * a shutdown clear or issue a reset after a failed PCI read.
++	 */
++	ret = ath12k_mhi_clear_vector(ab);
++	if (ret == -ENOLINK)
++		ath12k_err(ab, "BHIEOFF inaccessible before global reset\n");
++	defer_vectors = power_on && ret == -ENODATA;
++	if (ret && !defer_vectors)
++		return ret;
++
++	if (!power_on) {
++		ret = ath12k_pci_reset_window(ab, WLAON_WARM_SW_ENTRY);
++		if (ret)
++			return ret;
++	}
++
++	ret = ath12k_pci_clear_dbg_registers(ab);
++	if (ret)
++		return ret;
++
+ 	ret = ath12k_pci_soc_global_reset(ab);
+ 	if (ret)
+ 		return ret;
+ 
++	ret = ath12k_pci_reset_window(ab, 0);
++	if (ret == -ENOLINK)
++		return ret;
++
++	/* MHICTRL is direct BAR space, independent of the window. */
+ 	ath12k_mhi_set_mhictrl_reset(ab);
+-	return 0;
++	if (ret || !defer_vectors)
++		return ret;
++
++	/* A valid BHIe offset alone cannot acknowledge the reset. */
++	ctrl = ath12k_pci_read32(ab, MHICTRL);
++	if (PCI_POSSIBLE_ERROR(ctrl)) {
++		ath12k_err(ab, "MHICTRL before deferred BHIe clear: %#x\n", ctrl);
++		return -ENOLINK;
++	}
++	if (ctrl & MHICTRL_RESET_MASK) {
++		ath12k_warn(ab, "MHI reset pending before deferred BHIe clear\n");
++		return -EIO;
++	}
++
++	ret = ath12k_mhi_clear_vector(ab);
++	if (ret == -ENOLINK)
++		ath12k_err(ab, "BHIEOFF inaccessible after MHI reset\n");
++
++	return ret;
+ }
+ 
+ static void ath12k_pci_free_ce_irq(struct ath12k_base *ab, int num_ce)
+@@ -358,6 +506,7 @@ static void ath12k_pci_free_ext_irq(struct ath12k_base *ab, int num_ext_irq_grp)
+ 
+ static void ath12k_pci_free_irq(struct ath12k_base *ab)
+ {
++	ath12k_pci_wow_free(ab);
+ 	ath12k_pci_free_ce_irq(ab, ab->hw_params->ce_count);
+ 	ath12k_pci_free_ext_irq(ab, ATH12K_EXT_IRQ_GRP_NUM_MAX);
+ }
+@@ -392,17 +541,16 @@ static void ath12k_pci_ce_irq_disable(struct ath12k_base *ab, u16 ce_id)
+ 	disable_irq_nosync(ab->irq_num[irq_idx]);
+ }
+ 
+-static void ath12k_pci_ce_irqs_disable(struct ath12k_base *ab)
++static bool ath12k_pci_ce_stop(struct ath12k_base *ab)
+ {
+-	int i;
+-
+ 	/* Wait for the last descriptor commit before shutting down DMA. */
+-	spin_lock_bh(&ab->ce.ce_lock);
+-	if (!test_and_clear_bit(ATH12K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags)) {
+-		spin_unlock_bh(&ab->ce.ce_lock);
+-		return;
+-	}
+-	spin_unlock_bh(&ab->ce.ce_lock);
++	guard(spinlock_bh)(&ab->ce.ce_lock);
++	return test_and_clear_bit(ATH12K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags);
++}
++
++static void ath12k_pci_mask_ce_irqs(struct ath12k_base *ab)
++{
++	int i;
+ 
+ 	for (i = 0; i < ab->hw_params->ce_count; i++) {
+ 		if (ath12k_ce_get_attr_flags(ab, i) & CE_ATTR_DIS_INTR)
+@@ -743,6 +891,7 @@ static void ath12k_pci_ce_irqs_enable(struct ath12k_base *ab)
+ 
+ static int ath12k_pci_msi_config(struct ath12k_pci *ab_pci, bool enable)
+ {
++	bool verify_disable = !enable && ab_pci->ab->hw_rev == ATH12K_HW_WCN7861_HW20;
+ 	struct pci_dev *dev = ab_pci->pdev;
+ 	u16 control;
+ 	int ret;
+@@ -753,13 +902,25 @@ static int ath12k_pci_msi_config(struct ath12k_pci *ab_pci, bool enable)
+ 	if (PCI_POSSIBLE_ERROR(control))
+ 		return -EIO;
+ 
++	if (verify_disable && !(control & PCI_MSI_FLAGS_ENABLE))
++		return 0;
++
+ 	if (enable)
+ 		control |= PCI_MSI_FLAGS_ENABLE;
+ 	else
+ 		control &= ~PCI_MSI_FLAGS_ENABLE;
+ 
+ 	ret = pci_write_config_word(dev, dev->msi_cap + PCI_MSI_FLAGS, control);
+-	return pcibios_err_to_errno(ret);
++	if (ret || !verify_disable)
++		return pcibios_err_to_errno(ret);
++
++	ret = pci_read_config_word(dev, dev->msi_cap + PCI_MSI_FLAGS, &control);
++	if (ret)
++		return pcibios_err_to_errno(ret);
++	if (PCI_POSSIBLE_ERROR(control) || (control & PCI_MSI_FLAGS_ENABLE))
++		return -EIO;
++
++	return 0;
+ }
+ 
+ static int ath12k_pci_msi_enable(struct ath12k_pci *ab_pci)
+@@ -1013,7 +1174,8 @@ static void ath12k_pci_cancel_workqueue(struct ath12k_base *ab)
+ 
+ static void ath12k_pci_ce_irq_disable_sync(struct ath12k_base *ab)
+ {
+-	ath12k_pci_ce_irqs_disable(ab);
++	if (ath12k_pci_ce_stop(ab))
++		ath12k_pci_mask_ce_irqs(ab);
+ 	ath12k_pci_sync_ce_irqs(ab);
+ 	ath12k_pci_cancel_workqueue(ab);
+ 	timer_delete_sync(&ab->rx_replenish_retry);
+@@ -1138,7 +1300,27 @@ void ath12k_pci_hif_ce_irq_enable(struct ath12k_base *ab)
+ 
+ void ath12k_pci_hif_ce_irq_disable(struct ath12k_base *ab)
+ {
+-	ath12k_pci_ce_irq_disable_sync(ab);
++	int i;
++
++	if (!ab->wow_armed) {
++		ath12k_pci_ce_irq_disable_sync(ab);
++		return;
++	}
++
++	if (!test_bit(ATH12K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags))
++		return;
++
++	/* Retained rings will not be re-created. Drain each signalled
++	 * completion while the engine can still consume descriptors. The
++	 * worker releases its own mask, leaving our mask in place.
++	 */
++	ath12k_pci_mask_ce_irqs(ab);
++	ath12k_pci_sync_ce_irqs(ab);
++	for (i = 0; i < ab->hw_params->ce_count; i++)
++		if (!(ath12k_ce_get_attr_flags(ab, i) & CE_ATTR_DIS_INTR))
++			flush_work(&ab->ce.ce_pipe[i].intr_wq);
++	ath12k_pci_ce_stop(ab);
++	timer_delete_sync(&ab->rx_replenish_retry);
+ }
+ 
+ void ath12k_pci_ext_irq_enable(struct ath12k_base *ab)
+@@ -1170,10 +1352,19 @@ void ath12k_pci_ext_irq_enable(struct ath12k_base *ab)
+ 
+ void ath12k_pci_ext_irq_disable(struct ath12k_base *ab)
+ {
++	bool retained = ab->wow_armed;
+ 	int i;
+ 
+-	if (!test_and_clear_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags))
++	/* After the WoW ACK, mask new IRQs but let NAPI consume completions
++	 * already signalled. Retained rings may get no second MSI. On a
++	 * full stop, cut polling short even under continuous load.
++	 */
++	if (retained) {
++		if (!test_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags))
++			return;
++	} else if (!test_and_clear_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags)) {
+ 		return;
++	}
+ 
+ 	for (i = 0; i < ATH12K_EXT_IRQ_GRP_NUM_MAX; i++)
+ 		ath12k_pci_ext_grp_disable(&ab->ext_irq_grp[i]);
+@@ -1188,6 +1379,9 @@ void ath12k_pci_ext_irq_disable(struct ath12k_base *ab)
+ 		irq_grp->napi_enabled = false;
+ 	}
+ 
++	if (retained)
++		clear_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags);
++
+ 	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20)
+ 		timer_delete_sync(&ath12k_ab_to_dp(ab)->rx_refill_buf_ring.refill_retry);
+ }
+@@ -1196,18 +1390,14 @@ int ath12k_pci_hif_suspend(struct ath12k_base *ab)
+ {
+ 	struct ath12k_pci *ar_pci = ath12k_pci_priv(ab);
+ 
+-	ath12k_mhi_suspend(ar_pci);
+-
+-	return 0;
++	return ath12k_mhi_suspend(ar_pci);
+ }
+ 
+ int ath12k_pci_hif_resume(struct ath12k_base *ab)
+ {
+ 	struct ath12k_pci *ar_pci = ath12k_pci_priv(ab);
+ 
+-	ath12k_mhi_resume(ar_pci);
+-
+-	return 0;
++	return ath12k_mhi_resume(ar_pci);
+ }
+ 
+ void ath12k_pci_stop(struct ath12k_base *ab)
+@@ -1528,6 +1718,16 @@ int ath12k_pci_power_up(struct ath12k_base *ab)
+ 	if (test_bit(ATH12K_MHI_INIT, &ab_pci->mhi_state))
+ 		return -EBUSY;
+ 
++	/* PCI restore re-enables MSI for allocated vectors, even if we
++	 * disabled it before suspend. Keep it off across the SoC reset
++	 * just as on first power-up.
++	 */
++	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20) {
++		ret = ath12k_pci_msi_disable(ab_pci);
++		if (ret)
++			return ret;
++	}
++
+ 	ab_pci->register_window = 0;
+ 	clear_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags);
+ 	ret = ath12k_pci_sw_reset(ab, true);
+@@ -1580,6 +1780,7 @@ int ath12k_pci_power_up(struct ath12k_base *ab)
+ int ath12k_pci_power_down(struct ath12k_base *ab, bool is_suspend)
+ {
+ 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
++	bool graceful;
+ 	int ret, err;
+ 
+ 	if (!ab_pci->mhi_ctrl)
+@@ -1598,25 +1799,36 @@ int ath12k_pci_power_down(struct ath12k_base *ab, bool is_suspend)
+ 	}
+ 
+ 	ret = ath12k_pci_aspm_restore(ab_pci);
+-	ath12k_pci_force_wake(ab_pci->ab);
++	ath12k_pci_force_wake(ab, is_suspend);
+ 	err = ath12k_pci_msi_disable(ab_pci);
+ 	ret = ret ?: err;
+-	err = ath12k_mhi_stop(ab_pci, is_suspend);
++	/* If MSI may still be live, use Peach's PCI DMA drain instead of
++	 * issuing either reset. Return the error even if the drain succeeds.
++	 */
++	graceful = !err || ab->hw_rev != ATH12K_HW_WCN7861_HW20;
++	err = ath12k_mhi_stop(ab_pci, is_suspend, graceful);
+ 	if (test_bit(ATH12K_MHI_POWER_ON, &ab_pci->mhi_state))
+ 		goto not_stopped;
+ 
+ 	clear_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags);
+-	if (!err) {
++
++	/* Confirm MHI shutdown or PCI drain before touching the target. */
++	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20 && !ab_pci->mhi_ctrl->dma_quiesced)
++		goto not_stopped;
++
++	if (!err && graceful) {
+ 		err = ath12k_pci_sw_reset(ab, false);
+ 		if (err)
+ 			goto not_stopped;
+ 	}
+ 
+ 	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20) {
+-		/* MHI either completed shutdown or independently drained PCI. */
+-		if (!ab_pci->mhi_ctrl->dma_quiesced)
+-			goto not_stopped;
+ 		ath12k_ce_cleanup_pipes(ab);
++		/* MHI already confirmed DMA stop. A failed final reset must
++		 * abort suspend and unwind through the normal late error path.
++		 */
++		if (!err && graceful && is_suspend)
++			err = ath12k_pci_peach_check_reset(ab);
+ 	}
+ 	return ret ?: err;
+ 
+@@ -1800,6 +2012,7 @@ static int ath12k_pci_probe(struct pci_dev *pdev,
+ 		goto err_free_irq;
+ 	}
+ 
++	ath12k_pci_wow_init(ab);
+ 	ret = ath12k_core_init(ab);
+ 	if (ret) {
+ 		ath12k_err(ab, "failed to init core: %d\n", ret);
+@@ -1915,12 +2128,47 @@ static void ath12k_pci_shutdown(struct pci_dev *pdev)
+ 	ath12k_pci_hw_group_power_down(ab->ag);
+ }
+ 
++/* QMI owns generation changes, including server loss during WoW. */
++bool ath12k_pci_wow_current(struct ath12k_base *ab)
++{
++	struct ath12k_qmi *qmi = &ab->qmi;
++
++	guard(spinlock)(&qmi->event_lock);
++	return qmi->generation == ab->wow.generation && qmi->server &&
++	       qmi->ready_seen && !qmi->stopping && !qmi->setup_error &&
++	       test_bit(ATH12K_FLAG_QMI_FW_READY_COMPLETE, &ab->dev_flags) &&
++	       !test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags) &&
++	       !test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags) &&
++	       !test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags);
++}
++
++bool ath12k_pci_wow_ready(struct ath12k_base *ab)
++{
++	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
++
++	if (!ath12k_pci_wow_can_wake(ab) || ab->dma_unconfirmed ||
++	    ab_pci->mhi_ctrl->quiesce_error ||
++	    !test_bit(ATH12K_MHI_POWER_ON, &ab_pci->mhi_state) ||
++	    test_bit(ATH12K_MHI_SUSPEND, &ab_pci->mhi_state) ||
++	    !test_bit(ATH12K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags) ||
++	    !test_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags) ||
++	    !ath12k_pci_wow_link_ready(ab))
++		return false;
++
++	ab_pci->resume_error = 0;
++	ab->wow.mhi_resumed = false;
++	return true;
++}
++
+ static __maybe_unused int ath12k_pci_pm_suspend(struct device *dev)
+ {
+ 	struct ath12k_base *ab = dev_get_drvdata(dev);
+ 	int ret;
+ 
+ 	ath12k_pci_priv(ab)->resume_error = 0;
++	if (ab->wow_armed)
++		return ath12k_pci_wow_current(ab) ? 0 : -ESTALE;
++
+ 	ret = ath12k_core_suspend(ab);
+ 	if (ret)
+ 		ath12k_warn(ab, "failed to suspend core: %d\n", ret);
+@@ -1928,15 +2176,48 @@ static __maybe_unused int ath12k_pci_pm_suspend(struct device *dev)
+ 	return ret;
+ }
+ 
++/* An abort before successful suspend_late skips resume_early. PCI is
++ * still in D0 and ->resume holds the device lock. Do not recursively
++ * acquire it or wait on a concurrent link recovery holding the host lock.
++ */
++static int ath12k_pci_pdev_abort(struct ath12k_base *ab)
++{
++	struct pci_dev *pdev = ath12k_pci_priv(ab)->pdev;
++	struct pci_host_bridge *host = pci_find_host_bridge(pdev->bus);
++	struct mutex *recovery = host ? host->link_recovery_lock : NULL;
++	int ret = -EIO;
++
++	if (recovery && !mutex_trylock(recovery))
++		return -EBUSY;
++
++	if (pdev->current_state == PCI_D0 && ath12k_pci_wow_current(ab) &&
++	    (!recovery || !READ_ONCE(host->link_recovery_pending)))
++		ret = ath12k_hif_resume(ab);
++
++	if (recovery)
++		mutex_unlock(recovery);
++	return ret;
++}
++
+ static __maybe_unused int ath12k_pci_pm_resume(struct device *dev)
+ {
+ 	struct ath12k_base *ab = dev_get_drvdata(dev);
+ 	int ret;
+ 
++	if (ab->wow.pdev_sleep) {
++		ret = ath12k_pci_priv(ab)->resume_error;
++		if (!ret && !ab->wow.mhi_resumed)
++			ret = ath12k_pci_pdev_abort(ab);
++		return ath12k_peach_pdev_resume(ab, ret);
++	}
++
+ 	/* A failed early power-up cannot signal restart_completed. */
+ 	if (ath12k_pci_priv(ab)->resume_error)
+ 		return ath12k_pci_priv(ab)->resume_error;
+ 
++	if (ab->wow_armed)
++		return 0;
++
+ 	ret = ath12k_core_resume(ab);
+ 	if (ret)
+ 		ath12k_warn(ab, "failed to resume core: %d\n", ret);
+@@ -1951,7 +2232,36 @@ static __maybe_unused int ath12k_pci_pm_suspend_late(struct device *dev)
+ 	bool powered = test_bit(ATH12K_MHI_POWER_ON, &ab_pci->mhi_state);
+ 	int ret;
+ 
++	/* PCI cleared any runtime snapshot in ->suspend. Saving D0 here
++	 * propagates skip_bus_pm to the root port in pci_pm_suspend_noirq.
++	 */
++	if (ab->wow_armed) {
++		if (!ath12k_pci_wow_current(ab) || !ath12k_pci_wow_can_wake(ab) ||
++		    !test_bit(ATH12K_MHI_SUSPEND, &ab_pci->mhi_state) ||
++		    READ_ONCE(ab_pci->mhi_ctrl->dev_state) != MHI_STATE_M3 ||
++		    ab_pci->pdev->current_state != PCI_D0)
++			return -EIO;
++
++		return pci_save_state(ab_pci->pdev);
++	}
++
++	/* The generic BAR writer cannot report a failed M0 request. Obtain
++	 * the reference before core_suspend_late disables the data IRQs:
++	 * the failing parent will not receive resume_early on an abort.
++	 */
++	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20 && powered &&
++	    test_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags) &&
++	    !ab->dma_unconfirmed && !ab_pci->mhi_ctrl->quiesce_error) {
++		ret = ab_pci->pci_ops->wakeup(ab);
++		if (ret)
++			return ret;
++		set_bit(ATH12K_PCI_SUSPEND_WAKE, &ab_pci->flags);
++	}
++
+ 	ret = ath12k_core_suspend_late(ab);
++	/* An early exit may have skipped the force-wake write. */
++	if (test_and_clear_bit(ATH12K_PCI_SUSPEND_WAKE, &ab_pci->flags))
++		ab_pci->pci_ops->release(ab);
+ 	if (ret) {
+ 		ab_pci->resume_error = ret;
+ 		ath12k_warn(ab, "failed to late suspend core: %d\n", ret);
+@@ -1998,10 +2308,13 @@ static bool ath12k_pci_peach_try_ready(struct pci_dev *pdev, struct pci_host_bri
+ 	return false;
+ }
+ 
+-static int ath12k_pci_peach_resume(struct pci_dev *pdev, struct pci_host_bridge *host)
++static int ath12k_pci_peach_resume(struct pci_dev *pdev, struct pci_host_bridge *host,
++				   bool master_cleared)
+ {
+ 	struct mutex *recovery = host ? host->link_recovery_lock : NULL;
+-	u16 command, required = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
++	u16 mask = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
++	u16 expected = master_cleared ? PCI_COMMAND_MEMORY : mask;
++	u16 command;
+ 	u32 bar, high;
+ 	bool ready;
+ 	int ret;
+@@ -2011,18 +2324,25 @@ static int ath12k_pci_peach_resume(struct pci_dev *pdev, struct pci_host_bridge
+ 	if (ret)
+ 		return ret;
+ 
+-	/* Root port error recovery does not restore the endpoint. */
+-	if (pdev->current_state == PCI_D3cold) {
++	/* A failed suspend_noirq skips PCI's resume_noirq. Restore the
++	 * saved endpoint before MHI restarts, just as after link recovery.
++	 */
++	if (pdev->state_saved || pdev->current_state == PCI_D3cold) {
+ 		ret = pci_set_power_state(pdev, PCI_D0);
+ 		if (ret)
+ 			goto unlock;
++		if (pdev->current_state != PCI_D0) {
++			ret = -EIO;
++			goto unlock;
++		}
+ 		pci_restore_state(pdev);
+ 	}
+ 
++	/* After a PCI DMA drain, power_up owns the BME restore after reset. */
+ 	ret = -EIO;
+ 	if (pdev->current_state != PCI_D0 ||
+ 	    pci_read_config_word(pdev, PCI_COMMAND, &command) ||
+-	    PCI_POSSIBLE_ERROR(command) || (command & required) != required ||
++	    PCI_POSSIBLE_ERROR(command) || (command & mask) != expected ||
+ 	    pci_read_config_dword(pdev, PCI_BASE_ADDRESS_0, &bar) ||
+ 	    PCI_POSSIBLE_ERROR(bar) ||
+ 	    (bar & PCI_BASE_ADDRESS_MEM_MASK) != lower_32_bits(pci_resource_start(pdev, 0)))
+@@ -2056,7 +2376,9 @@ static __maybe_unused int ath12k_pci_pm_resume_early(struct device *dev)
+ 
+ 		if (host)
+ 			recovery = host->link_recovery_lock;
+-		ret = ath12k_pci_peach_resume(pdev, host);
++		ret = ath12k_pci_peach_resume(pdev, host,
++					      test_bit(ATH12K_PCI_MASTER_CLEARED,
++						       &ath12k_pci_priv(ab)->flags));
+ 		if (ret)
+ 			goto failed;
+ 	}
+@@ -2064,7 +2386,13 @@ static __maybe_unused int ath12k_pci_pm_resume_early(struct device *dev)
+ 	/* Keep only the host recovery guard across the first BAR access
+ 	 * and synchronous MHI startup. Child registration needs pdev free.
+ 	 */
+-	ret = ath12k_core_resume_early(ab);
++	if (ab->wow_armed) {
++		ret = ath12k_pci_wow_current(ab) ? ath12k_hif_resume(ab) : -ESTALE;
++		if (!ret)
++			ab->wow.mhi_resumed = true;
++	} else {
++		ret = ath12k_core_resume_early(ab);
++	}
+ 	if (recovery)
+ 		mutex_unlock(recovery);
+ 	if (!ret)
+@@ -2078,6 +2406,36 @@ static __maybe_unused int ath12k_pci_pm_resume_early(struct device *dev)
+ 	return ret;
+ }
+ 
++/* A sibling can abort before this endpoint reaches suspend_late.
++ * Only the wiphy callback is then guaranteed to undo M3. Never replay
++ * a failed M3 exit or take the device lock from PCI ->resume.
++ */
++int ath12k_pci_wow_restore(struct ath12k_base *ab)
++{
++	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
++
++	if (ab_pci->resume_error)
++		return ab_pci->resume_error;
++	if (!ath12k_pci_wow_current(ab))
++		return -ESTALE;
++	if (ab->wow.mhi_resumed)
++		return 0;
++
++	return ath12k_pci_pm_resume_early(ab->dev);
++}
++
++static __maybe_unused int ath12k_pci_pm_suspend_noirq(struct device *dev)
++{
++	struct ath12k_base *ab = dev_get_drvdata(dev);
++
++	if (!ab->wow_armed)
++		return 0;
++	if (!ath12k_pci_wow_irq_armed(ab))
++		return pm_wakeup_pending() ? -EBUSY : -EIO;
++
++	return ath12k_pci_wow_current(ab) ? 0 : -ESTALE;
++}
++
+ static bool ath12k_mhi_idle(struct mhi_controller *mhi)
+ {
+ 	return READ_ONCE(mhi->dev_state) == MHI_STATE_M2 &&
+@@ -2182,6 +2540,7 @@ static const struct dev_pm_ops __maybe_unused ath12k_pci_pm_ops = {
+ 	.prepare = ath12k_pci_prepare,
+ 	.complete = ath12k_pci_complete,
+ 	SET_RUNTIME_PM_OPS(ath12k_pci_runtime_suspend, ath12k_pci_runtime_resume, NULL)
++	.suspend_noirq = pm_sleep_ptr(ath12k_pci_pm_suspend_noirq),
+ 	SET_SYSTEM_SLEEP_PM_OPS(ath12k_pci_pm_suspend,
+ 				ath12k_pci_pm_resume)
+ 	SET_LATE_SYSTEM_SLEEP_PM_OPS(ath12k_pci_pm_suspend_late,
+diff --git a/drivers/net/wireless/ath/ath12k/pci.h b/drivers/net/wireless/ath/ath12k/pci.h
+index 15f7701e89b16f37c1bff70541c087657e292872..b0125bb809426a095dfeaf1936178d014c4fa39e 100644
+--- a/drivers/net/wireless/ath/ath12k/pci.h
++++ b/drivers/net/wireless/ath/ath12k/pci.h
+@@ -22,10 +22,10 @@
+ #define PCIE_Q6_COOKIE_ADDR			0x01f80500
+ #define PCIE_Q6_COOKIE_DATA			0xc0000000
+ 
+-/* register to wake the UMAC from power collapse */
++/* Firmware scratch, distinct from the local wake request. */
+ #define PCIE_SCRATCH_0_SOC_PCIE_REG		0x4040
+ 
+-/* register used for handshake mechanism to validate UMAC is awake */
++/* Request UMAC wake from power collapse. */
+ #define PCIE_SOC_WAKE_PCIE_LOCAL_REG		0x3004
+ 
+ #define PCIE_PCIE_PARF_LTSSM			0x1e081b0
+@@ -96,6 +96,7 @@ enum ath12k_pci_flags {
+ 	ATH12K_PCI_ASPM_RESTORE,
+ 	ATH12K_PCI_FLAG_MULTI_MSI_VECTORS,
+ 	ATH12K_PCI_MASTER_CLEARED,
++	ATH12K_PCI_SUSPEND_WAKE,
+ };
+ 
+ struct ath12k_pci_ops {
+@@ -120,6 +121,8 @@ struct ath12k_pci {
+ 	u16 dev_id;
+ 	char amss_path[100];
+ 	u32 msi_ep_base_data;
++	int wake_irq;
++	int rp_wake_irq;
+ 	struct mhi_controller *mhi_ctrl;
+ 	const struct ath12k_msi_config *msi_config;
+ 	unsigned long mhi_state;
+@@ -172,6 +175,9 @@ void ath12k_pci_hif_ce_irq_enable(struct ath12k_base *ab);
+ void ath12k_pci_hif_ce_irq_disable(struct ath12k_base *ab);
+ void ath12k_pci_ext_irq_enable(struct ath12k_base *ab);
+ void ath12k_pci_ext_irq_disable(struct ath12k_base *ab);
++bool ath12k_pci_wow_ready(struct ath12k_base *ab);
++bool ath12k_pci_wow_current(struct ath12k_base *ab);
++int ath12k_pci_wow_restore(struct ath12k_base *ab);
+ int ath12k_pci_hif_suspend(struct ath12k_base *ab);
+ int ath12k_pci_hif_resume(struct ath12k_base *ab);
+ void ath12k_pci_stop(struct ath12k_base *ab);
+diff --git a/drivers/net/wireless/ath/ath12k/pci_wow.h b/drivers/net/wireless/ath/ath12k/pci_wow.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a76d53f0d20ba0f849f634f6541276f412cd35e8
+--- /dev/null
++++ b/drivers/net/wireless/ath/ath12k/pci_wow.h
+@@ -0,0 +1,149 @@
++/* SPDX-License-Identifier: BSD-3-Clause-Clear */
++#ifndef ATH12K_PCI_WOW_H
++#define ATH12K_PCI_WOW_H
++
++#include <linux/gpio/consumer.h>
++#include <linux/interrupt.h>
++#include <linux/irq.h>
++#include <linux/of.h>
++
++#include "pci.h"
++#include "debug.h"
++
++static bool ath12k_pci_wow_rp_ready(struct pci_dev *rp)
++{
++#if defined(CONFIG_SUSPEND) && defined(CONFIG_PCIEASPM)
++	/* PCI owns WAKE# and installs its dedicated wake IRQ in pci/of.c. */
++	return rp && rp->wake && rp->dev.power.wakeirq && device_may_wakeup(&rp->dev);
++#else
++	return false;
++#endif
++}
++
++static irqreturn_t ath12k_pci_wow_interrupt(int irq, void *data)
++{
++	struct ath12k_base *ab = data;
++
++	/* ITS PCI-MSI has no irq_set_wake. Catch events during handoff;
++	 * system wake after suspend_device_irqs() relies on RP WAKE#.
++	 */
++	ath12k_htc_wakeup_from_suspend(ab);
++
++	return IRQ_HANDLED;
++}
++
++static void ath12k_pci_wow_init(struct ath12k_base *ab)
++{
++	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
++	struct pci_dev *rp = pci_upstream_bridge(ab_pci->pdev);
++	int count, irq, rp_irq, ret;
++	u32 data, vector;
++
++	if (ab->hw_rev != ATH12K_HW_WCN7861_HW20 ||
++	    !of_machine_is_compatible("honor,ylp-w00") ||
++	    !test_bit(ATH12K_PCI_FLAG_MULTI_MSI_VECTORS, &ab_pci->flags) ||
++	    !ath12k_pci_wow_rp_ready(rp))
++		return;
++
++	rp_irq = gpiod_to_irq(rp->wake);
++	if (rp_irq < 0)
++		return;
++
++	/* The first vector of a multi-MSI group supplies the EP base data.
++	 * ath12k_pci_config_msi_data() refreshed it after IRQ allocation.
++	 */
++	ret = ath12k_pci_get_user_msi_assignment(ab, "WAKE", &count, &data, &vector);
++	if (ret || count != 1 || !data)
++		return;
++
++	irq = ath12k_pci_get_msi_irq(ab->dev, vector);
++	if (irq < 0)
++		return;
++
++	ret = request_irq(irq, ath12k_pci_wow_interrupt, 0, "ath12k_wake", ab);
++	if (ret) {
++		ath12k_warn(ab, "failed to request WAKE MSI: %d\n", ret);
++		return;
++	}
++
++	ab_pci->wake_irq = irq;
++	ab_pci->rp_wake_irq = rp_irq;
++	ab->wake_msi = data;
++	ath12k_info(ab, "Peach WAKE MSI data=%#x irq=%d RP WAKE# irq=%d\n",
++		    data, irq, rp_irq);
++}
++
++static void ath12k_pci_wow_free(struct ath12k_base *ab)
++{
++	if (!ab->wake_msi)
++		return;
++
++	free_irq(ath12k_pci_priv(ab)->wake_irq, ab);
++	ab->wake_msi = 0;
++}
++
++static bool ath12k_pci_wow_can_wake(struct ath12k_base *ab)
++{
++	struct pci_dev *rp = pci_upstream_bridge(ath12k_pci_priv(ab)->pdev);
++
++	/* PDEV sleep has no network trigger. Keep the RP wake IRQ and
++	 * handoff vector, without enabling WoW on a disconnected device.
++	 */
++	return ab->wake_msi && ath12k_pci_wow_rp_ready(rp) &&
++	       (ab->wow.pdev_sleep || device_may_wakeup(ab->dev));
++}
++
++/* Only valid in suspend_noirq, after the PM core armed wake IRQs. */
++static bool ath12k_pci_wow_irq_armed(struct ath12k_base *ab)
++{
++	struct irq_data *d = irq_get_irq_data(ath12k_pci_priv(ab)->rp_wake_irq);
++
++	return d && irqd_is_wakeup_armed(d) && !irqd_irq_disabled(d);
++}
++
++#ifdef CONFIG_PCIEASPM
++static bool ath12k_pci_wow_l12_ready(struct pci_dev *pdev)
++{
++	u32 lnkcap, cap, ctl;
++	u16 lnkctl, devctl2;
++
++	if (pdev->current_state != PCI_D0 || pci_channel_offline(pdev) || !pdev->l1ss)
++		return false;
++
++	if (pcie_capability_read_dword(pdev, PCI_EXP_LNKCAP, &lnkcap) ||
++	    PCI_POSSIBLE_ERROR(lnkcap) ||
++	    pcie_capability_read_word(pdev, PCI_EXP_LNKCTL, &lnkctl) ||
++	    PCI_POSSIBLE_ERROR(lnkctl) ||
++	    pcie_capability_read_word(pdev, PCI_EXP_DEVCTL2, &devctl2) ||
++	    PCI_POSSIBLE_ERROR(devctl2) ||
++	    pci_read_config_dword(pdev, pdev->l1ss + PCI_L1SS_CAP, &cap) ||
++	    PCI_POSSIBLE_ERROR(cap) ||
++	    pci_read_config_dword(pdev, pdev->l1ss + PCI_L1SS_CTL1, &ctl) ||
++	    PCI_POSSIBLE_ERROR(ctl))
++		return false;
++
++	/* Legacy Clock PM is separate from CLKREQ# use in L1 substates. */
++	pci_info(pdev, "WoW LnkCap=%08x LnkCtl=%04x DevCtl2=%04x L1SS Cap=%08x Ctl1=%08x\n",
++		 lnkcap, lnkctl, devctl2, cap, ctl);
++
++	return (lnkcap & PCI_EXP_LNKCAP_ASPM_L1) && (lnkctl & PCI_EXP_LNKCTL_ASPM_L1) &&
++	       (devctl2 & PCI_EXP_DEVCTL2_LTR_EN) && (cap & PCI_L1SS_CAP_L1_PM_SS) &&
++	       (cap & PCI_L1SS_CAP_ASPM_L1_2) && (ctl & PCI_L1SS_CTL1_ASPM_L1_2);
++}
++
++static bool ath12k_pci_wow_link_ready(struct ath12k_base *ab)
++{
++	struct pci_dev *ep = ath12k_pci_priv(ab)->pdev;
++	struct pci_dev *rp = pci_upstream_bridge(ep);
++
++	return rp && rp->ltr_path && ep->ltr_path &&
++	       ath12k_pci_wow_l12_ready(rp) && ath12k_pci_wow_l12_ready(ep);
++}
++#else
++static bool ath12k_pci_wow_link_ready(struct ath12k_base *ab)
++{
++	return false;
++}
++#endif
++
++#endif
+diff --git a/drivers/net/wireless/ath/ath12k/qmi.c b/drivers/net/wireless/ath/ath12k/qmi.c
+index de68344737e7161288c24d37c09f17daaefd3dd6..3e82410c43d00b7d26d845a2925474b4143601ba 100644
+--- a/drivers/net/wireless/ath/ath12k/qmi.c
++++ b/drivers/net/wireless/ath/ath12k/qmi.c
+@@ -2524,6 +2524,12 @@ int ath12k_qmi_host_cap_send(struct ath12k_base *ab)
+ 	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20 &&
+ 	    of_machine_is_compatible("honor,ylp-w00")) {
+ 		ath12k_qmi_ylp_identity(&req);
++		/* HOST_CAP takes EP message data, not a vector or Linux IRQ. */
++		if (ab->wake_msi) {
++			req.wake_msi = ab->wake_msi;
++			req.wake_msi_valid = 1;
++		}
++
+ 		ath12k_info(ab, "Peach host platform_len=%zu build=%u mem=%u dynamic=%u\n",
+ 			    strlen(req.platform_name), req.host_build_type,
+ 			    req.mem_cfg_mode, req.dynamic_mem_support);
+diff --git a/drivers/net/wireless/ath/ath12k/wifi7/dp_rx.c b/drivers/net/wireless/ath/ath12k/wifi7/dp_rx.c
+index a32c804403e8a0066df1f702e6027b983e87833e..28e1e429d92b8b9b77d0515fd7f70aba991eb69f 100644
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_rx.c
+@@ -801,9 +801,9 @@ int ath12k_wifi7_dp_rx_process(struct ath12k_dp *dp, int ring_id,
+ 
+ 	spin_unlock_bh(&srng->lock);
+ 
+-	if (!total_msdu_reaped)
+-		goto exit;
+-
++	/* A consumed RX buffer needs replacement even if it did not
++	 * complete an MSDU in this poll.
++	 */
+ 	for (device_id = 0; device_id < ATH12K_MAX_DEVICES; device_id++) {
+ 		if (!num_buffs_reaped[device_id])
+ 			continue;
+@@ -816,10 +816,12 @@ int ath12k_wifi7_dp_rx_process(struct ath12k_dp *dp, int ring_id,
+ 					    num_buffs_reaped[device_id]);
+ 	}
+ 
+-	ath12k_wifi7_dp_rx_process_received_packets(dp, napi, &msdu_list,
+-						    ring_id);
++	if (likely(total_msdu_reaped))
++		ath12k_wifi7_dp_rx_process_received_packets(dp, napi, &msdu_list,
++							    ring_id);
++	else
++		__skb_queue_purge(&msdu_list);
+ 
+-exit:
+ 	return total_msdu_reaped;
+ }
+ 
+diff --git a/drivers/net/wireless/ath/ath12k/wifi7/pci.c b/drivers/net/wireless/ath/ath12k/wifi7/pci.c
+index f70a2be9101e84b886f8637a700c7423ce8504e2..19e3a99772151922df9f3f6e00fa8b6022eab948 100644
+--- a/drivers/net/wireless/ath/ath12k/wifi7/pci.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/pci.c
+@@ -24,8 +24,8 @@
+ #define ATH12K_PCI_W7_SOC_HW_VERSION_1	1
+ #define ATH12K_PCI_W7_SOC_HW_VERSION_2	2
+ 
+-/* CNSS reads this unwindowed MHI register before controller registration. */
+-#define PEACH_MHI_SOC_INFO		0x224
++/* MSMSOCID is the first dword in the Peach BHIe bank. */
++#define PEACH_MHI_SOC_INFO		ATH12K_BHIE_PEACH
+ #define PEACH_HW_MAJOR			GENMASK(11, 8)
+ #define PEACH_HW_MINOR			GENMASK(7, 0)
+ 
+diff --git a/drivers/net/wireless/ath/ath12k/wmi.c b/drivers/net/wireless/ath/ath12k/wmi.c
+index 48cfb6194de04026ea62b614e5fb047d4793c664..b493e95e9c2f181ebca4f4996400b17f7acc2b2d 100644
+--- a/drivers/net/wireless/ath/ath12k/wmi.c
++++ b/drivers/net/wireless/ath/ath12k/wmi.c
+@@ -209,6 +209,8 @@ static const struct ath12k_wmi_tlv_policy ath12k_wmi_tlv_policies[] = {
+ 		.min_len = sizeof(struct wmi_obss_color_collision_event) },
+ 	[WMI_TAG_PDEV_CSA_SWITCH_COUNT_STATUS_EVENT] = {
+ 		.min_len = sizeof(struct ath12k_wmi_pdev_csa_event) },
++	[WMI_TAG_WOW_EVENT_INFO] = {
++		.min_len = sizeof(struct wmi_wow_ev_param) },
+ };
+ 
+ __le32 ath12k_wmi_tlv_hdr(u32 cmd, u32 len)
+@@ -4373,6 +4375,18 @@ int ath12k_wmi_wait_for_service_ready(struct ath12k_base *ab)
+ 	if (!time_left)
+ 		return -ETIMEDOUT;
+ 
++	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20) {
++		const unsigned long *map = ab->wmi_ab.svc_map;
++
++		ath12k_info(ab, "Peach WMI generation=%u WOW=%d ARPNS=%d KEEPALIVE=%d GTK=%d BMISS=%d UNIFIED_WOW=%d\n",
++			    ab->wmi_ab.service_generation, test_bit(WMI_TLV_SERVICE_WOW, map),
++			    test_bit(WMI_TLV_SERVICE_ARPNS_OFFLOAD, map),
++			    test_bit(WMI_TLV_SERVICE_STA_KEEP_ALIVE, map),
++			    test_bit(WMI_TLV_SERVICE_GTK_OFFLOAD, map),
++			    test_bit(WMI_TLV_SERVICE_BCN_MISS_OFFLOAD, map),
++			    test_bit(WMI_TLV_SERVICE_UNIFIED_WOW_CAPABILITY, map));
++	}
++
+ 	return 0;
+ }
+ 
+@@ -9570,14 +9584,22 @@ static int ath12k_wmi_wow_wakeup_host_parse(struct ath12k_base *ab,
+ 
+ 	switch (tag) {
+ 	case WMI_TAG_WOW_EVENT_INFO:
++		if (arg->info_seen)
++			return -EINVAL;
++
+ 		param = ptr;
++		arg->info_seen = true;
++		arg->vdev_id = le32_to_cpu(param->vdev_id);
+ 		arg->wake_reason = le32_to_cpu(param->wake_reason);
+ 		ath12k_dbg(ab, ATH12K_DBG_WMI, "wow wakeup host reason %d %s\n",
+ 			   arg->wake_reason, wow_reason(arg->wake_reason));
+ 		break;
+ 
+ 	case WMI_TAG_ARRAY_BYTE:
+-		if (arg && arg->wake_reason == WOW_REASON_PAGE_FAULT) {
++		if (len && arg->wake_reason == WOW_REASON_PAGE_FAULT) {
++			if (len < sizeof(*pf_param))
++				return -EINVAL;
++
+ 			pf_param = ptr;
+ 			pf_len = le32_to_cpu(pf_param->len);
+ 			if (pf_len > len - sizeof(pf_len) ||
+@@ -9602,6 +9624,32 @@ static int ath12k_wmi_wow_wakeup_host_parse(struct ath12k_base *ab,
+ 	return 0;
+ }
+ 
++/* SP4 echoes the SoC ID in a single fixed TLV. pdevs_active is
++ * deliberately empty after mac80211 stop. Match the outstanding SoC
++ * command directly, never a vdev wake event.
++ */
++static void ath12k_wmi_peach_pdev_resumed(struct ath12k_base *ab, struct sk_buff *skb)
++{
++	const struct wmi_tlv *tlv = (const void *)skb->data;
++	__le32 id;
++
++	if (ab->hw_rev != ATH12K_HW_WCN7861_HW20 ||
++	    skb->len != sizeof(*tlv) + sizeof(id) ||
++	    tlv->header != ath12k_wmi_tlv_cmd_hdr(WMI_TAG_PDEV_RESUME_EVENT, skb->len))
++		return;
++
++	memcpy(&id, tlv->value, sizeof(id));
++	if (le32_to_cpu(id) != WMI_PDEV_ID_SOC)
++		return;
++
++	guard(spinlock_bh)(&ab->base_lock);
++	if (!ab->wmi_ab.wow_wakeup_pending || !ab->wow.pdev_sleep)
++		return;
++
++	ab->wmi_ab.wow_wakeup_pending = false;
++	complete(&ab->wow.wakeup_completed);
++}
++
+ static void ath12k_wmi_event_wow_wakeup_host(struct ath12k_base *ab, struct sk_buff *skb)
+ {
+ 	struct wmi_wow_ev_arg arg = { };
+@@ -9610,12 +9658,30 @@ static void ath12k_wmi_event_wow_wakeup_host(struct ath12k_base *ab, struct sk_b
+ 	ret = ath12k_wmi_tlv_iter(ab, skb->data, skb->len,
+ 				  ath12k_wmi_wow_wakeup_host_parse,
+ 				  &arg);
++	if (!ret && !arg.info_seen)
++		ret = -EINVAL;
+ 	if (ret) {
+ 		ath12k_warn(ab, "failed to parse wmi wow wakeup host event tlv: %d\n",
+ 			    ret);
+ 		return;
+ 	}
+ 
++	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20) {
++		/* WOW_WAKEUP_HOST answers HOSTWAKEUP_FROM_SLEEP. An initial
++		 * wake notification or an unsolicited event cannot finish it.
++		 */
++		guard(spinlock_bh)(&ab->base_lock);
++		if (!ab->wmi_ab.wow_wakeup_pending || ab->wow.pdev_sleep ||
++		    arg.vdev_id >= ab->num_radios * TARGET_NUM_VDEVS(ab))
++			return;
++
++		ab->wmi_ab.wow_wakeup_pending = false;
++		ab->wmi_ab.wow_wake_reason = arg.wake_reason;
++		ab->wmi_ab.wow_wake_vdev = arg.vdev_id;
++		complete(&ab->wow.wakeup_completed);
++		return;
++	}
++
+ 	complete(&ab->wow.wakeup_completed);
+ }
+ 
+@@ -10453,6 +10519,9 @@ static void ath12k_wmi_op_rx(struct ath12k_base *ab, struct sk_buff *skb)
+ 	case WMI_DIAG_EVENTID:
+ 		ath12k_wmi_diag_event(ab, skb);
+ 		break;
++	case WMI_PDEV_RESUME_EVENTID:
++		ath12k_wmi_peach_pdev_resumed(ab, skb);
++		break;
+ 	case WMI_WOW_WAKEUP_HOST_EVENTID:
+ 		ath12k_wmi_event_wow_wakeup_host(ab, skb);
+ 		break;
+@@ -10786,6 +10855,16 @@ int ath12k_wmi_attach(struct ath12k_base *ab)
+ 	ab->wmi_ab.ab = ab;
+ 	ab->wmi_ab.preferred_hw_mode = WMI_HOST_HW_MODE_MAX;
+ 
++	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20) {
++		/* Bind capabilities to the server which started this WMI instance. */
++		scoped_guard(spinlock, &ab->qmi.event_lock)
++			ab->wmi_ab.service_generation = ab->qmi.generation;
++
++		/* SERVICE_AVAILABLE and SERVICE_READY only set bits. */
++		bitmap_zero(ab->wmi_ab.svc_map, WMI_MAX_EXT2_SERVICE);
++		ath12k_wmi_peach_cancel_wakeup(ab);
++	}
++
+ 	/* It's overwritten when service_ext_ready is handled */
+ 	if (ab->hw_params->single_pdev_only)
+ 		ab->wmi_ab.preferred_hw_mode = WMI_HOST_HW_MODE_SINGLE;
+@@ -10846,9 +10925,16 @@ int ath12k_wmi_hw_data_filter_cmd(struct ath12k *ar, struct wmi_hw_data_filter_a
+ 	return ret;
+ }
+ 
++void ath12k_wmi_peach_cancel_wakeup(struct ath12k_base *ab)
++{
++	guard(spinlock_bh)(&ab->base_lock);
++	ab->wmi_ab.wow_wakeup_pending = false;
++}
++
+ int ath12k_wmi_wow_host_wakeup_ind(struct ath12k *ar)
+ {
+ 	struct wmi_wow_host_wakeup_cmd *cmd;
++	struct ath12k_base *ab = ar->ab;
+ 	struct sk_buff *skb;
+ 	size_t len;
+ 	int ret;
+@@ -10864,8 +10950,15 @@ int ath12k_wmi_wow_host_wakeup_ind(struct ath12k *ar)
+ 
+ 	ath12k_dbg(ar->ab, ATH12K_DBG_WMI, "wmi tlv wow host wakeup ind\n");
+ 
++	if (ab->hw_rev == ATH12K_HW_WCN7861_HW20) {
++		guard(spinlock_bh)(&ab->base_lock);
++		ab->wmi_ab.wow_wakeup_pending = true;
++	}
++
+ 	ret = ath12k_wmi_cmd_send(ar->wmi, skb, WMI_WOW_HOSTWAKEUP_FROM_SLEEP_CMDID);
+ 	if (ret) {
++		if (ab->hw_rev == ATH12K_HW_WCN7861_HW20)
++			ath12k_wmi_peach_cancel_wakeup(ab);
+ 		ath12k_warn(ar->ab, "failed to send WMI_WOW_HOSTWAKEUP_FROM_SLEEP_CMDID\n");
+ 		dev_kfree_skb(skb);
+ 	}
+@@ -10890,6 +10983,9 @@ int ath12k_wmi_wow_enable(struct ath12k *ar)
+ 
+ 	cmd->enable = cpu_to_le32(1);
+ 	cmd->pause_iface_config = cpu_to_le32(WOW_IFACE_PAUSE_ENABLED);
++	if (ar->ab->hw_rev == ATH12K_HW_WCN7861_HW20)
++		cmd->flags = cpu_to_le32(WMI_WOW_FLAG_SYSTEM_SUSPEND_WOW);
++
+ 	ath12k_dbg(ar->ab, ATH12K_DBG_WMI, "wmi tlv wow enable\n");
+ 
+ 	ret = ath12k_wmi_cmd_send(ar->wmi, skb, WMI_WOW_ENABLE_CMDID);
+@@ -10901,29 +10997,28 @@ int ath12k_wmi_wow_enable(struct ath12k *ar)
+ 	return ret;
+ }
+ 
+-int ath12k_wmi_wow_add_wakeup_event(struct ath12k *ar, u32 vdev_id,
+-				    enum wmi_wow_wakeup_event event,
+-				    u32 enable)
++static int ath12k_wmi_wow_events(struct ath12k *ar, u32 vdev_id, u32 mask,
++				 bool enable, unsigned int words)
+ {
+ 	struct wmi_wow_add_del_event_cmd *cmd;
+ 	struct sk_buff *skb;
+ 	size_t len;
+ 	int ret;
+ 
+-	len = sizeof(*cmd);
++	/* The legacy wire format has one word. Peach requires four, even
++	 * for STA triggers in word zero. ath12k_wmi_alloc_skb zeros the rest.
++	 */
++	len = struct_size(cmd, event_bitmap, words);
+ 	skb = ath12k_wmi_alloc_skb(ar->wmi->wmi_ab, len);
+ 	if (!skb)
+ 		return -ENOMEM;
+ 
+ 	cmd = (struct wmi_wow_add_del_event_cmd *)skb->data;
+ 	cmd->tlv_header = ath12k_wmi_tlv_cmd_hdr(WMI_TAG_WOW_ADD_DEL_EVT_CMD,
+-						 sizeof(*cmd));
++						 len);
+ 	cmd->vdev_id = cpu_to_le32(vdev_id);
+ 	cmd->is_add = cpu_to_le32(enable);
+-	cmd->event_bitmap = cpu_to_le32((1 << event));
+-
+-	ath12k_dbg(ar->ab, ATH12K_DBG_WMI, "wmi tlv wow add wakeup event %s enable %d vdev_id %d\n",
+-		   wow_wakeup_event(event), enable, vdev_id);
++	cmd->event_bitmap[0] = cpu_to_le32(mask);
+ 
+ 	ret = ath12k_wmi_cmd_send(ar->wmi, skb, WMI_WOW_ENABLE_DISABLE_WAKE_EVENT_CMDID);
+ 	if (ret) {
+@@ -10934,6 +11029,23 @@ int ath12k_wmi_wow_add_wakeup_event(struct ath12k *ar, u32 vdev_id,
+ 	return ret;
+ }
+ 
++int ath12k_wmi_wow_add_wakeup_event(struct ath12k *ar, u32 vdev_id,
++				    enum wmi_wow_wakeup_event event,
++				    u32 enable)
++{
++	ath12k_dbg(ar->ab, ATH12K_DBG_WMI, "wmi tlv wow add wakeup event %s enable %d vdev_id %d\n",
++		   wow_wakeup_event(event), enable, vdev_id);
++
++	return ath12k_wmi_wow_events(ar, vdev_id, BIT(event), enable, 1);
++}
++
++int ath12k_wmi_peach_wow_events(struct ath12k *ar, u32 vdev_id, u32 mask,
++				bool enable)
++{
++	return ath12k_wmi_wow_events(ar, vdev_id, mask, enable,
++				     WMI_PEACH_WOW_EVENT_WORDS);
++}
++
+ int ath12k_wmi_wow_add_pattern(struct ath12k *ar, u32 vdev_id, u32 pattern_id,
+ 			       const u8 *pattern, const u8 *mask,
+ 			       int pattern_len, int pattern_offset)
+@@ -11228,16 +11340,16 @@ static void ath12k_wmi_fill_ns_offload(struct ath12k *ar,
+ 	u32 ns_cnt, ns_ext_tuples;
+ 	int i, max_offloads;
+ 
+-	ns_cnt = offload->ipv6_count;
++	ns_cnt = offload ? offload->ipv6_count : 0;
+ 
+ 	tlv  = buf_ptr;
+ 
+ 	if (ext) {
+-		ns_ext_tuples = offload->ipv6_count - WMI_MAX_NS_OFFLOADS;
++		ns_ext_tuples = ns_cnt - WMI_MAX_NS_OFFLOADS;
+ 		tlv->header = ath12k_wmi_tlv_hdr(WMI_TAG_ARRAY_STRUCT,
+ 						 ns_ext_tuples * sizeof(*ns));
+ 		i = WMI_MAX_NS_OFFLOADS;
+-		max_offloads = offload->ipv6_count;
++		max_offloads = ns_cnt;
+ 	} else {
+ 		tlv->header = ath12k_wmi_tlv_hdr(WMI_TAG_ARRAY_STRUCT,
+ 						 WMI_MAX_NS_OFFLOADS * sizeof(*ns));
+@@ -11328,7 +11440,7 @@ int ath12k_wmi_arp_ns_offload(struct ath12k *ar,
+ 	u8 ns_cnt, ns_ext_tuples = 0;
+ 	int ret;
+ 
+-	ns_cnt = offload->ipv6_count;
++	ns_cnt = offload ? offload->ipv6_count : 0;
+ 
+ 	len = sizeof(*cmd) +
+ 	      sizeof(*tlv) +
+diff --git a/drivers/net/wireless/ath/ath12k/wmi.h b/drivers/net/wireless/ath/ath12k/wmi.h
+index b508aa759bd8db018516f4930c37a7bbb02a61a0..2f3455f345ef634ba7f60346b0578ae6a516e065 100644
+--- a/drivers/net/wireless/ath/ath12k/wmi.h
++++ b/drivers/net/wireless/ath/ath12k/wmi.h
+@@ -5405,6 +5405,7 @@ struct ath12k_wmi_base {
+ 
+ 	struct completion service_ready;
+ 	struct completion unified_ready;
++	u32 service_generation;
+ 	DECLARE_BITMAP(svc_map, WMI_MAX_EXT2_SERVICE);
+ 	wait_queue_head_t tx_credits_wq;
+ 	u32 num_mem_chunks;
+@@ -5420,6 +5421,11 @@ struct ath12k_wmi_base {
+ 	struct ath12k_hw_mode_info hw_mode_info;
+ 
+ 	u8 dp_peer_meta_data_ver;
++
++	/* WCN7861 WOW_HOSTWAKEUP transaction, protected by base_lock. */
++	bool wow_wakeup_pending;
++	s32 wow_wake_reason;
++	u32 wow_wake_vdev;
+ };
+ 
+ struct wmi_pdev_set_bios_interface_cmd {
+@@ -5720,11 +5726,14 @@ enum wmi_tlv_pattern_type {
+ 	WOW_PATTERN_MAX
+ };
+ 
++#define WMI_PEACH_WOW_EVENT_WORDS	4
++#define WMI_WOW_FLAG_SYSTEM_SUSPEND_WOW	BIT(5)
++
+ struct wmi_wow_add_del_event_cmd {
+ 	__le32 tlv_header;
+ 	__le32 vdev_id;
+ 	__le32 is_add;
+-	__le32 event_bitmap;
++	__le32 event_bitmap[];
+ } __packed;
+ 
+ struct wmi_wow_enable_cmd {
+@@ -5752,6 +5761,8 @@ struct wmi_wow_ev_pg_fault_param {
+ } __packed;
+ 
+ struct wmi_wow_ev_arg {
++	bool info_seen;
++	u32 vdev_id;
+ 	enum wmi_wow_wake_reason wake_reason;
+ };
+ 
+@@ -6704,6 +6715,7 @@ ath12k_wmi_mac_phy_get_hw_link_id(const struct ath12k_wmi_mac_phy_caps_params *p
+ }
+ 
+ int ath12k_wmi_wow_host_wakeup_ind(struct ath12k *ar);
++void ath12k_wmi_peach_cancel_wakeup(struct ath12k_base *ab);
+ int ath12k_wmi_wow_enable(struct ath12k *ar);
+ int ath12k_wmi_wow_del_pattern(struct ath12k *ar, u32 vdev_id, u32 pattern_id);
+ int ath12k_wmi_wow_add_pattern(struct ath12k *ar, u32 vdev_id, u32 pattern_id,
+@@ -6712,6 +6724,8 @@ int ath12k_wmi_wow_add_pattern(struct ath12k *ar, u32 vdev_id, u32 pattern_id,
+ int ath12k_wmi_wow_add_wakeup_event(struct ath12k *ar, u32 vdev_id,
+ 				    enum wmi_wow_wakeup_event event,
+ 				    u32 enable);
++int ath12k_wmi_peach_wow_events(struct ath12k *ar, u32 vdev_id, u32 mask,
++				bool enable);
+ int ath12k_wmi_wow_config_pno(struct ath12k *ar, u32 vdev_id,
+ 			      struct wmi_pno_scan_req_arg  *pno_scan);
+ int ath12k_wmi_hw_data_filter_cmd(struct ath12k *ar,
+diff --git a/drivers/net/wireless/ath/ath12k/wow.c b/drivers/net/wireless/ath/ath12k/wow.c
+index 9891028438b0a07a05d6193b05d8eb5dd9c7e048..76667fe2c4028c7cb620df1110f082ca74cf7a08 100644
+--- a/drivers/net/wireless/ath/ath12k/wow.c
++++ b/drivers/net/wireless/ath/ath12k/wow.c
+@@ -5,6 +5,9 @@
+  */
+ 
+ #include <linux/delay.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/suspend.h>
+ #include <linux/inetdevice.h>
+ #include <net/addrconf.h>
+ #include <net/if_inet6.h>
+@@ -18,6 +21,12 @@
+ #include "debug.h"
+ #include "wmi.h"
+ #include "wow.h"
++#include "pci.h"
++#include "dp_rx.h"
++
++static bool pdev_sleep = true;
++module_param(pdev_sleep, bool, 0600);
++MODULE_PARM_DESC(pdev_sleep, "Use disconnected WCN7861 PDEV sleep on YLP-W00 (N for full stop)");
+ 
+ static const struct wiphy_wowlan_support ath12k_wowlan_support = {
+ 	.flags = WIPHY_WOWLAN_DISCONNECT |
+@@ -36,12 +45,43 @@ static inline bool ath12k_wow_is_p2p_vdev(struct ath12k_vif *ahvif)
+ 		ahvif->vdev_subtype == WMI_VDEV_SUBTYPE_P2P_GO);
+ }
+ 
+-int ath12k_wow_enable(struct ath12k *ar)
++/* Only a complete HTC NACK can return 1. Credit expiry is -EAGAIN
++ * and a missing reply leaves the target state unknown.
++ */
++static int ath12k_wow_request(struct ath12k *ar)
+ {
+ 	struct ath12k_base *ab = ar->ab;
+-	int i, ret;
++	bool peach = ab->hw_rev == ATH12K_HW_WCN7861_HW20;
++	int ret;
+ 
+ 	clear_bit(ATH12K_FLAG_HTC_SUSPEND_COMPLETE, &ab->dev_flags);
++	reinit_completion(&ab->htc_suspend);
++	if (peach)
++		/* Publish the reset completion before HTC claims it with xchg(). */
++		smp_store_release(&ab->wow.htc_pending, true);
++
++	if (ab->wow.pdev_sleep)
++		ret = ath12k_wmi_pdev_suspend(ar, WMI_PDEV_SUSPEND, WMI_PDEV_ID_SOC);
++	else
++		ret = ath12k_wmi_wow_enable(ar);
++	if (ret) {
++		ath12k_warn(ab, "failed to issue target suspend: %d\n", ret);
++	} else if (!wait_for_completion_timeout(&ab->htc_suspend, 3 * HZ)) {
++		ath12k_warn(ab, "timed out while waiting for htc suspend completion\n");
++		ret = -ETIMEDOUT;
++	} else {
++		return !test_bit(ATH12K_FLAG_HTC_SUSPEND_COMPLETE, &ab->dev_flags);
++	}
++
++	if (peach)
++		WRITE_ONCE(ab->wow.htc_pending, false);
++	return ret;
++}
++
++int ath12k_wow_enable(struct ath12k *ar)
++{
++	struct ath12k_base *ab = ar->ab;
++	int i, ret;
+ 
+ 	/* The firmware might be busy and it can not enter WoW immediately.
+ 	 * In that case firmware notifies host with
+@@ -49,24 +89,9 @@ int ath12k_wow_enable(struct ath12k *ar)
+ 	 * later. Per the firmware team there could be up to 10 loops.
+ 	 */
+ 	for (i = 0; i < ATH12K_WOW_RETRY_NUM; i++) {
+-		reinit_completion(&ab->htc_suspend);
+-
+-		ret = ath12k_wmi_wow_enable(ar);
+-		if (ret) {
+-			ath12k_warn(ab, "failed to issue wow enable: %d\n", ret);
++		ret = ath12k_wow_request(ar);
++		if (ret != 1)
+ 			return ret;
+-		}
+-
+-		ret = wait_for_completion_timeout(&ab->htc_suspend, 3 * HZ);
+-		if (ret == 0) {
+-			ath12k_warn(ab,
+-				    "timed out while waiting for htc suspend completion\n");
+-			return -ETIMEDOUT;
+-		}
+-
+-		if (test_bit(ATH12K_FLAG_HTC_SUSPEND_COMPLETE, &ab->dev_flags))
+-			/* success, suspend complete received */
+-			return 0;
+ 
+ 		ath12k_warn(ab, "htc suspend not complete, retrying (try %d)\n",
+ 			    i);
+@@ -85,16 +110,22 @@ int ath12k_wow_wakeup(struct ath12k *ar)
+ 
+ 	reinit_completion(&ab->wow.wakeup_completed);
+ 
+-	ret = ath12k_wmi_wow_host_wakeup_ind(ar);
++	if (ab->wow.pdev_sleep) {
++		scoped_guard(spinlock_bh, &ab->base_lock)
++			ab->wmi_ab.wow_wakeup_pending = true;
++		ret = ath12k_wmi_pdev_resume(ar, WMI_PDEV_ID_SOC);
++	} else {
++		ret = ath12k_wmi_wow_host_wakeup_ind(ar);
++	}
+ 	if (ret) {
+-		ath12k_warn(ab, "failed to send wow wakeup indication: %d\n",
++		ath12k_warn(ab, "failed to issue target resume: %d\n",
+ 			    ret);
+ 		return ret;
+ 	}
+ 
+ 	ret = wait_for_completion_timeout(&ab->wow.wakeup_completed, 3 * HZ);
+ 	if (ret == 0) {
+-		ath12k_warn(ab, "timed out while waiting for wow wakeup completion\n");
++		ath12k_warn(ab, "timed out while waiting for target resume completion\n");
+ 		return -ETIMEDOUT;
+ 	}
+ 
+@@ -662,7 +693,8 @@ static void ath12k_wow_prepare_ns_offload(struct ath12k_link_vif *arvif,
+ 		if (count >= WMI_IPV6_MAX_COUNT)
+ 			goto unlock;
+ 
+-		if (ifa6->flags & IFA_F_DADFAILED)
++		/* Firmware cannot reproduce the host's DAD and optimistic NA rules. */
++		if (ifa6->flags & (IFA_F_TENTATIVE | IFA_F_OPTIMISTIC | IFA_F_DADFAILED))
+ 			continue;
+ 
+ 		scope = ipv6_addr_src_scope(&ifa6->addr);
+@@ -741,16 +773,21 @@ static void ath12k_wow_prepare_arp_offload(struct ath12k_link_vif *arvif,
+ 
+ static int ath12k_wow_arp_ns_offload(struct ath12k *ar, bool enable)
+ {
+-	struct wmi_arp_ns_offload_arg *offload;
++	struct wmi_arp_ns_offload_arg *offload = NULL;
+ 	struct ath12k_link_vif *arvif;
+ 	struct ath12k_vif *ahvif;
+ 	int ret;
+ 
+ 	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
+ 
+-	offload = kmalloc_obj(*offload);
+-	if (!offload)
+-		return -ENOMEM;
++	/* Peach clears the entire table with an empty request. The addresses
++	 * at resume need not match those submitted for sleep.
++	 */
++	if (enable || ar->ab->hw_rev != ATH12K_HW_WCN7861_HW20) {
++		offload = kmalloc_obj(*offload);
++		if (!offload)
++			return -ENOMEM;
++	}
+ 
+ 	list_for_each_entry(arvif, &ar->arvifs, list) {
+ 		ahvif = arvif->ahvif;
+@@ -761,11 +798,12 @@ static int ath12k_wow_arp_ns_offload(struct ath12k *ar, bool enable)
+ 		if (ahvif->vdev_type != WMI_VDEV_TYPE_STA)
+ 			continue;
+ 
+-		memset(offload, 0, sizeof(*offload));
+-
+-		memcpy(offload->mac_addr, ahvif->vif->addr, ETH_ALEN);
+-		ath12k_wow_prepare_ns_offload(arvif, offload);
+-		ath12k_wow_prepare_arp_offload(arvif, offload);
++		if (offload) {
++			memset(offload, 0, sizeof(*offload));
++			memcpy(offload->mac_addr, ahvif->vif->addr, ETH_ALEN);
++			ath12k_wow_prepare_ns_offload(arvif, offload);
++			ath12k_wow_prepare_arp_offload(arvif, offload);
++		}
+ 
+ 		ret = ath12k_wmi_arp_ns_offload(ar, arvif, offload, enable);
+ 		if (ret) {
+@@ -858,6 +896,385 @@ static int ath12k_wow_set_keepalive(struct ath12k *ar,
+ 	return 0;
+ }
+ 
++#define PEACH_DISCONNECT_EVENTS (BIT(WOW_BMISS_EVENT) | BIT(WOW_DEAUTH_RECVD_EVENT) | \
++				 BIT(WOW_DISASSOC_RECVD_EVENT))
++
++static bool ath12k_peach_services(struct ath12k_base *ab)
++{
++	unsigned long *map = ab->wmi_ab.svc_map;
++
++	return test_bit(WMI_TLV_SERVICE_WOW, map) &&
++	       test_bit(WMI_TLV_SERVICE_UNIFIED_WOW_CAPABILITY, map) &&
++	       test_bit(WMI_TLV_SERVICE_ARPNS_OFFLOAD, map) &&
++	       test_bit(WMI_TLV_SERVICE_STA_KEEP_ALIVE, map);
++}
++
++static struct ath12k_link_vif *ath12k_peach_sta(struct ath12k *ar)
++{
++	struct ath12k_link_vif *arvif;
++	struct ath12k_vif *ahvif;
++
++	if (ar->ah->state != ATH12K_HW_STATE_ON || !list_is_singular(&ar->arvifs))
++		return NULL;
++
++	arvif = list_first_entry(&ar->arvifs, struct ath12k_link_vif, list);
++	ahvif = arvif->ahvif;
++	if (arvif != &ahvif->deflink || !arvif->is_up ||
++	    ahvif->vdev_type != WMI_VDEV_TYPE_STA || ath12k_wow_is_p2p_vdev(ahvif) ||
++	    ieee80211_vif_is_mld(ahvif->vif) || !ahvif->vif->cfg.assoc ||
++	    ahvif->vif->bss_conf.protected_keep_alive)
++		return NULL;
++
++	return arvif;
++}
++
++static bool ath12k_peach_authorized(struct ieee80211_vif *vif)
++{
++	struct ieee80211_sta *sta;
++
++	guard(rcu)();
++	sta = ieee80211_find_sta(vif, vif->cfg.ap_addr);
++	return sta && ath12k_sta_to_ahsta(sta)->state == IEEE80211_STA_AUTHORIZED;
++}
++
++/* Once an ACK is lost, do not issue compensating WMI commands. With a
++ * confirmed active transport let the existing firmware recovery own the
++ * restart. A failed PCI/MHI transition must retain its DMA ownership.
++ */
++static int ath12k_peach_failed(struct ath12k_base *ab, int ret, bool active)
++{
++	ath12k_warn(ab, "%s generation=%u failed: %d active=%d\n",
++		    ab->wow.pdev_sleep ? "PDEV" : "WoW", ab->wow.generation, ret, active);
++	if (ath12k_pci_wow_current(ab)) {
++		set_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
++		if (active && !test_and_set_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags))
++			queue_work(ab->workqueue_aux, &ab->reset_work);
++	}
++	WRITE_ONCE(ab->wow_armed, false);
++	WRITE_ONCE(ab->wow.pdev_sleep, false);
++	return ret;
++}
++
++/* Remove only commands submitted for this station, in reverse order. */
++static int ath12k_peach_clear(struct ath12k *ar, bool keepalive, bool arp)
++{
++	struct ath12k_base *ab = ar->ab;
++	int ret = 0, err;
++
++	if (!ath12k_pci_wow_current(ab))
++		return -ESTALE;
++	if (keepalive)
++		ret = ath12k_wow_set_keepalive(ar, WMI_STA_KEEPALIVE_METHOD_NULL_FRAME,
++					       WMI_STA_KEEPALIVE_INTERVAL_DISABLE);
++	if (arp) {
++		err = ath12k_wow_arp_ns_offload(ar, false);
++		ret = ret ?: err;
++	}
++	err = ath12k_wmi_peach_wow_events(ar, ab->wow.vdev_id,
++					  PEACH_DISCONNECT_EVENTS, false);
++	return ret ?: err;
++}
++
++static void ath12k_peach_wake_reason(struct ath12k *ar, bool resume)
++{
++	struct cfg80211_wowlan_wakeup wake = { .pattern_idx = -1 };
++	struct ath12k_link_vif *arvif = ath12k_peach_sta(ar);
++	struct ath12k_base *ab = ar->ab;
++	struct ieee80211_vif *vif;
++
++	ath12k_info(ab, "WoW generation=%u host awake, reason=%d vdev=%u resume=%d\n",
++		    ab->wow.generation, ab->wmi_ab.wow_wake_reason,
++		    ab->wmi_ab.wow_wake_vdev, resume);
++	if (!arvif || arvif->vdev_id != ab->wow.vdev_id ||
++	    ab->wmi_ab.wow_wake_vdev != ab->wow.vdev_id)
++		return;
++
++	switch (ab->wmi_ab.wow_wake_reason) {
++	case WOW_REASON_AP_ASSOC_LOST:
++	case WOW_REASON_DEAUTH_RECVD:
++	case WOW_REASON_DISASSOC_RECVD:
++		vif = arvif->ahvif->vif;
++		if (!resume) {
++			/* An aborted suspend will not get a resume callback. */
++			ieee80211_connection_loss(vif);
++			return;
++		}
++
++		wake.disconnect = true;
++		ieee80211_report_wowlan_wakeup(vif, &wake, GFP_KERNEL);
++		/* Retire the old association in mac80211's resume path. */
++		ieee80211_resume_disconnect(vif);
++		break;
++	}
++}
++
++static int ath12k_peach_wake(struct ath12k *ar, bool resume)
++{
++	struct ath12k_base *ab = ar->ab;
++	int ret;
++
++	if (!ath12k_pci_wow_current(ab))
++		return ath12k_peach_failed(ab, -ESTALE, false);
++
++	/* CE carries the WMI reply. Refill any hole left by cancellation of
++	 * rx_replenish_retry before issuing either resume request.
++	 */
++	ath12k_hif_ce_irq_enable(ab);
++	ath12k_ce_rx_post_buf(ab);
++	ret = ath12k_wow_wakeup(ar);
++	if (ret) {
++		ath12k_wmi_peach_cancel_wakeup(ab);
++		return ath12k_peach_failed(ab, ret, true);
++	}
++
++	if (!ab->wow.pdev_sleep) {
++		ret = ath12k_peach_clear(ar, true, true);
++		if (ret)
++			return ath12k_peach_failed(ab, ret, true);
++	}
++	if (!ath12k_pci_wow_current(ab))
++		return ath12k_peach_failed(ab, -ESTALE, false);
++
++	if (ab->wow.pdev_sleep)
++		ath12k_info(ab, "PDEV generation=%u resume event, resume=%d\n",
++			    ab->wow.generation, resume);
++	else
++		ath12k_peach_wake_reason(ar, resume);
++	ath12k_hif_irq_enable(ab);
++	WRITE_ONCE(ab->wow_armed, false);
++	WRITE_ONCE(ab->wow.pdev_sleep, false);
++	return 0;
++}
++
++static int ath12k_peach_m3(struct ath12k *ar)
++{
++	struct ath12k_base *ab = ar->ab;
++	const char *mode = ab->wow.pdev_sleep ? "PDEV" : "WoW";
++	const char *stage;
++	int ret, err;
++
++	if (!ath12k_pci_wow_current(ab))
++		return ath12k_peach_failed(ab, -ESTALE, false);
++
++	ath12k_hif_irq_disable(ab);
++	ath12k_hif_ce_irq_disable(ab);
++	if (ath12k_dp_rx_frags_pending(ab)) {
++		stage = "fragments";
++		ret = -EBUSY;
++	} else {
++		stage = "m3";
++		ret = ath12k_hif_suspend(ab);
++	}
++	if (!ret) {
++		ath12k_info(ab, "%s generation=%u HTC ACK, M3 complete\n",
++			    mode, ab->wow.generation);
++		return 0;
++	}
++	ath12k_info(ab, "%s stage=%s rc=%d after HTC ACK\n", mode, stage, ret);
++	/* -EBUSY is returned before the M3 request. Only then can the
++	 * running transport be used to wake the target without an M0 request.
++	 */
++	if (ret != -EBUSY)
++		return ath12k_peach_failed(ab, ret, false);
++	err = ath12k_peach_wake(ar, false);
++	return err ?: ret;
++}
++
++/* Called with the wiphy locked after mac80211 stop and TX drain.
++ * A WoW refusal must still go to full stop, never another protocol.
++ * Return 1 only if the normal power-down sequence is safe to run.
++ */
++int ath12k_peach_pdev_suspend(struct ath12k *ar)
++{
++	struct ath12k_base *ab = ar->ab;
++	int ret;
++
++	if (!READ_ONCE(pdev_sleep) || pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||
++	    ar->ah->hw->wiphy->wowlan_config ||
++	    !of_machine_is_compatible("honor,ylp-w00"))
++		return 1;
++
++	if (ar->allocated_vdev_map || ar->num_created_vdevs || !list_empty(&ar->arvifs)) {
++		ath12k_info(ab, "PDEV full stop: vdev still allocated\n");
++		return 1;
++	}
++
++	scoped_guard(spinlock, &ab->qmi.event_lock)
++		ab->wow.generation = ab->wmi_ab.service_generation;
++	if (!ath12k_pci_wow_current(ab))
++		return -ESTALE;
++
++	WRITE_ONCE(ab->wow.pdev_sleep, true);
++	if (!ath12k_pci_wow_ready(ab)) {
++		WRITE_ONCE(ab->wow.pdev_sleep, false);
++		ath12k_info(ab, "PDEV full stop: PCI not ready\n");
++		return 1;
++	}
++
++	WRITE_ONCE(ab->wow_armed, true);
++	ret = ath12k_wow_request(ar);
++	if (!ret)
++		return ath12k_peach_m3(ar);
++
++	if (ret == -ETIMEDOUT)
++		return ath12k_peach_failed(ab, ret, true);
++	WRITE_ONCE(ab->wow_armed, false);
++	WRITE_ONCE(ab->wow.pdev_sleep, false);
++	if (!ath12k_pci_wow_current(ab))
++		return -ESTALE;
++	if (ret == 1)
++		ath12k_info(ab, "PDEV full stop: HTC NACK\n");
++	return ret;
++}
++
++int ath12k_peach_pdev_resume(struct ath12k_base *ab, int error)
++{
++	if (error)
++		return ath12k_peach_failed(ab, error, false);
++
++	return ath12k_peach_wake(ab->pdevs[0].ar, true);
++}
++
++/* SP4 reports unclassified refusals even on a working target. Allow
++ * one more ENABLE at the normal ath12k interval, without replaying any
++ * offloads. A refusal with specific metadata remains terminal here.
++ */
++static int ath12k_peach_enable(struct ath12k *ar, struct ath12k_link_vif *arvif)
++{
++	struct ath12k_base *ab = ar->ab;
++	int ret;
++
++	ret = ath12k_wow_request(ar);
++	if (ret != 1 || ab->wow.nack_meta)
++		return ret;
++
++	if (pm_wakeup_pending())
++		return -EBUSY;
++	if (!ath12k_pci_wow_current(ab))
++		return -ESTALE;
++
++	msleep(ATH12K_WOW_RETRY_WAIT_MS);
++	if (pm_wakeup_pending())
++		return -EBUSY;
++	if (!ath12k_pci_wow_current(ab))
++		return -ESTALE;
++	if (!ath12k_peach_authorized(arvif->ahvif->vif) ||
++	    atomic_read(&ar->dp.num_tx_pending) || atomic_read(&ar->num_pending_mgmt_tx))
++		return 1;
++
++	ath12k_info(ab, "WoW generation=%u retry ENABLE after HTC NACK meta=0\n",
++		    ab->wow.generation);
++	return ath12k_wow_request(ar);
++}
++
++static int ath12k_peach_suspend(struct ath12k *ar, struct cfg80211_wowlan *wowlan)
++{
++	struct ath12k_base *ab = ar->ab;
++	struct ath12k_link_vif *arvif;
++	bool arp = false, keepalive = false;
++	const char *stage;
++	u32 interval;
++	int ret, err = 0;
++
++	if (ab->wow_armed)
++		return -EBUSY;
++
++	stage = "policy";
++	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE || !wowlan->disconnect)
++		goto full_stop;
++	stage = "sta";
++	arvif = ath12k_peach_sta(ar);
++	if (!arvif)
++		goto full_stop;
++	stage = "authorization";
++	if (!ath12k_peach_authorized(arvif->ahvif->vif))
++		goto full_stop;
++
++	/* A new QMI server may already be ready while the wiphy still
++	 * describes its predecessor. Never adopt its generation here.
++	 */
++	scoped_guard(spinlock, &ab->qmi.event_lock)
++		ab->wow.generation = ab->wmi_ab.service_generation;
++	if (!ath12k_pci_wow_current(ab))
++		return -ESTALE;
++	stage = "services";
++	if (!ath12k_peach_services(ab))
++		goto full_stop;
++	stage = "pci";
++	if (!ath12k_pci_wow_ready(ab))
++		goto full_stop;
++
++	ab->wow.vdev_id = arvif->vdev_id;
++	WRITE_ONCE(ab->wow_armed, true);
++	stage = "tx-drain";
++	ret = ath12k_mac_wait_tx_complete(ar);
++	if (ret)
++		goto out;
++
++	stage = "events";
++	ret = ath12k_wmi_peach_wow_events(ar, arvif->vdev_id,
++					  PEACH_DISCONNECT_EVENTS, true);
++	if (ret)
++		goto out;
++	stage = "arpns";
++	ret = ath12k_wow_arp_ns_offload(ar, true);
++	if (ret)
++		goto clear;
++	arp = true;
++	/* The AP limit is in 1000 TU (1.024 s). Round down for the
++	 * whole-second NULL frame interval, capped at the normal default.
++	 */
++	interval = arvif->ahvif->vif->bss_conf.max_idle_period;
++	interval = min_t(u32, interval ?: WMI_STA_KEEPALIVE_INTERVAL_DEFAULT,
++			 WMI_STA_KEEPALIVE_INTERVAL_DEFAULT);
++	stage = "keepalive";
++	ret = ath12k_wow_set_keepalive(ar, WMI_STA_KEEPALIVE_METHOD_NULL_FRAME, interval);
++	if (ret)
++		goto clear;
++	keepalive = true;
++
++	ret = ath12k_peach_enable(ar, arvif);
++	if (ret == -ETIMEDOUT)
++		return ath12k_peach_failed(ab, ret, true);
++
++	stage = ret == 1 ? "htc-nack" : "wow-enable";
++	if (ret == 1)
++		ath12k_info(ab, "WoW vdev=%u submitted events, arpns, keepalive=%us ps_req=%d tx=%d mgmt=%d\n",
++			    arvif->vdev_id, interval, arvif->ahvif->vif->cfg.ps,
++			    atomic_read(&ar->dp.num_tx_pending),
++			    atomic_read(&ar->num_pending_mgmt_tx));
++	if (ret)
++		goto clear;
++	return ath12k_peach_m3(ar);
++
++clear:
++	err = ath12k_peach_clear(ar, keepalive, arp);
++out:
++	ath12k_info(ab, "WoW stage=%s rc=%d cleanup=%d\n", stage, ret, err);
++	if (err)
++		return ath12k_peach_failed(ab, err, true);
++	WRITE_ONCE(ab->wow_armed, false);
++	if (ret != 1)
++		return ret;
++full_stop:
++	ath12k_info(ab, "WoW unavailable, using full stop stage=%s\n", stage);
++	return 1;
++}
++
++static int ath12k_peach_resume(struct ath12k *ar)
++{
++	struct ath12k_base *ab = ar->ab;
++	int ret;
++
++	if (!ab->wow_armed)
++		return -EINVAL;
++	ret = ath12k_pci_wow_restore(ab);
++	if (ret)
++		return ath12k_peach_failed(ab, ret, false);
++
++	return ath12k_peach_wake(ar, true);
++}
++
+ int ath12k_wow_op_suspend(struct ieee80211_hw *hw,
+ 			  struct cfg80211_wowlan *wowlan)
+ {
+@@ -867,7 +1284,10 @@ int ath12k_wow_op_suspend(struct ieee80211_hw *hw,
+ 
+ 	lockdep_assert_wiphy(hw->wiphy);
+ 
+-	ret =  ath12k_wow_cleanup(ar);
++	if (ar->ab->hw_rev == ATH12K_HW_WCN7861_HW20)
++		return ath12k_peach_suspend(ar, wowlan);
++
++	ret = ath12k_wow_cleanup(ar);
+ 	if (ret) {
+ 		ath12k_warn(ar->ab, "failed to clear wow wakeup events: %d\n",
+ 			    ret);
+@@ -956,6 +1376,9 @@ int ath12k_wow_op_resume(struct ieee80211_hw *hw)
+ 
+ 	lockdep_assert_wiphy(hw->wiphy);
+ 
++	if (ar->ab->hw_rev == ATH12K_HW_WCN7861_HW20)
++		return ath12k_peach_resume(ar);
++
+ 	ret = ath12k_hif_resume(ar->ab);
+ 	if (ret) {
+ 		ath12k_warn(ar->ab, "failed to resume hif: %d\n", ret);
+@@ -1023,9 +1446,14 @@ EXPORT_SYMBOL(ath12k_wow_op_resume);
+ 
+ int ath12k_wow_init(struct ath12k *ar)
+ {
+-	/* Peach uses the full mac80211 stop and PCI resume path. */
+-	if (ar->ab->hw_rev == ATH12K_HW_WCN7861_HW20)
++	if (ar->ab->hw_rev == ATH12K_HW_WCN7861_HW20) {
++		if (ar->ab->wake_msi && ath12k_peach_services(ar->ab)) {
++			ar->wow.wowlan_support.flags = WIPHY_WOWLAN_DISCONNECT;
++			ar->ah->hw->wiphy->wowlan = &ar->wow.wowlan_support;
++			device_set_wakeup_capable(ar->ab->dev, true);
++		}
+ 		return 0;
++	}
+ 
+ 	if (!test_bit(WMI_TLV_SERVICE_WOW, ar->wmi->wmi_ab->svc_map))
+ 		return 0;
+diff --git a/drivers/net/wireless/ath/ath12k/wow.h b/drivers/net/wireless/ath/ath12k/wow.h
+index 273705956815c59d7098a608e196b258c264ca7a..736e9e1982fc1f775004c78bccdea20e423b63a7 100644
+--- a/drivers/net/wireless/ath/ath12k/wow.h
++++ b/drivers/net/wireless/ath/ath12k/wow.h
+@@ -34,6 +34,8 @@ struct rfc1042_hdr {
+ 
+ #ifdef CONFIG_PM
+ 
++int ath12k_peach_pdev_suspend(struct ath12k *ar);
++int ath12k_peach_pdev_resume(struct ath12k_base *ab, int error);
+ int ath12k_wow_init(struct ath12k *ar);
+ int ath12k_wow_op_suspend(struct ieee80211_hw *hw,
+ 			  struct cfg80211_wowlan *wowlan);
+@@ -44,6 +46,16 @@ int ath12k_wow_wakeup(struct ath12k *ar);
+ 
+ #else
+ 
++static inline int ath12k_peach_pdev_suspend(struct ath12k *ar)
++{
++	return 1;
++}
++
++static inline int ath12k_peach_pdev_resume(struct ath12k_base *ab, int error)
++{
++	return -EOPNOTSUPP;
++}
++
+ static inline int ath12k_wow_init(struct ath12k *ar)
+ {
+ 	return 0;
+diff --git a/drivers/pci/controller/dwc/pcie-designware-host.c b/drivers/pci/controller/dwc/pcie-designware-host.c
+index 7b5cba12779f6fdb36f717ac9961018a46a48d9c..5c989941c0a35c2850e8ca10ada5dfb292c95fb5 100644
+--- a/drivers/pci/controller/dwc/pcie-designware-host.c
++++ b/drivers/pci/controller/dwc/pcie-designware-host.c
+@@ -1252,6 +1252,25 @@ static int dw_pcie_pme_turn_off(struct dw_pcie *pci)
+ 	return 0;
+ }
+ 
++/*
++ * A port can stay in D0 even when empty. Check the endpoint that asked
++ * PCI PM to preserve the link, using only cached state after link loss.
++ */
++static int dw_pcie_ylp_retained_ep(struct pci_dev *dev, void *data)
++{
++	struct pci_dev *port = pci_upstream_bridge(dev);
++	bool *retained = data;
++
++	if (!port || pci_pcie_type(port) != PCI_EXP_TYPE_ROOT_PORT ||
++	    pci_is_bridge(dev) || !dev->skip_bus_pm ||
++	    dev->current_state != PCI_D0 ||
++	    !port->skip_bus_pm || port->current_state != PCI_D0)
++		return 0;
++
++	*retained = true;
++	return 1;
++}
++
+ int dw_pcie_suspend_noirq(struct dw_pcie *pci)
+ {
+ 	bool d3cold, pme_capable = false;
+@@ -1260,6 +1279,18 @@ int dw_pcie_suspend_noirq(struct dw_pcie *pci)
+ 
+ 	pci->pp.resume_link_required = false;
+ 	if (!dw_pcie_link_up(pci)) {
++		/*
++		 * PERST# would destroy the retained M3 context. Let PM
++		 * unwind the handoff before any host teardown.
++		 */
++		if (ylp_sleep_active() && !pci->pp.suspend_poweroff) {
++			bool retained = false;
++
++			pci_walk_bus(pci->pp.bridge->bus, dw_pcie_ylp_retained_ep,
++				     &retained);
++			if (retained)
++				return -ENOLINK;
++		}
+ 		if (ylp_trace_active())
+ 			dev_info(pci->dev, "YLP6 D3 link=down stop=1\n");
+ 		goto stop_link;
+diff --git a/drivers/pci/controller/dwc/pcie-qcom.c b/drivers/pci/controller/dwc/pcie-qcom.c
+index 674cdc18fb90f8f1e5200d11a2f6c00503d79ac4..60591b310d3450c9401ba1fff9f92dcbf3069721 100644
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -101,6 +101,8 @@
+ /* DBI registers */
+ #define AXI_MSTR_RESP_COMP_CTRL0		0x818
+ #define AXI_MSTR_RESP_COMP_CTRL1		0x81c
++#define PCIE_AUX_CLK_FREQ			0xb40
++#define AUX_CLK_FREQ_MHZ			GENMASK(9, 0)
+ 
+ /* MHI registers */
+ #define PARF_DEBUG_CNT_PM_LINKST_IN_L2		0xc04
+@@ -317,6 +319,12 @@ struct qcom_pcie_port {
+ 	struct list_head perst;
+ };
+ 
++struct qcom_pcie_l23 {
++	u64 seen;
++	u32 last;
++	bool active, used;
++};
++
+ struct qcom_pcie {
+ 	struct dw_pcie *pci;
+ 	void __iomem *parf;			/* DT parf */
+@@ -335,10 +343,10 @@ struct qcom_pcie {
+ 	int shutdown_error;
+ 	bool guard_retention;
+ 	bool link_expected;
+-	bool post_init_pending;
+ 	u32 retained_id;
+ 	bool rpm_reduced;
+ 	u8 rpm_width;
++	struct qcom_pcie_l23 l23;
+ };
+ 
+ #define to_qcom_pcie(x)		dev_get_drvdata((x)->dev)
+@@ -359,6 +367,30 @@ static void __qcom_pcie_perst_assert(struct qcom_pcie *pcie, bool assert)
+ 	usleep_range(PERST_DELAY_US, PERST_DELAY_US + 500);
+ }
+ 
++/* Reuse only the LTSSM samples already required by the DW poll. */
++static void qcom_pcie_l23_begin(struct qcom_pcie *pcie)
++{
++	struct dw_pcie *pci = pcie->pci;
++
++	if (pcie->l23.used || pci->pp.skip_l23_ready || pci->dbi_phys_addr != 0x40000000)
++		return;
++
++	pcie->l23.used = true;
++	pcie->l23.active = true;
++}
++
++static void qcom_pcie_l23_report(struct qcom_pcie *pcie)
++{
++	struct qcom_pcie_l23 *t = &pcie->l23;
++
++	if (!t->active)
++		return;
++
++	t->active = false;
++	dev_notice(pcie->pci->dev, "YLP L23 poll seen=%#llx LTSSM_raw=%#x last=%#x\n",
++		   t->seen, t->last, (u32)FIELD_GET(PARF_LTSSM_STATE_MASK, t->last));
++}
++
+ static void qcom_pcie_perst_assert(struct qcom_pcie *pcie)
+ {
+ 	__qcom_pcie_perst_assert(pcie, true);
+@@ -1167,9 +1199,57 @@ static int qcom_pcie_init_2_7_0(struct qcom_pcie *pcie)
+ 	return ret;
+ }
+ 
++static int qcom_pcie_ylp_set_aux_freq(struct qcom_pcie *pcie)
++{
++	struct qcom_pcie_resources_2_7_0 *res = &pcie->res.v2_7_0;
++	struct dw_pcie *pci = pcie->pci;
++	unsigned long rate, mhz;
++	u32 val;
++	int i;
++
++	for (i = 0; i < res->num_clks; i++)
++		if (res->clks[i].id && !strcmp(res->clks[i].id, "aux"))
++			break;
++	if (i == res->num_clks)
++		return -ENODEV;
++
++	/* L1 substate timers count AUX cycles when PIPE is off. Round
++	 * up so a fractional MHz does not shorten the programmed delay
++	 * (19.2 MHz on YLP uses 20 cycles per microsecond).
++	 */
++	rate = clk_get_rate(res->clks[i].clk);
++	if (rate < HZ_PER_MHZ || rate > FIELD_MAX(AUX_CLK_FREQ_MHZ) * HZ_PER_MHZ)
++		return -ERANGE;
++	mhz = DIV_ROUND_UP(rate, HZ_PER_MHZ);
++
++	val = dw_pcie_readl_dbi(pci, PCIE_AUX_CLK_FREQ);
++	if (PCI_POSSIBLE_ERROR(val))
++		return -EIO;
++	if (FIELD_GET(AUX_CLK_FREQ_MHZ, val) == mhz)
++		return 0;
++
++	FIELD_MODIFY(AUX_CLK_FREQ_MHZ, &val, mhz);
++	dw_pcie_writel_dbi(pci, PCIE_AUX_CLK_FREQ, val);
++	val = dw_pcie_readl_dbi(pci, PCIE_AUX_CLK_FREQ);
++	if (PCI_POSSIBLE_ERROR(val) || FIELD_GET(AUX_CLK_FREQ_MHZ, val) != mhz)
++		return -EIO;
++
++	return 0;
++}
++
+ static int qcom_pcie_post_init_2_7_0(struct qcom_pcie *pcie)
+ {
+ 	const struct qcom_pcie_cfg *pcie_cfg = pcie->cfg;
++	struct device *dev = pcie->pci->dev;
++	int ret;
++
++	if (pcie->guard_retention && of_device_is_compatible(dev->of_node, "qcom,kaanapali-pcie")) {
++		ret = qcom_pcie_ylp_set_aux_freq(pcie);
++		if (ret) {
++			dev_err(dev, "Failed to set PCIe AUX clock frequency field: %d\n", ret);
++			return ret;
++		}
++	}
+ 
+ 	if (pcie_cfg->override_no_snoop)
+ 		writel(WR_NO_SNOOP_OVERRIDE_EN | RD_NO_SNOOP_OVERRIDE_EN,
+@@ -1463,6 +1543,10 @@ static enum dw_pcie_ltssm qcom_pcie_get_ltssm(struct dw_pcie *pci)
+ 		return pcie->cfg->ops->get_ltssm(pcie);
+ 
+ 	val = readl(pcie->parf + PARF_LTSSM);
++	if (pcie->l23.active) {
++		pcie->l23.last = val;
++		pcie->l23.seen |= BIT_ULL(FIELD_GET(PARF_LTSSM_STATE_MASK, val));
++	}
+ 
+ 	return (enum dw_pcie_ltssm)FIELD_GET(PARF_LTSSM_STATE_MASK, val);
+ }
+@@ -1602,10 +1686,18 @@ static void qcom_pcie_block_config(struct qcom_pcie *pcie)
+ {
+ 	struct dw_pcie_rp *pp = &pcie->pci->pp;
+ 
+-	if (READ_ONCE(pp->cfg_blocked))
+-		return;
++	/*
++	 * YLP uses the serialized PCI config accessors. Wait for an
++	 * accessor which already passed map_bus() to finish its MMIO
++	 * before closing both the root and downstream config paths.
++	 */
++	scoped_guard(raw_spinlock_irqsave, &pci_lock) {
++		if (READ_ONCE(pp->cfg_blocked))
++			return;
++
++		WRITE_ONCE(pp->cfg_blocked, true);
++	}
+ 
+-	WRITE_ONCE(pp->cfg_blocked, true);
+ 	if (pcie->global_irq)
+ 		disable_irq_nosync(pcie->global_irq);
+ }
+@@ -1651,6 +1743,14 @@ static void qcom_pcie_host_post_init(struct dw_pcie_rp *pp)
+ 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
+ 	struct qcom_pcie *pcie = to_qcom_pcie(pci);
+ 
++	/*
++	 * A retrained link does not mean the children have resumed. Leave
++	 * D0, LNKCTL and L1SS restoration to the PCI core. In particular,
++	 * do not queue an ASPM walk for when the host config fence drops.
++	 */
++	if (READ_ONCE(pci->suspended) || READ_ONCE(pp->cfg_blocked))
++		return;
++
+ 	/*
+ 	 * During system suspend, the Qcom RC driver may turn off the
+ 	 * analog circuitry of PHY and remove controller votes to save
+@@ -1662,12 +1762,6 @@ static void qcom_pcie_host_post_init(struct dw_pcie_rp *pp)
+ 	 * drivers so that they can avoid relying on device state being
+ 	 * preserved during system suspend.
+ 	 */
+-	/* Host post-init can walk the bus and access configuration space. */
+-	if (READ_ONCE(pp->cfg_blocked)) {
+-		pcie->post_init_pending = true;
+-		return;
+-	}
+-	pcie->post_init_pending = false;
+ 	pp->bridge->broken_l1ss_resume = true;
+ 
+ 	if (pcie->cfg->ops->host_post_init)
+@@ -1678,8 +1772,6 @@ static void qcom_pcie_unblock_config(struct qcom_pcie *pcie)
+ {
+ 	/* Publish restored host state to the DW config accessors. */
+ 	smp_store_release(&pcie->pci->pp.cfg_blocked, false);
+-	if (pcie->post_init_pending)
+-		qcom_pcie_host_post_init(&pcie->pci->pp);
+ 	if (pcie->global_irq)
+ 		enable_irq(pcie->global_irq);
+ }
+@@ -1687,6 +1779,17 @@ static void qcom_pcie_unblock_config(struct qcom_pcie *pcie)
+ static void qcom_pcie_host_pme_turn_off(struct dw_pcie_rp *pp)
+ {
+ 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
++	struct qcom_pcie *pcie = to_qcom_pcie(pci);
++
++	/*
++	 * The D3cold checks are complete. Keep config traffic out of the
++	 * Turn_Off handshake and subsequent power removal. The LTSSM poll
++	 * reads PARF directly and needs neither PCI config nor the IRQ.
++	 */
++	if (pcie->guard_retention && pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
++		qcom_pcie_block_config(pcie);
++		qcom_pcie_l23_begin(pcie);
++	}
+ 
+ 	writel(ELBI_SYS_CTRL_PME_TURNOFF_MSG, pci->elbi_base + ELBI_SYS_CTRL);
+ }
+@@ -2735,6 +2838,7 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
+ 	}
+ 
+ 	ret = dw_pcie_suspend_noirq(pcie->pci);
++	qcom_pcie_l23_report(pcie);
+ 	if (ret)
+ 		return ret;
+ 	if (pcie->shutdown_error) {
+diff --git a/drivers/pci/pci.c b/drivers/pci/pci.c
+index 00191c8852f7760e10ca241c6adfdd982f954433..efa48ad60674bc35a9ce2122f1b2b237eedd895b 100644
+--- a/drivers/pci/pci.c
++++ b/drivers/pci/pci.c
+@@ -1505,13 +1505,14 @@ static void __pci_bus_set_current_state(struct pci_bus *bus, pci_power_t state,
+  * RETURN VALUE:
+  * -EINVAL if the requested state is invalid.
+  * -EIO if device does not support PCI PM or its PM capabilities register has a
+- * wrong version, or device doesn't support the requested state.
++ * wrong version, the requested state is unsupported or PMCSR access fails.
+  * 0 if device already is in the requested state.
+  * 0 if device's power state has been successfully changed.
+  */
+ static int pci_set_low_power_state(struct pci_dev *dev, pci_power_t state, bool locked)
+ {
+ 	u16 pmcsr;
++	int ret;
+ 
+ 	if (!dev->pm_cap)
+ 		return -EIO;
+@@ -1537,20 +1538,15 @@ static int pci_set_low_power_state(struct pci_dev *dev, pci_power_t state, bool
+ 	if (dev->current_state == state)
+ 		return 0;
+ 
+-	pci_read_config_word(dev, dev->pm_cap + PCI_PM_CTRL, &pmcsr);
+-	if (PCI_POSSIBLE_ERROR(pmcsr)) {
+-		pci_err(dev, "Unable to change power state from %s to %s, device inaccessible\n",
+-			pci_power_name(dev->current_state),
+-			pci_power_name(state));
+-		dev->current_state = PCI_D3cold;
+-		return -EIO;
+-	}
++	if (pci_read_config_word(dev, dev->pm_cap + PCI_PM_CTRL, &pmcsr) ||
++	    PCI_POSSIBLE_ERROR(pmcsr))
++		goto inaccessible;
+ 
+ 	pmcsr &= ~PCI_PM_CTRL_STATE_MASK;
+ 	pmcsr |= state;
+ 
+ 	/* Enter specified state */
+-	pci_write_config_word(dev, dev->pm_cap + PCI_PM_CTRL, pmcsr);
++	ret = pci_write_config_word(dev, dev->pm_cap + PCI_PM_CTRL, pmcsr);
+ 
+ 	/* Mandatory power management transition delays; see PCI PM 1.2. */
+ 	if (state == PCI_D3hot)
+@@ -1558,14 +1554,24 @@ static int pci_set_low_power_state(struct pci_dev *dev, pci_power_t state, bool
+ 	else if (state == PCI_D2)
+ 		udelay(PCI_PM_D2_DELAY);
+ 
+-	pci_read_config_word(dev, dev->pm_cap + PCI_PM_CTRL, &pmcsr);
++	/* An all-ones error response would otherwise look like D3hot. */
++	if (pci_read_config_word(dev, dev->pm_cap + PCI_PM_CTRL, &pmcsr) ||
++	    PCI_POSSIBLE_ERROR(pmcsr))
++		goto inaccessible;
++
+ 	dev->current_state = pmcsr & PCI_PM_CTRL_STATE_MASK;
+ 	if (dev->current_state != state)
+ 		pci_info_ratelimited(dev, "Refused to change power state from %s to %s\n",
+ 				     pci_power_name(dev->current_state),
+ 				     pci_power_name(state));
+ 
+-	return 0;
++	return ret ? -EIO : 0;
++
++inaccessible:
++	pci_err(dev, "Unable to change power state from %s to %s, device inaccessible\n",
++		pci_power_name(dev->current_state), pci_power_name(state));
++	dev->current_state = PCI_D3cold;
++	return -EIO;
+ }
+ 
+ static int __pci_set_power_state(struct pci_dev *dev, pci_power_t state, bool locked)
+diff --git a/net/mac80211/ieee80211_i.h b/net/mac80211/ieee80211_i.h
+index 7a64aef6890d639607f88a109154906523569bb3..f2ab0e015acba33590199f3ca5fbbd68b919ea5f 100644
+--- a/net/mac80211/ieee80211_i.h
++++ b/net/mac80211/ieee80211_i.h
+@@ -1580,6 +1580,7 @@ struct ieee80211_local {
+ 
+ 	/* wowlan is enabled -- don't reconfig on resume */
+ 	bool wowlan;
++	bool wowlan_resume_failed;
+ 
+ 	struct wiphy_work radar_detected_work;
+ 
+diff --git a/net/mac80211/pm.c b/net/mac80211/pm.c
+index 24989ded283089ca5697de910f1bf39757a1852f..f69490557f30b32185194616c46105ec195cf07a 100644
+--- a/net/mac80211/pm.c
++++ b/net/mac80211/pm.c
+@@ -116,7 +116,9 @@ int __ieee80211_suspend(struct ieee80211_hw *hw, struct cfg80211_wowlan *wowlan,
+ 
+ 		err = drv_suspend(local, wowlan);
+ 		if (err < 0) {
++			local->suspending = false;
+ 			local->quiescing = false;
++			mod_timer(&local->sta_cleanup, jiffies + 1);
+ 			local->wowlan = false;
+ 			if (ieee80211_hw_check(hw, AMPDU_AGGREGATION)) {
+ 				lockdep_assert_wiphy(local->hw.wiphy);
+diff --git a/net/mac80211/util.c b/net/mac80211/util.c
+index abe3399d0c202b3eba91fd1c4d0849fec56a682a..40e00a852b90db480ef5c8fba258479e00ad2aa7 100644
+--- a/net/mac80211/util.c
++++ b/net/mac80211/util.c
+@@ -1667,6 +1667,20 @@ void ieee80211_stop_device(struct ieee80211_local *local, bool suspend)
+ 	flush_workqueue(local->workqueue);
+ 	wiphy_work_flush(local->hw.wiphy, NULL);
+ 	drv_stop(local, suspend);
++
++	/* cfg80211 closes the interfaces after a failed WoW resume. Wait
++	 * until the last stop before releasing the suspend queues so no
++	 * frames can run against a failed transport. A pending restart
++	 * owns the same reason and will release it in reconfig instead.
++	 */
++	if (!suspend && local->wowlan_resume_failed) {
++		local->wowlan_resume_failed = false;
++		if (!local->in_reconfig)
++			ieee80211_wake_queues_by_reason(&local->hw,
++							IEEE80211_MAX_QUEUE_MAP,
++							IEEE80211_QUEUE_STOP_REASON_SUSPEND,
++							false);
++	}
+ }
+ 
+ static void ieee80211_flush_completed_scan(struct ieee80211_local *local,
+@@ -1963,6 +1977,7 @@ int ieee80211_reconfig(struct ieee80211_local *local)
+ 		res = drv_resume(local);
+ 		local->wowlan = false;
+ 		if (res < 0) {
++			local->wowlan_resume_failed = true;
+ 			local->resuming = false;
+ 			return res;
+ 		}
+diff --git a/net/qrtr/af_qrtr.c b/net/qrtr/af_qrtr.c
+index 6b56e1a8d3f01999e4f27974d6d777bb82cdc3e8..2d3532bc09a4c244bd153cbe5c98182bc18a2d22 100644
+--- a/net/qrtr/af_qrtr.c
++++ b/net/qrtr/af_qrtr.c
+@@ -437,6 +437,16 @@ static void qrtr_node_assign(struct qrtr_node *node, unsigned int nid)
+ 	if (nid == QRTR_EP_NID_AUTO)
+ 		return;
+ 
++	/* The primary ID can be set even if insertion failed. Check the
++	 * actual route, including bridge aliases. Only final node release
++	 * removes it, and we never dereference another node under RCU.
++	 */
++	scoped_guard(rcu) {
++		if (READ_ONCE(node->nid) != QRTR_EP_NID_AUTO &&
++		    radix_tree_lookup(&qrtr_nodes, nid) == node)
++			return;
++	}
++
+ 	spin_lock_irqsave(&qrtr_nodes_lock, flags);
+ 	radix_tree_insert(&qrtr_nodes, nid, node);
+ 	if (node->nid == QRTR_EP_NID_AUTO)
+diff --git a/net/qrtr/mhi.c b/net/qrtr/mhi.c
+index d338ef26b64fe56838c4e3d2ddd9f5d0f7727619..92684f4ae82f67754d1e1b6388d0554a8dc4281d 100644
+--- a/net/qrtr/mhi.c
++++ b/net/qrtr/mhi.c
+@@ -53,6 +53,11 @@ static int qcom_mhi_qrtr_queue_rx(struct qrtr_mhi_dev *qdev, void *buf, bool rec
+ 			   mhi_dev->mhi_cntrl->buffer_len, MHI_EOT);
+ 	if (rc) {
+ 		kfree(buf);
++		/* M3 retains the ring. Refill the returned slot after M0. */
++		if (rc == -EHOSTDOWN) {
++			qdev->retry_refill = true;
++			return rc;
++		}
+ 		/* The other producer may have filled the ring in the meantime. */
+ 		if (rc == -EAGAIN && mhi_queue_is_full(mhi_dev, DMA_FROM_DEVICE))
+ 			return 0;
+@@ -89,7 +94,7 @@ static void qcom_mhi_qrtr_dl_callback(struct mhi_device *mhi_dev,
+ 
+ 	/* Overflow also returns the buffer, without a complete packet. */
+ 	rc = qcom_mhi_qrtr_queue_rx(qdev, mhi_res->buf_addr, true);
+-	if (rc && rc != -ENOTCONN)
++	if (rc && rc != -ENOTCONN && rc != -EHOSTDOWN)
+ 		dev_err_ratelimited(qdev->dev, "Failed to recycle buffer: %d\n", rc);
+ }
+ 
+@@ -111,9 +116,10 @@ static int qcom_mhi_qrtr_send(struct qrtr_endpoint *ep, struct sk_buff *skb)
+ 	if (!rc) {
+ 		spin_lock_bh(&qdev->lock);
+ 		if (qdev->online) {
+-			qcom_mhi_qrtr_retry_rx(qdev);
+ 			rc = mhi_queue_skb(qdev->mhi_dev, DMA_TO_DEVICE, skb,
+ 					   skb->len, MHI_EOT);
++			if (rc != -EHOSTDOWN)
++				qcom_mhi_qrtr_retry_rx(qdev);
+ 		} else {
+ 			rc = -ENOTCONN;
+ 		}
+@@ -154,7 +160,7 @@ static void qcom_mhi_qrtr_refill(struct work_struct *work)
+ 	int ret;
+ 
+ 	ret = qcom_mhi_qrtr_queue_dl_buffers(qdev);
+-	if (ret && ret != -ENOTCONN) {
++	if (ret && ret != -ENOTCONN && ret != -EHOSTDOWN) {
+ 		dev_err_ratelimited(qdev->dev, "Failed to refill receive ring: %d\n", ret);
+ 		guard(spinlock_bh)(&qdev->lock);
+ 		qdev->retry_refill = qdev->online;
+@@ -276,7 +282,25 @@ static int __maybe_unused qcom_mhi_qrtr_pm_resume_early(struct device *dev)
+ 	return qcom_mhi_qrtr_start(qdev, false);
+ }
+ 
++/* A failed system suspend can skip resume_early altogether. By complete
++ * the parent has also had its ordinary resume opportunity to leave M3.
++ */
++static void qcom_mhi_qrtr_pm_complete(struct device *dev)
++{
++	struct qrtr_mhi_dev *qdev = dev_get_drvdata(dev);
++	struct mhi_controller *mhi_cntrl = qdev->mhi_dev->mhi_cntrl;
++	enum mhi_state state = READ_ONCE(mhi_cntrl->dev_state);
++
++	if (!mhi_cntrl->quiesce_dma || (state != MHI_STATE_M0 && state != MHI_STATE_M2))
++		return;
++
++	guard(spinlock_bh)(&qdev->lock);
++	if (qdev->online)
++		qcom_mhi_qrtr_retry_rx(qdev);
++}
++
+ static const struct dev_pm_ops qcom_mhi_qrtr_pm_ops = {
++	.complete = qcom_mhi_qrtr_pm_complete,
+ 	SET_LATE_SYSTEM_SLEEP_PM_OPS(qcom_mhi_qrtr_pm_suspend_late,
+ 				     qcom_mhi_qrtr_pm_resume_early)
+ };
+diff --git a/net/qrtr/smd.c b/net/qrtr/smd.c
+index 8b30b8275a2d956d57a1dd81e3d60d4644410f7d..de4d80319e87d643e582008361557f635b3fbd19 100644
+--- a/net/qrtr/smd.c
++++ b/net/qrtr/smd.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <linux/module.h>
++#include <linux/rcupdate.h>
+ #include <linux/skbuff.h>
+ #include <linux/rpmsg.h>
+ 
+@@ -14,6 +15,7 @@ struct qrtr_smd_dev {
+ 	struct qrtr_endpoint ep;
+ 	struct rpmsg_endpoint *channel;
+ 	struct device *dev;
++	bool rx_enabled;
+ };
+ 
+ /* from smd to qrtr */
+@@ -23,7 +25,9 @@ static int qcom_smd_qrtr_callback(struct rpmsg_device *rpdev,
+ 	struct qrtr_smd_dev *qdev = dev_get_drvdata(&rpdev->dev);
+ 	int rc;
+ 
+-	if (!qdev)
++	guard(rcu)();
++	/* Pair with probe before using the registered endpoint. */
++	if (!qdev || !smp_load_acquire(&qdev->rx_enabled))
+ 		return -EAGAIN;
+ 
+ 	rc = qrtr_endpoint_post(&qdev->ep, data, len);
+@@ -74,6 +78,8 @@ static int qcom_smd_qrtr_probe(struct rpmsg_device *rpdev)
+ 		return rc;
+ 
+ 	dev_set_drvdata(&rpdev->dev, qdev);
++	/* Publish the initialized QRTR node to the receive callback. */
++	smp_store_release(&qdev->rx_enabled, true);
+ 
+ 	dev_dbg(&rpdev->dev, "Qualcomm SMD QRTR driver probed\n");
+ 
+@@ -84,9 +90,12 @@ static void qcom_smd_qrtr_remove(struct rpmsg_device *rpdev)
+ {
+ 	struct qrtr_smd_dev *qdev = dev_get_drvdata(&rpdev->dev);
+ 
++	/* RPMSG destroys its default endpoint after remove, including on
++	 * announce_create failure. Drain RX before dropping the QRTR node.
++	 */
++	WRITE_ONCE(qdev->rx_enabled, false);
++	synchronize_rcu();
+ 	qrtr_endpoint_unregister(&qdev->ep);
+-
+-	dev_set_drvdata(&rpdev->dev, NULL);
+ }
+ 
+ static const struct rpmsg_device_id qcom_smd_qrtr_smd_match[] = {

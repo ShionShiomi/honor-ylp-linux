@@ -1,0 +1,65 @@
+Subject: [PATCH] ALSA: ylp-pcm40: build the SIA monitor selector in place
+
+Only the four-byte selector carries data in the 300-byte monitor GET.
+Use the scan worker's dedicated zeroed GPR request for that command
+and keep small commands separate. The transport copies the request
+before returning. Only the callback's reply is used for protection.
+
+---
+--- a/wire.h
++++ b/wire.h
+@@ -134,0 +135,5 @@
++static u32 *monitor_data38(void)
++{
++	return wr37.monitor->payload + APM_CMD_HDR_SIZE / sizeof(u32);
++}
++
+@@ -181,0 +187,2 @@
++		if (buf != monitor_data38())
++			return -EINVAL;
+@@ -190 +197 @@
+-	if (n)
++	if (n && !monitor)
+@@ -282,3 +289,6 @@
+-	u32 req[4+76] = { AP16, 0, n, 0 };
++	u32 local[4 + 16] = {};
++	u32 *req = local;
++	int capacity;
+-
++
+-	if (n < 4 || n > 300 || get_unaligned_le16(body+2) + 4 != n)
++	if ((unsigned int)i >= 6 || n < 4 || n > 64 ||
++	    (!state.started && body[1] != 1) || (body[1] == 0x2f && i >= 4 && !get))
+@@ -286,2 +296,7 @@
+-	if ((unsigned int)i >= 6 || (!state.started && body[1] != 1) ||
+-	    (body[1] == 0x2f && i >= 4 && !get))
++	capacity = get_unaligned_le16(body + 2) + 4;
++	if (get && n == 4 && body[1] == 0x3e && capacity == 300) {
++		/* The scan only supplies the selector. Its dedicated kzalloc'd
++		 * packet keeps the zero tail, including alignment, across sends.
++		 */
++		req = monitor_data38();
++	} else if (capacity != n) {
+@@ -289,2 +304,6 @@
+-	req[1] = groups[i/2];
+-	memcpy(req+4, body, n);
++	}
++
++	req[0] = AP16;
++	req[1] = groups[i / 2];
++	req[2] = capacity;
++	memcpy(req + 4, body, n);
+@@ -293 +312 @@
+-		return BASIC(1, APM_CMD_SET_CFG, req, 16+ALIGN(n,8));
++		return BASIC(1, APM_CMD_SET_CFG, req, 16 + ALIGN(n, 8));
+@@ -295 +314 @@
+-	state.query_len = n;
++	state.query_len = capacity;
+@@ -298 +317 @@
+-	return send16(1, APM_CMD_GET_CFG, APM_CMD_RSP_GET_CFG, req, 16+ALIGN(n,8));
++	return send16(1, APM_CMD_GET_CFG, APM_CMD_RSP_GET_CFG, req, 16 + ALIGN(capacity, 8));
+--- a/sequence.h
++++ b/sequence.h
+@@ -377 +377 @@
+-		u8 p[300] = {i%2,0x3e,40,1};
++		u8 p[] = { i % 2, 0x3e, 40, 1 };

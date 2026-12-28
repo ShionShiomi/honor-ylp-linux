@@ -22,6 +22,8 @@
 };
 
 &pcie_port0 {
+	t-power-on-us = <80>;
+
 	wifi@0 {
 		/* The sequencer owns the vote on this shared AON supply. */
 		vddaon-supply = <&ylp_l2g>;

@@ -1,0 +1,1720 @@
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_hfi.c b/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
+index 9a6c85a16d07344fcc9e282d1ee634d28f98c0d3..b9f7ce293ab72a803424141452a3b43527a311bd 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
+@@ -39,6 +39,8 @@ static int a6xx_hfi_queue_read(struct a6xx_gmu *gmu,
+ 		return 0;
+ 	}
+ 
++	/* Read the response only after observing the GMU producer index. */
++	dma_rmb();
+ 	hdr = queue->data[index];
+ 
+ 	queue->history[(queue->history_idx++) % HFI_HISTORY_SZ] = index;
+@@ -165,7 +167,6 @@ static int a6xx_hfi_wait_for_ack(struct a6xx_gmu *gmu, u32 id, u32 seqnum,
+ 	for (;;) {
+ 		struct a6xx_hfi_msg_response resp;
+ 
+-		dma_rmb();
+ 		/* Get the next packet */
+ 		ret = a6xx_hfi_queue_read(gmu, queue, (u32 *) &resp,
+ 			sizeof(resp) >> 2);
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_cabl.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_cabl.c
+index 51132a73b4b8c374cbe9ca7ca7af7cb6d0e68c7f..cbdcaa1840fb422fd672e43759fe67a1c3213d0d 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_cabl.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_cabl.c
+@@ -90,9 +90,17 @@ void dpu_cabl_begin(struct dpu_crtc_state *s, struct dpu_crtc_state *old)
+ 	     drm_atomic_crtc_needs_modeset(&s->base)))
+ 		ylp_cabl_changed();
+ 	if (s->base.active && ((s->cabl_clear && s->cabl_bypass) ||
+-			       s->cabl_seq != old->cabl_seq))
++			       s->cabl_seq != old->cabl_seq)) {
++		/*
++		 * Only a blocking APPLY can install a new nonzero sequence.
++		 * Its validated command is stable until the commit returns.
++		 * Ordinary flips retain the sequence and resume clears it.
++		 */
++		if (s->cabl_seq)
++			lockdep_assert_held(&control);
+ 		for (i = 0; i < s->num_mixers; i++)
+-			program_vlut(&s->mixers[i], s->cabl_seq ? s->cabl_lut : NULL);
++			program_vlut(&s->mixers[i], s->cabl_seq ? command.lut : NULL);
++	}
+ 	if (!s->base.active || (!s->cabl_clear && s->cabl == old->cabl))
+ 		return;
+ 
+@@ -181,10 +189,10 @@ static int arm(struct dpu_kms *kms, struct drm_crtc *crtc)
+ 	return ret;
+ }
+ 
+-enum operation { SAMPLE, APPLY, STOP };
++enum operation { SAMPLE, APPLY, STOP, RELEASE_DSPP };
+ 
+ static int commit(struct drm_crtc *crtc, struct drm_modeset_acquire_ctx *ctx,
+-		  bool enable, bool clear, const struct cabl_command *cmd)
++		  enum operation op)
+ {
+ 	struct drm_atomic_commit *state;
+ 	struct drm_crtc_state *cs;
+@@ -202,12 +210,10 @@ static int commit(struct drm_crtc *crtc, struct drm_modeset_acquire_ctx *ctx,
+ 		goto out;
+ 	}
+ 	s = to_dpu_crtc_state(cs);
+-	s->cabl = enable;
+-	s->cabl_clear = clear;
+-	s->cabl_bypass = clear && s->cabl_seq;
+-	s->cabl_seq = cmd ? cmd->timestamp : 0;
+-	if (cmd)
+-		memcpy(s->cabl_lut, cmd->lut, sizeof(s->cabl_lut));
++	s->cabl = op == SAMPLE || op == APPLY;
++	s->cabl_clear = op == STOP;
++	s->cabl_bypass = s->cabl_clear && s->cabl_seq;
++	s->cabl_seq = op == APPLY && command.floor ? command.timestamp : 0;
+ 	ret = drm_atomic_commit(state);
+ 	if (!ret)
+ 		ret = ylp_w00_commit_result(to_dpu_crtc(crtc)->panel_bridge,
+@@ -244,9 +250,9 @@ static int update_locked(struct drm_modeset_acquire_ctx *ctx, enum operation op,
+ 		if (!s->cabl)
+ 			return 0;
+ 		/* Bypass while we still own both blocks, then release them. */
+-		ret = commit(crtc, ctx, false, true, NULL);
++		ret = commit(crtc, ctx, STOP);
+ 		bl = ylp_bl_cabl(bd, &level, 1024);
+-		return ret ?: commit(crtc, ctx, false, false, NULL) ?: bl;
++		return ret ?: commit(crtc, ctx, RELEASE_DSPP) ?: bl;
+ 	}
+ 	if (!ylp_w00_mode_hz(&cs->mode) || hweight32(cs->encoder_mask) != 1)
+ 		return -EOPNOTSUPP;
+@@ -259,7 +265,7 @@ static int update_locked(struct drm_modeset_acquire_ctx *ctx, enum operation op,
+ 		/* A blocking MSM commit waits for CTL before changing either IC.
+ 		 * The two bus transactions need not fit within that same vblank.
+ 		 */
+-		ret = commit(crtc, ctx, true, false, command.floor ? &command : NULL);
++		ret = commit(crtc, ctx, APPLY);
+ 		if (ret)
+ 			return ret;
+ 		return ylp_bl_cabl(bd, &level, command.scale);
+@@ -270,7 +276,7 @@ static int update_locked(struct drm_modeset_acquire_ctx *ctx, enum operation op,
+ 	if (ret)
+ 		return ret;
+ 	if (!s->cabl) {
+-		ret = commit(crtc, ctx, true, false, NULL);
++		ret = commit(crtc, ctx, SAMPLE);
+ 		if (ret)
+ 			return ret;
+ 		if (!to_dpu_crtc_state(crtc->state)->cabl)
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+index 66c58137b8705d44303ed62603d1a0182a75b8c3..3bc7f14ad5ebc101dd0c72daf490e9fc614f2622 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+@@ -540,9 +540,6 @@ static void _dpu_crtc_blend_setup(struct drm_crtc *crtc)
+ 			mixer[i].lm_ctl->ops.set_active_fetch_pipes(mixer[i].lm_ctl, NULL);
+ 		if (mixer[i].lm_ctl->ops.set_active_pipes)
+ 			mixer[i].lm_ctl->ops.set_active_pipes(mixer[i].lm_ctl, NULL);
+-
+-		if (mixer[i].hw_lm->ops.clear_all_blendstages)
+-			mixer[i].hw_lm->ops.clear_all_blendstages(mixer[i].hw_lm);
+ 	}
+ 
+ 	/* initialize stage cfg */
+@@ -579,8 +576,7 @@ static void _dpu_crtc_blend_setup(struct drm_crtc *crtc)
+ 				&stage_cfg[i / PIPES_PER_STAGE]);
+ 
+ 		if (lm->ops.setup_blendstage)
+-			lm->ops.setup_blendstage(lm, mixer[i].hw_lm->idx,
+-				&stage_cfg[i / PIPES_PER_STAGE]);
++			lm->ops.setup_blendstage(lm, &stage_cfg[i / PIPES_PER_STAGE]);
+ 	}
+ }
+ 
+@@ -759,7 +755,12 @@ void dpu_crtc_frame_event_cb(struct drm_crtc *crtc, u32 event)
+ 
+ 		if (!remaining) {
+ 			trace_dpu_crtc_frame_event_done(DRMID(crtc), event);
+-			wake_up_all(&dpu_crtc->frame_done_wq);
++			/*
++			 * Only disable waits here. The successful decrement
++			 * provides the full barrier for waitqueue_active().
++			 */
++			if (waitqueue_active(&dpu_crtc->frame_done_wq))
++				wake_up_all(&dpu_crtc->frame_done_wq);
+ 		} else if (remaining > 0) {
+ 			trace_dpu_crtc_frame_event_more_pending(DRMID(crtc), event);
+ 		}
+@@ -767,6 +768,14 @@ void dpu_crtc_frame_event_cb(struct drm_crtc *crtc, u32 event)
+ 
+ 	trace_dpu_crtc_frame_event_cb(DRMID(crtc), event);
+ 
++	/*
++	 * Completion is accounted for above. A normal frame only needs
++	 * deferred work if the worker may release bandwidth.
++	 */
++	if (event == DPU_ENCODER_FRAME_EVENT_DONE &&
++	    !READ_ONCE(_dpu_crtc_get_kms(crtc)->perf.enable_bw_release))
++		return;
++
+ 	spin_lock_irqsave(&dpu_crtc->spin_lock, flags);
+ 	fevent = list_first_entry_or_null(&dpu_crtc->frame_event_list,
+ 			struct dpu_crtc_frame_event, list);
+@@ -856,50 +865,21 @@ static void _dpu_crtc_get_pcc_coeff(struct drm_crtc_state *state,
+ 	cfg->b.b = CONVERT_S3_15(ctm->matrix[8]);
+ }
+ 
+-static void _dpu_crtc_get_gc_lut(struct drm_crtc_state *state,
+-		struct dpu_hw_gc_lut *gc_lut)
+-{
+-	struct drm_color_lut *lut;
+-	int i;
+-	u32 val_even, val_odd;
+-
+-	lut = (struct drm_color_lut *)state->gamma_lut->data;
+-
+-	if (!lut)
+-		return;
+-
+-	/* Pack 1024 10-bit entries in 512 32-bit registers */
+-	for (i = 0; i < PGC_TBL_LEN; i++) {
+-		val_even = drm_color_lut_extract(lut[i * 2].green, 10);
+-		val_odd = drm_color_lut_extract(lut[i * 2 + 1].green, 10);
+-		gc_lut->c0[i] = val_even | (val_odd << 16);
+-		val_even = drm_color_lut_extract(lut[i * 2].blue, 10);
+-		val_odd = drm_color_lut_extract(lut[i * 2 + 1].blue, 10);
+-		gc_lut->c1[i] = val_even | (val_odd << 16);
+-		val_even = drm_color_lut_extract(lut[i * 2].red, 10);
+-		val_odd = drm_color_lut_extract(lut[i * 2 + 1].red, 10);
+-		gc_lut->c2[i] = val_even | (val_odd << 16);
+-	}
+-
+-	/* Disable 8-bit rounding mode */
+-	gc_lut->flags = 0;
+-}
+-
+ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
+ {
+ 	struct drm_crtc_state *state = crtc->state;
+ 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
+ 	struct dpu_crtc_mixer *mixer = cstate->mixers;
+ 	struct dpu_hw_pcc_cfg cfg;
+-	struct dpu_hw_gc_lut *gc_lut;
++	const struct drm_color_lut *lut;
+ 	struct dpu_hw_ctl *ctl;
+ 	struct dpu_hw_dspp *dspp;
+ 	int i;
+ 
+-
+ 	if (!state->color_mgmt_changed && !drm_atomic_crtc_needs_modeset(state))
+ 		return;
+ 
++	lut = state->gamma_lut ? state->gamma_lut->data : NULL;
+ 	for (i = 0; i < cstate->num_mixers; i++) {
+ 		ctl = mixer[i].lm_ctl;
+ 		dspp = mixer[i].hw_dspp;
+@@ -921,16 +901,7 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
+ 		}
+ 
+ 		if (dspp->ops.setup_gc) {
+-			if (!state->gamma_lut) {
+-				dspp->ops.setup_gc(dspp, NULL);
+-			} else {
+-				gc_lut = kzalloc_obj(*gc_lut);
+-				if (!gc_lut)
+-					continue;
+-				_dpu_crtc_get_gc_lut(state, gc_lut);
+-				dspp->ops.setup_gc(dspp, gc_lut);
+-				kfree(gc_lut);
+-			}
++			dspp->ops.setup_gc(dspp, lut);
+ 
+ 			/* stage config flush mask */
+ 			ctl->ops.update_pending_flush_dspp(ctl,
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h
+index 26063ce18ca4f92c1f99fa32f2c99a159815281a..455508f3a300494d67fb2e67818a550ffac07182 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h
+@@ -233,7 +233,6 @@ struct dpu_crtc_state {
+ #ifdef CONFIG_DRM_MSM_YLP_DAILYUSE
+ 	u64 cabl_seq;
+ 	bool cabl_bypass;
+-	u16 cabl_lut[256];
+ #endif
+ 
+ 	bool bw_control;
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index 95b52bf28b87923c3428fcddf134fe79b76a4eae..72307f5e3c759317ae9431e88e89c757d5ad2618 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -2640,8 +2640,8 @@ static void dpu_encoder_helper_reset_mixers(struct dpu_encoder_phys *phys_enc)
+ 		if (ctl->ops.setup_blendstage)
+ 			ctl->ops.setup_blendstage(ctl, hw_mixer[i]->idx, NULL);
+ 
+-		if (hw_mixer[i]->ops.clear_all_blendstages)
+-			hw_mixer[i]->ops.clear_all_blendstages(hw_mixer[i]);
++		if (hw_mixer[i]->ops.setup_blendstage)
++			hw_mixer[i]->ops.setup_blendstage(hw_mixer[i], NULL);
+ 
+ 		if (ctl->ops.set_active_lms)
+ 			ctl->ops.set_active_lms(ctl, NULL);
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+index 55125a07f1171465d8a4b676910a68971071becb..f8e8244bad6f98b2d263d37ca1320996d7a657b5 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+@@ -374,6 +374,7 @@ static void dpu_encoder_phys_vid_vblank_irq(void *arg)
+ 	struct dpu_encoder_phys *phys_enc = arg;
+ 	struct dpu_hw_ctl *hw_ctl;
+ 	unsigned long lock_flags;
++	bool first = false;
+ 	u32 flush_register = 0;
+ 
+ 	hw_ctl = phys_enc->hw_ctl;
+@@ -388,21 +389,25 @@ static void dpu_encoder_phys_vid_vblank_irq(void *arg)
+ 	 * so we need to double-check with hw that it accepted the flush bits
+ 	 */
+ 	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+-	if (hw_ctl->ops.get_flush_register)
+-		flush_register = hw_ctl->ops.get_flush_register(hw_ctl);
+-
+-	if (!(flush_register & hw_ctl->ops.get_pending_flush(hw_ctl)) &&
+-	    atomic_add_unless(&phys_enc->pending_kickoff_cnt, -1, 0))
+-		dpu_encoder_frame_done_locked(phys_enc->parent, phys_enc,
+-					      DPU_ENCODER_FRAME_EVENT_DONE);
++#ifdef CONFIG_DRM_MSM_YLP_FIRST_SCANOUT
++	first = test_bit(YLP_FIRST_VBLANK, &phys_enc->ylp_first_events);
++#endif
++	if (first || atomic_read(&phys_enc->pending_kickoff_cnt)) {
++		if (hw_ctl->ops.get_flush_register)
++			flush_register = hw_ctl->ops.get_flush_register(hw_ctl);
++
++		if (!(flush_register & hw_ctl->ops.get_pending_flush(hw_ctl)) &&
++		    atomic_add_unless(&phys_enc->pending_kickoff_cnt, -1, 0))
++			dpu_encoder_frame_done_locked(phys_enc->parent, phys_enc,
++						      DPU_ENCODER_FRAME_EVENT_DONE);
++	}
+ 	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
+ 
+ 	/* The register waiter also needs vblanks with no pending transfer. */
+ 	wake_up_all(&phys_enc->pending_kickoff_wq);
+ 
+ #ifdef CONFIG_DRM_MSM_YLP_FIRST_SCANOUT
+-	if (test_bit(YLP_FIRST_VBLANK, &phys_enc->ylp_first_events) &&
+-	    test_and_clear_bit(YLP_FIRST_VBLANK, &phys_enc->ylp_first_events))
++	if (first && test_and_clear_bit(YLP_FIRST_VBLANK, &phys_enc->ylp_first_events))
+ 		pr_info("ylpdpu first_vblank intf=%d flush=%x\n",
+ 			phys_enc->hw_intf->idx - INTF_0, flush_register);
+ #endif
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dspp.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dspp.c
+index 23dcbe1ce1b831b1af4e28455095e12d94b73695..96d0a9a99815410c2cea3d7eee9ef98dc1aa3385 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dspp.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dspp.c
+@@ -2,6 +2,7 @@
+ /* Copyright (c) 2015-2018, The Linux Foundation. All rights reserved.
+  */
+ 
++#include <drm/drm_color_mgmt.h>
+ #include <drm/drm_managed.h>
+ 
+ #include "dpu_hwio.h"
+@@ -27,7 +28,6 @@
+ /* DSPP_GC */
+ #define GC_EN BIT(0)
+ #define GC_DIS 0
+-#define GC_8B_ROUND_EN BIT(1)
+ #define GC_LUT_SWAP_OFF 0x1c
+ #define GC_C0_OFF 0x4
+ #define GC_C1_OFF 0xc
+@@ -75,11 +75,17 @@ static void dpu_setup_dspp_pcc(struct dpu_hw_dspp *ctx,
+ 	DPU_REG_WRITE(&ctx->hw, base, PCC_EN);
+ }
+ 
++static u32 dpu_gc_pack(u16 even, u16 odd)
++{
++	return drm_color_lut_extract(even, 10) |
++	       drm_color_lut_extract(odd, 10) << 16;
++}
++
+ static void dpu_setup_dspp_gc(struct dpu_hw_dspp *ctx,
+-		struct dpu_hw_gc_lut *gc_lut)
++			      const struct drm_color_lut *lut)
+ {
+-	int i = 0;
+-	u32 base, reg;
++	u32 base;
++	int i;
+ 
+ 	if (!ctx) {
+ 		DRM_ERROR("invalid ctx\n");
+@@ -93,7 +99,7 @@ static void dpu_setup_dspp_gc(struct dpu_hw_dspp *ctx,
+ 		return;
+ 	}
+ 
+-	if (!gc_lut) {
++	if (!lut) {
+ 		DRM_DEBUG_DRIVER("disable gc feature\n");
+ 		DPU_REG_WRITE(&ctx->hw, base, GC_DIS);
+ 		return;
+@@ -103,16 +109,18 @@ static void dpu_setup_dspp_gc(struct dpu_hw_dspp *ctx,
+ 	DPU_REG_WRITE(&ctx->hw, base + GC_C1_INDEX_OFF, 0);
+ 	DPU_REG_WRITE(&ctx->hw, base + GC_C2_INDEX_OFF, 0);
+ 
+-	for (i = 0; i < PGC_TBL_LEN; i++) {
+-		DPU_REG_WRITE(&ctx->hw, base + GC_C0_OFF, gc_lut->c0[i]);
+-		DPU_REG_WRITE(&ctx->hw, base + GC_C1_OFF, gc_lut->c1[i]);
+-		DPU_REG_WRITE(&ctx->hw, base + GC_C2_OFF, gc_lut->c2[i]);
++	/* Each port consumes two 10-bit entries per write, in G/B/R order. */
++	for (i = 0; i < DPU_GAMMA_LUT_SIZE; i += 2) {
++		DPU_REG_WRITE(&ctx->hw, base + GC_C0_OFF,
++			      dpu_gc_pack(lut[i].green, lut[i + 1].green));
++		DPU_REG_WRITE(&ctx->hw, base + GC_C1_OFF,
++			      dpu_gc_pack(lut[i].blue, lut[i + 1].blue));
++		DPU_REG_WRITE(&ctx->hw, base + GC_C2_OFF,
++			      dpu_gc_pack(lut[i].red, lut[i + 1].red));
+ 	}
+ 
+ 	DPU_REG_WRITE(&ctx->hw, base + GC_LUT_SWAP_OFF, BIT(0));
+-
+-	reg = GC_EN | ((gc_lut->flags & PGC_8B_ROUND) ? GC_8B_ROUND_EN : 0);
+-	DPU_REG_WRITE(&ctx->hw, base, reg);
++	DPU_REG_WRITE(&ctx->hw, base, GC_EN);
+ }
+ 
+ /**
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dspp.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dspp.h
+index b47b7788064b2c7e231a632967d12e2e2671dc6a..cc88bf28749acae3405aeabca28f0566832bf2b8 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dspp.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dspp.h
+@@ -5,6 +5,7 @@
+ #ifndef _DPU_HW_DSPP_H
+ #define _DPU_HW_DSPP_H
+ 
++struct drm_color_lut;
+ struct dpu_hw_dspp;
+ 
+ /**
+@@ -34,23 +35,6 @@ struct dpu_hw_pcc_cfg {
+ };
+ 
+ #define DPU_GAMMA_LUT_SIZE 1024
+-#define PGC_TBL_LEN 512
+-#define PGC_8B_ROUND BIT(0)
+-
+-/**
+- * struct dpu_hw_gc_lut - gc lut feature structure
+- * @flags: flags for the feature values can be:
+- *         - PGC_8B_ROUND
+- * @c0: color0 component lut
+- * @c1: color1 component lut
+- * @c2: color2 component lut
+- */
+-struct dpu_hw_gc_lut {
+-	__u64 flags;
+-	__u32 c0[PGC_TBL_LEN];
+-	__u32 c1[PGC_TBL_LEN];
+-	__u32 c2[PGC_TBL_LEN];
+-};
+ 
+ /**
+  * struct dpu_hw_dspp_ops - interface to the dspp hardware driver functions
+@@ -66,11 +50,11 @@ struct dpu_hw_dspp_ops {
+ 	void (*setup_pcc)(struct dpu_hw_dspp *ctx, struct dpu_hw_pcc_cfg *cfg);
+ 
+ 	/**
+-	 * setup_gc - setup dspp gc
++	 * @setup_gc: Set up DSPP gamma correction
+ 	 * @ctx: Pointer to dspp context
+-	 * @gc_lut: Pointer to lut content
++	 * @lut: DRM gamma table, or NULL to bypass correction
+ 	 */
+-	void (*setup_gc)(struct dpu_hw_dspp *ctx, struct dpu_hw_gc_lut *gc_lut);
++	void (*setup_gc)(struct dpu_hw_dspp *ctx, const struct drm_color_lut *lut);
+ 
+ };
+ 
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_interrupts.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_interrupts.c
+index 08db5dfe90e1ec37e6c47d366f9177e23136665c..5860e98dd07b05e8ce77e6b20769b9a3dea992dc 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_interrupts.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_interrupts.c
+@@ -348,14 +348,14 @@ irqreturn_t dpu_core_irq(struct msm_kms *kms)
+ 
+ 		/* Read interrupt status */
+ 		irq_status = DPU_REG_READ(&intr->hw, intr->intr_set[reg_idx].status_off);
++		if (!irq_status)
++			continue;
+ 
+ 		/* Read enable mask */
+ 		enable_mask = DPU_REG_READ(&intr->hw, intr->intr_set[reg_idx].en_off);
+ 
+-		/* and clear the interrupt */
+-		if (irq_status)
+-			DPU_REG_WRITE(&intr->hw, intr->intr_set[reg_idx].clr_off,
+-				     irq_status);
++		/* Clear all sampled bits, including masked sources. */
++		DPU_REG_WRITE(&intr->hw, intr->intr_set[reg_idx].clr_off, irq_status);
+ 
+ 		/* Finally update IRQ status based on enable mask */
+ 		irq_status &= enable_mask;
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_lm.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_lm.c
+index b7779726bf106d6f7f4700319c58292729dc8676..9c4fd8a78fcc056f1489e43be42c07dc039e31f2 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_lm.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_lm.c
+@@ -282,11 +282,12 @@ static int _set_staged_sspp(u32 stage, struct dpu_hw_stage_cfg *stage_cfg,
+ 	return 0;
+ }
+ 
+-static int dpu_hw_lm_setup_blendstage(struct dpu_hw_mixer *ctx, enum dpu_lm lm,
++static int dpu_hw_lm_setup_blendstage(struct dpu_hw_mixer *ctx,
+ 				      struct dpu_hw_stage_cfg *stage_cfg)
+ {
+ 	struct dpu_hw_blk_reg_map *c = &ctx->hw;
+-	int i, ret, stages, stage_off, pipes_per_stage;
++	int i, stages, stage_off, pipes_per_stage;
++	int ret = 0;
+ 	u32 value;
+ 
+ 	stages = ctx->cap->sblk->maxblendstages;
+@@ -298,38 +299,7 @@ static int dpu_hw_lm_setup_blendstage(struct dpu_hw_mixer *ctx, enum dpu_lm lm,
+ 	else
+ 		pipes_per_stage = 1;
+ 
+-	/*
+-	 * When stage configuration is empty, we can enable the
+-	 * border color by setting the corresponding LAYER_ACTIVE bit
+-	 * and un-staging all the pipes from the layer mixer.
+-	 */
+-	if (!stage_cfg)
+-		DPU_REG_WRITE(c, LM_BG_SRC_SEL_V12, LM_BG_SRC_SEL_V12_RESET_VALUE);
+-
+-	for (i = DPU_STAGE_0; i <= stages; i++) {
+-		stage_off = _stage_offset(ctx, i);
+-		if (stage_off < 0)
+-			return stage_off;
+-
+-		ret = _set_staged_sspp(i, stage_cfg, pipes_per_stage, &value);
+-		if (ret)
+-			return ret;
+-
+-		DPU_REG_WRITE(c, LM_BLEND0_FG_SRC_SEL_V12 + stage_off, value);
+-	}
+-
+-	return 0;
+-}
+-
+-static int dpu_hw_lm_clear_all_blendstages(struct dpu_hw_mixer *ctx)
+-{
+-	struct dpu_hw_blk_reg_map *c = &ctx->hw;
+-	int i, stages, stage_off;
+-
+-	stages = ctx->cap->sblk->maxblendstages;
+-	if (stages <= 0)
+-		return -EINVAL;
+-
++	/* Background is always unstaged. Replace every foreground before flush. */
+ 	DPU_REG_WRITE(c, LM_BG_SRC_SEL_V12, LM_BG_SRC_SEL_V12_RESET_VALUE);
+ 
+ 	for (i = DPU_STAGE_0; i <= stages; i++) {
+@@ -337,11 +307,15 @@ static int dpu_hw_lm_clear_all_blendstages(struct dpu_hw_mixer *ctx)
+ 		if (stage_off < 0)
+ 			return stage_off;
+ 
++		/* On error, unstage this and all remaining sources. */
++		if (!ret)
++			ret = _set_staged_sspp(i, stage_cfg, pipes_per_stage, &value);
++
+ 		DPU_REG_WRITE(c, LM_BLEND0_FG_SRC_SEL_V12 + stage_off,
+-			      LM_BG_SRC_SEL_V12_RESET_VALUE);
++			      ret ? LM_BG_SRC_SEL_V12_RESET_VALUE : value);
+ 	}
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ /**
+@@ -387,7 +361,6 @@ struct dpu_hw_mixer *dpu_hw_lm_init(struct drm_device *dev,
+ 	} else {
+ 		c->ops.setup_alpha_out = dpu_hw_lm_setup_color3_v12;
+ 		c->ops.setup_blendstage = dpu_hw_lm_setup_blendstage;
+-		c->ops.clear_all_blendstages = dpu_hw_lm_clear_all_blendstages;
+ 		c->ops.setup_border_color = dpu_hw_lm_setup_border_color_v12;
+ 	}
+ 	c->ops.setup_misr = dpu_hw_lm_setup_misr;
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_lm.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_lm.h
+index 380ca673f6de4a21f45f5b53db25505c39c41639..fdc23efb37a0d1968a73229c5f4096490eb02ddb 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_lm.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_lm.h
+@@ -48,21 +48,13 @@ struct dpu_hw_lm_ops {
+ 	 */
+ 	void (*setup_alpha_out)(struct dpu_hw_mixer *ctx, uint32_t mixer_op);
+ 
+-	/**
+-	 * @clear_all_blendstages: Clear layer mixer to pipe configuration
+-	 * @ctx		: mixer ctx pointer
+-	 * Returns: 0 on success or -error
+-	 */
+-	int (*clear_all_blendstages)(struct dpu_hw_mixer *ctx);
+-
+ 	/**
+ 	 * @setup_blendstage: Configure layer mixer to pipe configuration
+ 	 * @ctx		: mixer ctx pointer
+-	 * @lm		: layer mixer enumeration
+-	 * @stage_cfg	: blend stage configuration
++	 * @stage_cfg	: blend stage configuration, or NULL to unstage all pipes
+ 	 * Returns: 0 on success or -error
+ 	 */
+-	int (*setup_blendstage)(struct dpu_hw_mixer *ctx, enum dpu_lm lm,
++	int (*setup_blendstage)(struct dpu_hw_mixer *ctx,
+ 				struct dpu_hw_stage_cfg *stage_cfg);
+ 
+ 	/**
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+index cc844820e7a8558fee5ae47797a23d43ebb9019a..94ab2e92ac5e4151014b4149ea15eeed9f5a9832 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+@@ -1549,7 +1549,6 @@ static void dpu_plane_sspp_update_pipe(struct drm_plane *plane,
+ 				       struct dpu_sw_pipe *pipe,
+ 				       struct dpu_sw_pipe_cfg *pipe_cfg,
+ 				       const struct msm_format *fmt,
+-				       int frame_rate,
+ 				       struct dpu_hw_fmt_layout *layout)
+ {
+ 	bool qseed;
+@@ -1611,9 +1610,12 @@ static void dpu_plane_sspp_update_pipe(struct drm_plane *plane,
+ 
+ 	_dpu_plane_set_qos_lut(plane, pipe, fmt, pipe_cfg, qseed);
+ 
+-	if (pipe->sspp->idx != SSPP_CURSOR0 &&
++	/* Without a read limit, VBIF has no OT work to force the SSPP clock for. */
++	if (pdpu->catalog->vbif->default_ot_rd_limit &&
++	    pipe->sspp->idx != SSPP_CURSOR0 &&
+ 	    pipe->sspp->idx != SSPP_CURSOR1)
+-		_dpu_plane_set_ot_limit(plane, pipe, pipe_cfg, frame_rate);
++		_dpu_plane_set_ot_limit(plane, pipe, pipe_cfg,
++					drm_mode_vrefresh(&state->crtc->mode));
+ 
+ 	if (pstate->needs_qos_remap)
+ 		_dpu_plane_set_qos_remap(plane, pipe);
+@@ -1650,7 +1652,6 @@ static void dpu_plane_sspp_atomic_update(struct drm_plane *plane,
+ 			continue;
+ 		dpu_plane_sspp_update_pipe(plane, &pstate->pipe[i],
+ 					   &pstate->pipe_cfg[i], fmt,
+-					   drm_mode_vrefresh(&crtc->mode),
+ 					   &pstate->layout);
+ 	}
+ 
+diff --git a/drivers/gpu/drm/msm/msm_fence.c b/drivers/gpu/drm/msm/msm_fence.c
+index 55aab23dfb089d8f5067fdce0c7859c9c13b44e0..da637dbc963a687eab49623d113228618a5aea9b 100644
+--- a/drivers/gpu/drm/msm/msm_fence.c
++++ b/drivers/gpu/drm/msm/msm_fence.c
+@@ -30,12 +30,17 @@ static void deadline_work(struct kthread_work *work)
+ {
+ 	struct msm_fence_context *fctx = container_of(work,
+ 			struct msm_fence_context, deadline_work);
++	unsigned long flags;
++	bool boost;
+ 
+-	/* If deadline fence has already passed, nothing to do: */
+-	if (msm_fence_completed(fctx, READ_ONCE(fctx->next_deadline_fence)))
+-		return;
++	/* A queued expiry may outlive its fence and precede the next timer. */
++	spin_lock_irqsave(&fctx->spinlock, flags);
++	boost = !ktime_before(ktime_get(), ktime_sub(fctx->next_deadline, ms_to_ktime(3))) &&
++		!msm_fence_completed(fctx, fctx->next_deadline_fence);
++	spin_unlock_irqrestore(&fctx->spinlock, flags);
+ 
+-	msm_devfreq_boost(fctx2gpu(fctx), 2);
++	if (boost)
++		msm_devfreq_boost(fctx2gpu(fctx), 2);
+ }
+ 
+ 
+@@ -69,8 +74,6 @@ msm_fence_context_alloc(struct drm_device *dev, volatile uint32_t *fenceptr,
+ 
+ 	kthread_init_work(&fctx->deadline_work, deadline_work);
+ 
+-	fctx->next_deadline = ktime_get();
+-
+ 	return fctx;
+ }
+ 
+@@ -102,8 +105,12 @@ void msm_update_fence(struct msm_fence_context *fctx, uint32_t fence)
+ 	spin_lock_irqsave(&fctx->spinlock, flags);
+ 	if (fence_after(fence, fctx->completed_fence))
+ 		fctx->completed_fence = fence;
+-	if (msm_fence_completed(fctx, fctx->next_deadline_fence))
++	/* The caller already sampled the WC fence word for this ring. */
++	if (fctx->next_deadline &&
++	    !fence_after(fctx->next_deadline_fence, fctx->completed_fence)) {
++		fctx->next_deadline = 0;
+ 		hrtimer_cancel(&fctx->deadline_timer);
++	}
+ 	spin_unlock_irqrestore(&fctx->spinlock, flags);
+ }
+ 
+@@ -144,13 +151,14 @@ static void msm_fence_set_deadline(struct dma_fence *fence, ktime_t deadline)
+ 
+ 	spin_lock_irqsave(&fctx->spinlock, flags);
+ 	now = ktime_get();
+-	pending = ktime_before(now, fctx->next_deadline);
++	pending = ktime_before(now, fctx->next_deadline) &&
++		  !msm_fence_completed(fctx, fctx->next_deadline_fence);
+ 
+ 	if (!pending || ktime_before(deadline, fctx->next_deadline)) {
+ 		fctx->next_deadline = deadline;
+ 		/* Only compare ring sequence numbers within a live deadline. */
+ 		if (!pending || fence_after(fence->seqno, fctx->next_deadline_fence))
+-			WRITE_ONCE(fctx->next_deadline_fence, fence->seqno);
++			fctx->next_deadline_fence = fence->seqno;
+ 
+ 		/*
+ 		 * Set timer to trigger boost 3ms before deadline, or
+@@ -160,6 +168,7 @@ static void msm_fence_set_deadline(struct dma_fence *fence, ktime_t deadline)
+ 		deadline = ktime_sub(deadline, ms_to_ktime(3));
+ 
+ 		if (ktime_after(now, deadline)) {
++			hrtimer_cancel(&fctx->deadline_timer);
+ 			kthread_queue_work(fctx2gpu(fctx)->worker,
+ 					&fctx->deadline_work);
+ 		} else {
+diff --git a/drivers/gpu/drm/msm/msm_gem.c b/drivers/gpu/drm/msm/msm_gem.c
+index 8be527a776072c0b4586465a60847f49afc656ff..bd16c6f5b3ae2b325b52562c283c4de21e4c7476 100644
+--- a/drivers/gpu/drm/msm/msm_gem.c
++++ b/drivers/gpu/drm/msm/msm_gem.c
+@@ -132,11 +132,9 @@ void msm_gem_vma_put(struct drm_gem_object *obj)
+  * Let this be a cautionary tail of abstraction gone wrong.
+  */
+ 
+-static void sync_for_device(struct msm_gem_object *msm_obj)
++static int sync_for_device(struct device *dev, struct sg_table *sgt)
+ {
+-	struct device *dev = msm_obj->base.dev->dev;
+-
+-	dma_map_sgtable(dev, msm_obj->sgt, DMA_BIDIRECTIONAL, 0);
++	return dma_map_sgtable(dev, sgt, DMA_BIDIRECTIONAL, 0);
+ }
+ 
+ static void sync_for_cpu(struct msm_gem_object *msm_obj)
+@@ -192,48 +190,54 @@ static void update_lru(struct drm_gem_object *obj)
+ static struct page **get_pages(struct drm_gem_object *obj)
+ {
+ 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
++	struct drm_device *dev = obj->dev;
++	struct sg_table *sgt;
++	struct page **pages;
++	int ret;
+ 
+ 	msm_gem_assert_locked(obj);
+ 
+ 	if (drm_WARN_ON_ONCE(obj->dev, drm_gem_is_imported(obj)))
+ 		return ERR_PTR(-EINVAL);
+ 
+-	if (!msm_obj->pages) {
+-		struct drm_device *dev = obj->dev;
+-		struct page **p;
+-		size_t npages = obj->size >> PAGE_SHIFT;
+-
+-		p = drm_gem_get_pages(obj);
+-
+-		if (IS_ERR(p)) {
+-			DRM_DEV_ERROR(dev->dev, "could not get pages: %ld\n",
+-					PTR_ERR(p));
+-			return p;
+-		}
+-
+-		update_device_mem(dev->dev_private, obj->size);
++	if (msm_obj->pages)
++		return msm_obj->pages;
+ 
+-		msm_obj->pages = p;
++	pages = drm_gem_get_pages(obj);
++	if (IS_ERR(pages)) {
++		drm_err_ratelimited(dev, "could not get pages: %pe\n", pages);
++		return pages;
++	}
+ 
+-		msm_obj->sgt = drm_prime_pages_to_sg(obj->dev, p, npages);
+-		if (IS_ERR(msm_obj->sgt)) {
+-			void *ptr = ERR_CAST(msm_obj->sgt);
++	sgt = drm_prime_pages_to_sg(dev, pages, obj->size >> PAGE_SHIFT);
++	if (IS_ERR(sgt)) {
++		ret = PTR_ERR(sgt);
++		drm_err_ratelimited(dev, "failed to allocate sgt: %d\n", ret);
++		goto err_put_pages;
++	}
+ 
+-			DRM_DEV_ERROR(dev->dev, "failed to allocate sgt\n");
+-			msm_obj->sgt = NULL;
+-			return ptr;
++	/* Clean the pages before allowing write-combined CPU mappings. */
++	if (msm_obj->flags & MSM_BO_WC) {
++		ret = sync_for_device(dev->dev, sgt);
++		if (ret) {
++			drm_err_ratelimited(dev, "failed to map sgt: %d\n", ret);
++			goto err_free_sgt;
+ 		}
++	}
+ 
+-		/* For non-cached buffers, ensure the new pages are clean
+-		 * because display controller, GPU, etc. are not coherent:
+-		 */
+-		if (msm_obj->flags & MSM_BO_WC)
+-			sync_for_device(msm_obj);
++	msm_obj->pages = pages;
++	msm_obj->sgt = sgt;
++	update_device_mem(dev->dev_private, obj->size);
++	update_lru(obj);
+ 
+-		update_lru(obj);
+-	}
++	return pages;
+ 
+-	return msm_obj->pages;
++err_free_sgt:
++	sg_free_table(sgt);
++	kfree(sgt);
++err_put_pages:
++	drm_gem_put_pages(obj, pages, false, false);
++	return ERR_PTR(ret);
+ }
+ 
+ static void put_pages(struct drm_gem_object *obj)
+diff --git a/drivers/gpu/drm/msm/msm_gpu.c b/drivers/gpu/drm/msm/msm_gpu.c
+index b8fa3fcf526a732c224d5d569501c15edc3f05b4..03791b6c16976da4490b4637e640fb5eea455308 100644
+--- a/drivers/gpu/drm/msm/msm_gpu.c
++++ b/drivers/gpu/drm/msm/msm_gpu.c
+@@ -933,7 +933,8 @@ int msm_gpu_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit)
+ 			goto out_put;
+ 		}
+ 
+-		pm_runtime_get(&gpu->pdev->dev);
++		/* The submitter already holds the device active. */
++		pm_runtime_get_noresume(&gpu->pdev->dev);
+ 	}
+ 	gpu->active_submits++;
+ 	mutex_unlock(&gpu->active_lock);
+diff --git a/drivers/i2c/busses/i2c-qcom-cci.c b/drivers/i2c/busses/i2c-qcom-cci.c
+index 35f04f28cd6829ff1e4eb9cac1115fb898030355..7ab4e7858efa11369852d677ecd6c21f2bf91a84 100644
+--- a/drivers/i2c/busses/i2c-qcom-cci.c
++++ b/drivers/i2c/busses/i2c-qcom-cci.c
+@@ -13,6 +13,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/pm_opp.h>
++#include <linux/unaligned.h>
+ 
+ #define CCI_HW_VERSION				0x0
+ #define CCI_RESET_CMD				0x004
+@@ -497,8 +498,9 @@ static int cci_i2c_write(struct cci *cci, u16 master,
+ 			 u16 addr, u8 *buf, u16 len)
+ {
+ 	u8 queue = QUEUE_0;
+-	u8 load[12] = { 0 };
+-	int i = 0, j, ret;
++	void __iomem *fifo = cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue);
++	unsigned int shift;
++	int ret;
+ 	u32 val;
+ 
+ 	/*
+@@ -510,23 +512,26 @@ static int cci_i2c_write(struct cci *cci, u16 master,
+ 		return ret;
+ 
+ 	val = CCI_I2C_SET_PARAM | (addr & 0x7f) << 4;
+-	writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
+-
+-	load[i++] = CCI_I2C_WRITE | len << 4;
+-
+-	for (j = 0; j < len; j++)
+-		load[i++] = buf[j];
+-
+-	for (j = 0; j < i; j += 4) {
+-		val = load[j];
+-		val |= load[j + 1] << 8;
+-		val |= load[j + 2] << 16;
+-		val |= load[j + 3] << 24;
+-		writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
++	writel(val, fifo);
++
++	/* A 16-bit register address and one value fit beside the opcode. */
++	val = CCI_I2C_WRITE | len << 4;
++	if (len == 3) {
++		val |= get_unaligned_le24(buf) << 8;
++	} else {
++		shift = 8;
++		while (len--) {
++			if (shift == 32) {
++				writel(val, fifo);
++				val = 0;
++				shift = 0;
++			}
++			val |= (u32)*buf++ << shift;
++			shift += 8;
++		}
+ 	}
+-
+-	val = CCI_I2C_REPORT | CCI_I2C_REPORT_IRQ_EN;
+-	writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
++	writel(val, fifo);
++	writel(CCI_I2C_REPORT | CCI_I2C_REPORT_IRQ_EN, fifo);
+ 
+ 	return cci_run_queue(cci, master, queue);
+ }
+diff --git a/drivers/iio/accel/ylp-qsh/client.c b/drivers/iio/accel/ylp-qsh/client.c
+index ca078bd495bb358a4b14a7ab4821712735864dbe..4d8b4de3f9736ea265853d11a34aa6e08920ef55 100644
+--- a/drivers/iio/accel/ylp-qsh/client.c
++++ b/drivers/iio/accel/ylp-qsh/client.c
+@@ -263,7 +263,8 @@ static int request(struct link *l, const struct suid *to, bool stop)
+ 
+ static void report(struct link *l, const u8 *data, size_t n)
+ {
+-	struct batch events, payload;
++	struct event_stream events;
++	struct batch payload;
+ 	struct suid from, id;
+ 	u64 tick;
+ 	u32 msg;
+diff --git a/drivers/iio/accel/ylp-qsh/wire.c b/drivers/iio/accel/ylp-qsh/wire.c
+index 6135dbba5e04e4cda080c19002d7f04d4c23fed1..42e813c869216d141c27d05ceb711046abd4701c 100644
+--- a/drivers/iio/accel/ylp-qsh/wire.c
++++ b/drivers/iio/accel/ylp-qsh/wire.c
+@@ -154,36 +154,48 @@ static int read_id(struct batch b, struct suid *id)
+ 	return tag || fields != 3 || !(id->lo | id->hi) ? -EBADMSG : 0;
+ }
+ 
+-int open_report(const void *p, size_t n, struct suid *from, struct batch *events)
++int open_report(const void *p, size_t n, struct suid *from, struct event_stream *events)
+ {
+-	struct batch b = { p, n };
++	struct batch start, b = { p, n };
+ 	struct field f;
+ 	int tag;
+ 	bool found = false;
+ 
+-	*events = b;
+-	while ((tag = take(&b, &f)) > 0) {
+-		if (tag != 10)
+-			continue;
+-		if (found || read_id(f.bytes, from))
+-			return -EBADMSG;
+-		found = true;
++	/* Validate the entire envelope before publishing any event. Keep
++	 * the first event so single-event reports need no second scan.
++	 */
++	*events = (struct event_stream){};
++	for (start = b; (tag = take(&b, &f)) > 0; start = b) {
++		if (tag == 10) {
++			if (found || read_id(f.bytes, from))
++				return -EBADMSG;
++			found = true;
++		} else if (tag == 18) {
++			if (!events->first.p)
++				events->first = f.bytes;
++			else if (!events->rest.p)
++				events->rest = start;
++		}
+ 	}
+ 	return found ? tag : -EBADMSG;
+ }
+ 
+-int next_event(struct batch *events, u32 *id, u64 *tick, struct batch *payload)
++int next_event(struct event_stream *events, u32 *id, u64 *tick, struct batch *payload)
+ {
+-	struct batch b;
++	struct batch b = events->first;
+ 	struct field f;
+ 	int tag, fields = 0;
+ 
+-	do {
+-		tag = take(events, &f);
+-		if (tag <= 0)
+-			return tag;
+-	} while (tag != 18);
+-	b = f.bytes;
++	if (b.p) {
++		events->first.p = NULL;
++	} else {
++		do {
++			tag = take(&events->rest, &f);
++			if (tag <= 0)
++				return tag;
++		} while (tag != 18);
++		b = f.bytes;
++	}
+ 	while ((tag = take(&b, &f)) > 0) {
+ 		switch (tag) {
+ 		case 13:
+diff --git a/drivers/iio/accel/ylp-qsh/wire.h b/drivers/iio/accel/ylp-qsh/wire.h
+index e59b5716d2846600e3b62332147e2e5f22a0c487..dfb70a4fae2ee186b15daf1493b2ac5a5b937615 100644
+--- a/drivers/iio/accel/ylp-qsh/wire.h
++++ b/drivers/iio/accel/ylp-qsh/wire.h
+@@ -15,6 +15,11 @@ struct batch {
+ 	size_t n;
+ };
+ 
++struct event_stream {
++	struct batch first;
++	struct batch rest;
++};
++
+ struct sample {
+ 	u64 tick;
+ 	s32 axis[3];
+@@ -25,9 +30,9 @@ struct sample {
+ #define MAX_REQ 80
+ size_t build_request(u8 request[MAX_REQ], enum producer k,
+ 		     const struct suid *target, bool stop);
+-int open_report(const void *p, size_t n, struct suid *from, struct batch *events);
++int open_report(const void *p, size_t n, struct suid *from, struct event_stream *events);
+ bool is_lookup(struct suid id);
+-int next_event(struct batch *events, u32 *id, u64 *tick, struct batch *payload);
++int next_event(struct event_stream *events, u32 *id, u64 *tick, struct batch *payload);
+ int lookup_result(struct batch payload, enum producer k, struct suid *out);
+ int decode_sample(struct batch payload, enum producer k, u32 id, struct sample *out);
+ 
+diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
+index d9310624927f26448ce59ca2b50a1a31715f2198..d876a578dc3cedd1a60c3f5d6113ce66516b864a 100644
+--- a/drivers/input/touchscreen/Kconfig
++++ b/drivers/input/touchscreen/Kconfig
+@@ -1418,6 +1418,7 @@ config TOUCHSCREEN_YLP_T174
+ 	tristate "Honor YLP-W00 Ilitek T174 host-processing touchscreen"
+ 	depends on ARM64 && !CPU_BIG_ENDIAN && SPI && OF && GPIOLIB && m
+ 	select FW_LOADER
++	select CRC32
+ 	select CRYPTO_LIB_SHA256
+ 	help
+ 	  Single finger support for the T174BJ3200 on YLP-W00. Needs
+diff --git a/drivers/input/touchscreen/ylp-t174/active.c b/drivers/input/touchscreen/ylp-t174/active.c
+index 21e37233e4a2c56eaa4567de57fda7fe41710c37..ceaaaff61634055ee406b76849d252a74d38b3b4 100644
+--- a/drivers/input/touchscreen/ylp-t174/active.c
++++ b/drivers/input/touchscreen/ylp-t174/active.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /* One YLP T174BJ320 embedded-AP path, see T174B and the HAL bus comparison. */
+ #ifdef __KERNEL__
++#include <linux/crc32.h>
+ #include <linux/errno.h>
+ #include <linux/string.h>
+ #else
+@@ -33,9 +34,10 @@ static u32 be32word(const u8 *p)
+ 	return ((u32)p[0] << 24) | ((u32)p[1] << 16) | (p[2] << 8) | p[3];
+ }
+ 
+-static u32 mpeg_crc(const u8 *p, unsigned int len)
++#ifndef __KERNEL__
++/* Standalone protocol replay has no access to lib/crc. */
++static u32 crc32_be(u32 v, const u8 *p, size_t len)
+ {
+-	u32 v = ~0U;
+ 	unsigned int i;
+ 
+ 	while (len--) {
+@@ -45,6 +47,7 @@ static u32 mpeg_crc(const u8 *p, unsigned int len)
+ 	}
+ 	return v;
+ }
++#endif
+ 
+ int ili_verify(struct ili *ic, const u8 *data, size_t len, const u8 *digest)
+ {
+@@ -64,7 +67,7 @@ int ili_verify(struct ili *ic, const u8 *data, size_t len, const u8 *digest)
+ 		const struct block *b = normal + i;
+ 		const u8 *src = data + 0x200 + b->src;
+ 
+-		if (mpeg_crc(src, b->size - 4) != be32word(src + b->size - 4))
++		if (crc32_be(~0U, src, b->size - 4) != be32word(src + b->size - 4))
+ 			return -EBADMSG;
+ 	}
+ 	ic->checked = true;
+diff --git a/drivers/input/touchscreen/ylp-t174/core.c b/drivers/input/touchscreen/ylp-t174/core.c
+index 623c33c1a7496997e0d09fd55914f41327c1a7f0..d070af47e46e9a708f093d57f7c1a322b3e198e4 100644
+--- a/drivers/input/touchscreen/ylp-t174/core.c
++++ b/drivers/input/touchscreen/ylp-t174/core.c
+@@ -26,10 +26,33 @@ int t174_normal_tx(u8 *buf, size_t n)
+ 	return T174_OK;
+ }
+ 
++static u8 t174_residue(const u8 *data)
++{
++	const u64 bytes = 0x00ff00ff00ff00ffULL;
++	const u64 pairs = 0x0000ffff0000ffffULL;
++	unsigned int i, sum = 0;
++	u64 lanes = 0;
++
++	/* The checksum covers bytes 3 through the end, in any order. */
++	for (i = 3; i < sizeof(u64); ++i)
++		sum += data[i];
++
++	/* Four bytes per 32-bit lane, at most 636 * 4 * 255 per lane. */
++	for (; i + sizeof(u64) <= T174_BYTES; i += sizeof(u64)) {
++		u64 word;
++
++		memcpy(&word, data + i, sizeof(word));
++		word = (word & bytes) + ((word >> 8) & bytes);
++		lanes += (word + (word >> 16)) & pairs;
++	}
++	for (; i < T174_BYTES; ++i)
++		sum += data[i];
++	return sum + lanes + (lanes >> 32);
++}
++
+ int t174_validate(const struct t174_sample *s)
+ {
+ 	const u8 *b;
+-	unsigned int i, sum = 0;
+ 
+ 	if (!s)
+ 		return T174_ARG;
+@@ -38,9 +61,7 @@ int t174_validate(const struct t174_sample *s)
+ 	if (s->requested != T174_BYTES || s->actual != T174_BYTES || !s->data)
+ 		return T174_LENGTH;
+ 	b = s->data;
+-	for (i = 3; i < T174_BYTES; ++i)
+-		sum += b[i];
+-	return t174_fields(b[1], b[3], b[6], sum & 255, be_word(b + 5047),
++	return t174_fields(b[1], b[3], b[6], t174_residue(b), be_word(b + 5047),
+ 			   be_word(b + 5049), be_word(b + 5051), b[5094]);
+ }
+ 
+@@ -71,7 +92,7 @@ int t174_fields(u8 head, u8 type, u8 mode, u8 residue, u16 freq, u16 rate,
+  */
+ int t174_calibrate(u16 code, u32 gain, u16 bias, u16 *out)
+ {
+-	u64 exact, hi, mid, rem;
++	u64 exact;
+ 	unsigned int shift;
+ 
+ 	if (!out || (gain >> 23) != 127)
+@@ -79,13 +100,14 @@ int t174_calibrate(u16 code, u32 gain, u16 bias, u16 *out)
+ 	exact = (u64)(u16)(code + 8192) * ((gain & 0x7fffff) | 0x800000);
+ 	exact += (u64)bias << 23;
+ 	if (exact >= (1ULL << 24)) {
++		/*
++		 * Only carries into the integer part survive truncation.
++		 * The sum is below 2^41, so at most 17 of 23 fractional
++		 * bits are dropped. At an integer boundary the upper
++		 * neighbour is always even, including on an exact tie.
++		 */
+ 		shift = 40 - (unsigned int)__builtin_clzll(exact);
+-		hi = exact >> shift;
+-		mid = 1ULL << (shift - 1);
+-		rem = exact & ((mid << 1) - 1);
+-		if (rem > mid || (rem == mid && (hi & 1)))
+-			++hi;
+-		exact = hi << shift;
++		exact += 1ULL << (shift - 1);
+ 	}
+ 	*out = (u16)(exact >> 23);
+ 	return T174_OK;
+@@ -247,8 +269,10 @@ static int distance2(int a, int b)
+  * fringe. A tie belongs to the earlier seed, irrespective of scan order.
+  */
+ static int centroid(struct t174_state *st, const int *seeds, int n,
+-		    int seed, struct t174_point *p)
++		    int index, struct t174_point *p)
+ {
++	int seed = seeds[index];
++	u8 mark = index + 1;
+ 	int peak, h, i, top = 0, area = 1;
+ 	u64 mx = 0, my = 0, weight = 0;
+ 
+@@ -256,8 +280,7 @@ static int centroid(struct t174_state *st, const int *seeds, int n,
+ 	h = (peak < 3000 ? peak : 3000) / 2;
+ 	if (h < 600)
+ 		h = 600;
+-	memset(st->seen, 0, sizeof(st->seen));
+-	st->seen[seed] = 1;
++	st->seen[seed] = mark;
+ 	st->stack[top++] = seed;
+ 	weight = peak - 100;
+ 	mx = weight * (seed % 40);
+@@ -269,22 +292,26 @@ static int centroid(struct t174_state *st, const int *seeds, int n,
+ 			int j = neighbour(cur, i);
+ 			int v, w, k;
+ 
+-			if (j < 0 || st->seen[j])
++			if (j < 0 || st->seen[j] == mark)
++				continue;
++			st->seen[j] = mark;
++			v = st->signal[j];
++			/* Only a contributing cell or a negative veto needs an owner. */
++			if (v > -h && v <= 100)
+ 				continue;
+-			st->seen[j] = 1;
+ 			for (k = 0; k < n; k++) {
+-				int delta = distance2(j, seed) - distance2(j, seeds[k]);
++				int delta;
+ 
++				if (k == index)
++					continue;
++				delta = distance2(j, seed) - distance2(j, seeds[k]);
+ 				if (delta > 0 || (!delta && seed > seeds[k]))
+ 					break;
+ 			}
+ 			if (k < n)
+ 				continue;
+-			v = st->signal[j];
+ 			if (v <= -h)
+ 				return T174_AMBIGUOUS;
+-			if (v <= 100)
+-				continue;
+ 			w = v - 100;
+ 			weight += w;
+ 			mx += (j % T174_WIDTH) * w;
+@@ -338,8 +365,11 @@ static int locate(struct t174_state *st, struct t174_point *p, int limit)
+ 			break;
+ 		}
+ 	}
++	/* Marks 1..n distinguish independent searches within this frame. */
++	if (n)
++		memset(st->seen, 0, sizeof(st->seen));
+ 	for (i = 0; i < n; ++i) {
+-		int ret = centroid(st, seed, n, seed[i], &p[out]);
++		int ret = centroid(st, seed, n, i, &p[out]);
+ 
+ 		if (ret)
+ 			error = ret;
+diff --git a/drivers/media/platform/qcom/iris/iris_buffer.c b/drivers/media/platform/qcom/iris/iris_buffer.c
+index 81f39af144bc7611fcbf2bca6db4624682a452a7..3c914dc0ce83ef62083207d47f8e570541157e38 100644
+--- a/drivers/media/platform/qcom/iris/iris_buffer.c
++++ b/drivers/media/platform/qcom/iris/iris_buffer.c
+@@ -846,17 +846,6 @@ void iris_vb2_queue_error(struct iris_inst *inst)
+ 	vb2_queue_error(q);
+ }
+ 
+-static struct vb2_v4l2_buffer *
+-iris_helper_find_buf(struct iris_inst *inst, u32 type, u32 idx)
+-{
+-	struct v4l2_m2m_ctx *m2m_ctx = inst->m2m_ctx;
+-
+-	if (V4L2_TYPE_IS_OUTPUT(type))
+-		return v4l2_m2m_src_buf_remove_by_idx(m2m_ctx, idx);
+-	else
+-		return v4l2_m2m_dst_buf_remove_by_idx(m2m_ctx, idx);
+-}
+-
+ static void iris_get_ts_metadata(struct iris_inst *inst, u64 timestamp_ns,
+ 				 struct vb2_v4l2_buffer *vbuf)
+ {
+@@ -880,42 +869,37 @@ static void iris_get_ts_metadata(struct iris_inst *inst, u64 timestamp_ns,
+ 	vbuf->timecode = inst->tss[i].tc;
+ }
+ 
+-int iris_vb2_buffer_done(struct iris_inst *inst, struct iris_buffer *buf)
++void iris_vb2_buffer_done(struct iris_inst *inst, struct iris_buffer *buf)
+ {
++	struct vb2_v4l2_buffer *vbuf = &buf->vb2;
+ 	struct v4l2_m2m_ctx *m2m_ctx = inst->m2m_ctx;
+-	struct vb2_v4l2_buffer *vbuf;
+-	struct vb2_buffer *vb2;
+-	u32 type, state;
++	struct vb2_buffer *vb2 = &vbuf->vb2_buf;
++
++	lockdep_assert_held(&inst->lock);
+ 
++	/* The caller selected this buffer from the ready list under inst->lock. */
+ 	switch (buf->type) {
+ 	case BUF_INPUT:
+-		type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
++		v4l2_m2m_src_buf_remove_by_buf(m2m_ctx, vbuf);
+ 		break;
+ 	case BUF_OUTPUT:
+-		type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
++		v4l2_m2m_dst_buf_remove_by_buf(m2m_ctx, vbuf);
+ 		break;
+ 	default:
+-		return 0; /* Internal DPB Buffers */
++		return; /* Internal DPB buffers */
+ 	}
+ 
+-	vbuf = iris_helper_find_buf(inst, type, buf->index);
+-	if (!vbuf)
+-		return -EINVAL;
+-
+-	vb2 = &vbuf->vb2_buf;
+-
+ 	vbuf->flags |= buf->flags;
+ 
+ 	if (buf->flags & V4L2_BUF_FLAG_ERROR) {
+-		state = VB2_BUF_STATE_ERROR;
+ 		vb2_set_plane_payload(vb2, 0, 0);
+ 		/* Allow userspace to associate the error with the input frame. */
+ 		vb2->timestamp = buf->timestamp;
+-		v4l2_m2m_buf_done(vbuf, state);
+-		return 0;
++		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
++		return;
+ 	}
+ 
+-	if (V4L2_TYPE_IS_CAPTURE(type)) {
++	if (buf->type == BUF_OUTPUT) {
+ 		vb2_set_plane_payload(vb2, 0, buf->data_size);
+ 		vbuf->sequence = inst->sequence_cap++;
+ 		iris_get_ts_metadata(inst, buf->timestamp, vbuf);
+@@ -934,9 +918,6 @@ int iris_vb2_buffer_done(struct iris_inst *inst, struct iris_buffer *buf)
+ 		inst->last_buffer_dequeued = true;
+ 	}
+ 
+-	state = VB2_BUF_STATE_DONE;
+ 	vb2->timestamp = buf->timestamp;
+-	v4l2_m2m_buf_done(vbuf, state);
+-
+-	return 0;
++	v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_DONE);
+ }
+diff --git a/drivers/media/platform/qcom/iris/iris_buffer.h b/drivers/media/platform/qcom/iris/iris_buffer.h
+index 2c91809928428f66be4e4f2fa1e9432d6eaec08d..941fd14fc979ec1abecd34148ce83fb219c16250 100644
+--- a/drivers/media/platform/qcom/iris/iris_buffer.h
++++ b/drivers/media/platform/qcom/iris/iris_buffer.h
+@@ -122,7 +122,7 @@ int iris_alloc_and_queue_persist_bufs(struct iris_inst *inst, enum iris_buffer_t
+ int iris_alloc_and_queue_input_int_bufs(struct iris_inst *inst);
+ int iris_queue_buffer(struct iris_inst *inst, struct iris_buffer *buf);
+ int iris_queue_deferred_buffers(struct iris_inst *inst, enum iris_buffer_type buf_type);
+-int iris_vb2_buffer_done(struct iris_inst *inst, struct iris_buffer *buf);
++void iris_vb2_buffer_done(struct iris_inst *inst, struct iris_buffer *buf);
+ void iris_vb2_queue_error(struct iris_inst *inst);
+ 
+ #endif
+diff --git a/drivers/media/platform/qcom/iris/iris_common.c b/drivers/media/platform/qcom/iris/iris_common.c
+index 0e83bd37405e0dbd60df25452579d1d33849500f..88fde0b6b39a44400e58d36f140593330a6bf9b8 100644
+--- a/drivers/media/platform/qcom/iris/iris_common.c
++++ b/drivers/media/platform/qcom/iris/iris_common.c
+@@ -31,16 +31,12 @@ void iris_set_ts_metadata(struct iris_inst *inst, struct vb2_v4l2_buffer *vbuf)
+ {
+ 	u32 mask = V4L2_BUF_FLAG_TIMECODE | V4L2_BUF_FLAG_TSTAMP_SRC_MASK;
+ 	struct vb2_buffer *vb = &vbuf->vb2_buf;
+-	u64 ts_us = vb->timestamp;
+ 
+ 	if (inst->metadata_idx >= ARRAY_SIZE(inst->tss))
+ 		inst->metadata_idx = 0;
+ 
+-	do_div(ts_us, NSEC_PER_USEC);
+-
+ 	inst->tss[inst->metadata_idx].flags = vbuf->flags & mask;
+ 	inst->tss[inst->metadata_idx].tc = vbuf->timecode;
+-	inst->tss[inst->metadata_idx].ts_us = ts_us;
+ 	inst->tss[inst->metadata_idx].ts_ns = vb->timestamp;
+ 
+ 	inst->metadata_idx++;
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c b/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c
+index 47e9147a9b6d3bde41cdf179450dfda1561cde74..1e542412fffa609c02f413a0ab2def0ac3a575da 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c
+@@ -290,8 +290,8 @@ static int iris_hfi_gen1_queue_input_buffer(struct iris_inst *inst, struct iris_
+ 		com_ip_pkt.filled_len = buf->data_size;
+ 		com_ip_pkt.input_tag = buf->index;
+ 		com_ip_pkt.packet_buffer = buf->device_addr;
+-		return iris_hfi_queue_cmd_write(inst->core, &com_ip_pkt,
+-						com_ip_pkt.shdr.hdr.size);
++		return iris_hfi_queue_buffer_write(inst, buf, &com_ip_pkt,
++						   com_ip_pkt.shdr.hdr.size);
+ 	} else {
+ 		uncom_ip_pkt.shdr.hdr.size =
+ 			sizeof(struct hfi_session_empty_buffer_uncompressed_pkt);
+@@ -308,8 +308,8 @@ static int iris_hfi_gen1_queue_input_buffer(struct iris_inst *inst, struct iris_
+ 		uncom_ip_pkt.filled_len = buf->data_size;
+ 		uncom_ip_pkt.input_tag = buf->index;
+ 		uncom_ip_pkt.packet_buffer = buf->device_addr;
+-		return iris_hfi_queue_cmd_write(inst->core, &uncom_ip_pkt,
+-						uncom_ip_pkt.shdr.hdr.size);
++		return iris_hfi_queue_buffer_write(inst, buf, &uncom_ip_pkt,
++						   uncom_ip_pkt.shdr.hdr.size);
+ 	}
+ }
+ 
+@@ -333,7 +333,7 @@ static int iris_hfi_gen1_queue_output_buffer(struct iris_inst *inst, struct iris
+ 	else
+ 		op_pkt.stream_id = 0;
+ 
+-	return iris_hfi_queue_cmd_write(inst->core, &op_pkt, op_pkt.shdr.hdr.size);
++	return iris_hfi_queue_buffer_write(inst, buf, &op_pkt, op_pkt.shdr.hdr.size);
+ }
+ 
+ static int iris_hfi_gen1_queue_internal_buffer(struct iris_inst *inst, struct iris_buffer *buf)
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c b/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c
+index 0e70a2fb3e5ae6bd38b648386484bf5e6501af74..69ecef5a3ad2360125cd36aad36f6d978fd46aa2 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c
+@@ -1362,8 +1362,8 @@ static int iris_hfi_gen2_session_queue_buffer(struct iris_inst *inst, struct iri
+ 					     &hfi_buffer,
+ 					     sizeof(hfi_buffer));
+ 
+-	return iris_hfi_queue_session_write(inst, inst_hfi_gen2->packet,
+-					inst_hfi_gen2->packet->size);
++	return iris_hfi_queue_buffer_write(inst, buffer, inst_hfi_gen2->packet,
++					   inst_hfi_gen2->packet->size);
+ }
+ 
+ static int iris_hfi_gen2_session_release_buffer(struct iris_inst *inst, struct iris_buffer *buffer)
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_queue.c b/drivers/media/platform/qcom/iris/iris_hfi_queue.c
+index b96543ad1b9f07b2ec9cf6f6a0c31ff7311e5973..87f81d14f084396b81309d3cc9e7d120bf7da179 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_queue.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_queue.c
+@@ -8,6 +8,7 @@
+ #include "iris_core.h"
+ #include "iris_instance.h"
+ #include "iris_hfi_queue.h"
++#include "iris_power.h"
+ #include "iris_vpu_common.h"
+ 
+ static int iris_hfi_queue_write(struct iris_iface_q_info *qinfo, void *packet, u32 packet_size)
+@@ -136,21 +137,20 @@ int iris_hfi_queue_cmd_write_locked(struct iris_core *core, void *pkt, u32 pkt_s
+ }
+ 
+ static int iris_hfi_queue_submit(struct iris_core *core, struct iris_inst *inst,
+-				  void *pkt, u32 pkt_size)
++				 void *pkt, u32 pkt_size, bool scale)
+ {
++	bool sync;
+ 	int ret;
+ 
+ 	down_read(&core->pm_ref_rwsem);
+ 	if (core->removing) {
+-		up_read(&core->pm_ref_rwsem);
+-		return -ENODEV;
++		ret = -ENODEV;
++		goto unlock;
+ 	}
+ 
+ 	ret = pm_runtime_resume_and_get(core->dev);
+-	if (ret < 0) {
+-		up_read(&core->pm_ref_rwsem);
+-		return ret;
+-	}
++	if (ret < 0)
++		goto unlock;
+ 
+ 	mutex_lock(&core->lock);
+ 	if (core->removing)
+@@ -158,18 +158,26 @@ static int iris_hfi_queue_submit(struct iris_core *core, struct iris_inst *inst,
+ 	else if (inst && inst->core_error)
+ 		ret = -EIO;
+ 	else
++		ret = scale ? iris_scale_votes(inst) : 0;
++
++	/* Keep the VPU pinned from the vote to the doorbell. Preserve
++	 * the vote's busy timestamp even if the ring write fails.
++	 */
++	if (!ret) {
+ 		ret = iris_hfi_queue_cmd_write_locked(core, pkt, pkt_size);
++		if (ret && scale)
++			pm_runtime_mark_last_busy(core->dev);
++		sync = ret != 0;
++	} else {
++		sync = !scale;
++	}
+ 	mutex_unlock(&core->lock);
+-	if (ret)
+-		goto exit;
+ 
+-	pm_runtime_put_autosuspend(core->dev);
+-	up_read(&core->pm_ref_rwsem);
+-
+-	return 0;
+-
+-exit:
+-	pm_runtime_put_sync(core->dev);
++	if (sync)
++		pm_runtime_put_sync(core->dev);
++	else
++		pm_runtime_put_autosuspend(core->dev);
++unlock:
+ 	up_read(&core->pm_ref_rwsem);
+ 
+ 	return ret;
+@@ -177,12 +185,22 @@ static int iris_hfi_queue_submit(struct iris_core *core, struct iris_inst *inst,
+ 
+ int iris_hfi_queue_cmd_write(struct iris_core *core, void *pkt, u32 pkt_size)
+ {
+-	return iris_hfi_queue_submit(core, NULL, pkt, pkt_size);
++	return iris_hfi_queue_submit(core, NULL, pkt, pkt_size, false);
+ }
+ 
+ int iris_hfi_queue_session_write(struct iris_inst *inst, void *pkt, u32 pkt_size)
+ {
+-	return iris_hfi_queue_submit(inst->core, inst, pkt, pkt_size);
++	return iris_hfi_queue_submit(inst->core, inst, pkt, pkt_size, false);
++}
++
++int iris_hfi_queue_buffer_write(struct iris_inst *inst, struct iris_buffer *buf,
++				void *pkt, u32 pkt_size)
++{
++	/* Deferred batches already voted. Hidden pictures reuse that vote. */
++	bool scale = (buf->type == BUF_INPUT || buf->type == BUF_OUTPUT) &&
++		     !(buf->attr & BUF_ATTR_DEFERRED);
++
++	return iris_hfi_queue_submit(inst->core, inst, pkt, pkt_size, scale);
+ }
+ 
+ int iris_hfi_queue_msg_read(struct iris_core *core, void *pkt)
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_queue.h b/drivers/media/platform/qcom/iris/iris_hfi_queue.h
+index a95c8e81350e2af7949cc8f6ed4afe3f0d5f5158..1f9b29d9283e2d66c2c42f2b132a207260718ac9 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_queue.h
++++ b/drivers/media/platform/qcom/iris/iris_hfi_queue.h
+@@ -7,6 +7,7 @@
+ #define __IRIS_HFI_QUEUE_H__
+ 
+ struct iris_inst;
++struct iris_buffer;
+ struct iris_core;
+ 
+ /*
+@@ -176,6 +177,8 @@ int iris_hfi_queues_init(struct iris_core *core);
+ void iris_hfi_queues_deinit(struct iris_core *core);
+ 
+ int iris_hfi_queue_cmd_write_locked(struct iris_core *core, void *pkt, u32 pkt_size);
++int iris_hfi_queue_buffer_write(struct iris_inst *inst, struct iris_buffer *buf,
++				void *pkt, u32 pkt_size);
+ int iris_hfi_queue_session_write(struct iris_inst *inst, void *pkt, u32 pkt_size);
+ int iris_hfi_queue_cmd_write(struct iris_core *core, void *pkt, u32 pkt_size);
+ int iris_hfi_queue_msg_read(struct iris_core *core, void *pkt);
+diff --git a/drivers/media/platform/qcom/iris/iris_power.c b/drivers/media/platform/qcom/iris/iris_power.c
+index 4536b3a488b458acb0370b29121bb4818cdc3ebd..c2805d0d34cb065a753a885a7ad34f51055aaf42 100644
+--- a/drivers/media/platform/qcom/iris/iris_power.c
++++ b/drivers/media/platform/qcom/iris/iris_power.c
+@@ -100,7 +100,7 @@ static int iris_set_clocks(struct iris_inst *inst)
+ 	return ret;
+ }
+ 
+-static int iris_scale_votes(struct iris_inst *inst)
++int iris_scale_votes(struct iris_inst *inst)
+ {
+ 	const struct vpu_ops *vpu_ops = inst->core->iris_platform_data->vpu_ops;
+ 	struct v4l2_m2m_ctx *m2m_ctx = inst->m2m_ctx;
+@@ -109,6 +109,8 @@ static int iris_scale_votes(struct iris_inst *inst)
+ 	size_t data_size = 0;
+ 	int ret;
+ 
++	lockdep_assert_held(&inst->core->lock);
++
+ 	v4l2_m2m_for_each_src_buf_safe(m2m_ctx, buffer, n) {
+ 		buf = to_iris_buffer(&buffer->vb);
+ 		data_size = max(data_size, buf->data_size);
+diff --git a/drivers/media/platform/qcom/iris/iris_power.h b/drivers/media/platform/qcom/iris/iris_power.h
+index 88f9458144969b3171db7d3a83f5c48cb00ac257..0e59ce7652ec79a09bf697e284409ad1e52efb7f 100644
+--- a/drivers/media/platform/qcom/iris/iris_power.h
++++ b/drivers/media/platform/qcom/iris/iris_power.h
+@@ -8,6 +8,7 @@
+ 
+ struct iris_inst;
+ 
++int iris_scale_votes(struct iris_inst *inst);
+ int iris_scale_power(struct iris_inst *inst);
+ void iris_release_power(struct iris_inst *inst);
+ 
+diff --git a/drivers/media/platform/qcom/iris/iris_resources.c b/drivers/media/platform/qcom/iris/iris_resources.c
+index 42e3981f21e4c8708247ce7731851c9d674ef53d..cb0f459e8a68959e892f8b4b31081224b3bf0c21 100644
+--- a/drivers/media/platform/qcom/iris/iris_resources.c
++++ b/drivers/media/platform/qcom/iris/iris_resources.c
+@@ -38,13 +38,16 @@ int iris_set_icc_bw(struct iris_core *core, unsigned long icc_bw)
+ 	if (prev && abs(bw - prev) < BW_THRESHOLD)
+ 		return 0;
+ 
+-	/* Rebuild the fixed configuration vote as well as the DDR vote.
+-	 * Keep the last successful values until every path has accepted it.
++	/* A nonzero previous vote means all fixed paths are still set.
++	 * Power-off and failed updates invalidate it for a full replay.
+ 	 */
+ 	for (i = 0; i < core->icc_count; i++) {
+ 		u32 avg = i == mem ? bw : tbl[i].bw_min_kbps;
+ 		u32 peak = i == mem ? bw * pdata->icc_ib_multiplier : 0;
+ 
++		if (prev && i != mem)
++			continue;
++
+ 		ret = icc_set_bw(paths[i].path, avg, peak);
+ 		if (ret)
+ 			goto rollback;
+@@ -61,7 +64,8 @@ int iris_set_icc_bw(struct iris_core *core, unsigned long icc_bw)
+ rollback:
+ 	/* Never allow a failed transaction to satisfy the threshold check. */
+ 	core->power.icc_bw = 0;
+-	while (--i >= 0) {
++	/* Only a full replay can have earlier paths to roll back. */
++	while (!prev && --i >= 0) {
+ 		if (icc_set_bw(paths[i].path, paths[i].avg_bw, paths[i].peak_bw))
+ 			dev_err(core->dev, "failed to restore %s vote\n", paths[i].name);
+ 	}
+diff --git a/drivers/media/platform/qcom/iris/iris_utils.h b/drivers/media/platform/qcom/iris/iris_utils.h
+index 5bd555d094c32c9814951d567fb9f871dbb8facb..3a9b938c4f1d28733d6e01ddd9cc3b88f41c9148 100644
+--- a/drivers/media/platform/qcom/iris/iris_utils.h
++++ b/drivers/media/platform/qcom/iris/iris_utils.h
+@@ -25,7 +25,6 @@ struct iris_hfi_frame_info {
+ 
+ struct iris_ts_metadata {
+ 	u64 ts_ns;
+-	u64 ts_us;
+ 	u32 flags;
+ 	struct v4l2_timecode tc;
+ };
+diff --git a/drivers/media/platform/qcom/iris/iris_vdec.c b/drivers/media/platform/qcom/iris/iris_vdec.c
+index 5fb134b5c4eee91cf93c0f9e6e33ab2e79ecfc3e..aea547918cefdc54d4ca05533d981219443cfa0f 100644
+--- a/drivers/media/platform/qcom/iris/iris_vdec.c
++++ b/drivers/media/platform/qcom/iris/iris_vdec.c
+@@ -12,7 +12,6 @@
+ #include "iris_common.h"
+ #include "iris_ctrls.h"
+ #include "iris_instance.h"
+-#include "iris_power.h"
+ #include "iris_vdec.h"
+ #include "iris_vpu_buffer.h"
+ 
+@@ -458,10 +457,6 @@ int iris_vdec_qbuf(struct iris_inst *inst, struct vb2_v4l2_buffer *vbuf)
+ 	if (buf->type == BUF_INPUT)
+ 		iris_vdec_update_fps(inst);
+ 
+-	ret = iris_scale_power(inst);
+-	if (ret)
+-		return ret;
+-
+ 	return iris_queue_buffer(inst, buf);
+ }
+ 
+diff --git a/drivers/media/platform/qcom/iris/iris_venc.c b/drivers/media/platform/qcom/iris/iris_venc.c
+index d4c47710dc297d514d0acf6cfbadf15a4fe346a2..ddb90505a9a399dc2b0c863db49ebcdce4ab1cbc 100644
+--- a/drivers/media/platform/qcom/iris/iris_venc.c
++++ b/drivers/media/platform/qcom/iris/iris_venc.c
+@@ -528,10 +528,6 @@ int iris_venc_qbuf(struct iris_inst *inst, struct vb2_v4l2_buffer *vbuf)
+ 		return 0;
+ 	}
+ 
+-	ret = iris_scale_power(inst);
+-	if (ret)
+-		return ret;
+-
+ 	return iris_queue_buffer(inst, buf);
+ }
+ 
+diff --git a/drivers/media/platform/qcom/iris/iris_vpu4x.c b/drivers/media/platform/qcom/iris/iris_vpu4x.c
+index 33a57b699505bd313ff86931a14d128e9aaec3f7..8aba7face6a1214a46d9c95e9589feb7c775e730 100644
+--- a/drivers/media/platform/qcom/iris/iris_vpu4x.c
++++ b/drivers/media/platform/qcom/iris/iris_vpu4x.c
+@@ -295,7 +295,7 @@ static int iris_vpu4x_stop(struct iris_core *core, bool force)
+ 		writel(0, base + WRAPPER_CORE_CLOCK_CONFIG);
+ 	if (live) {
+ 		ret = readl_poll_timeout(base + VCODEC_SS_IDLE_STATUSN, val,
+-					 val & VPU_IDLE_BITS, 2000, 20000);
++					 (val & VPU_IDLE_BITS) == VPU_IDLE_BITS, 2000, 20000);
+ 		if (ret && !force)
+ 			goto restore;
+ 	}
+diff --git a/drivers/media/platform/qcom/iris/iris_vpu_common.c b/drivers/media/platform/qcom/iris/iris_vpu_common.c
+index d0c9cc04018c127302440cdef09de1475b9a2025..068f76df65ccc2db3ca0908a077cca524ce72033 100644
+--- a/drivers/media/platform/qcom/iris/iris_vpu_common.c
++++ b/drivers/media/platform/qcom/iris/iris_vpu_common.c
+@@ -20,6 +20,8 @@
+ 
+ #define CTRL_INIT_IDLE_MSG_BMSK			0x40000000
+ #define CTRL_ERROR_STATUS__M			0xfe
++#define CTRL_VPU4X_INIT_DONE			BIT(0)
++#define CTRL_VPU4X_INIT_ERROR			GENMASK(3, 1)
+ #define CTRL_STATUS_PC_READY			0x100
+ 
+ #define QTBL_INFO				(CPU_CS_BASE_OFFS + 0x50)
+@@ -73,6 +75,7 @@ static void iris_vpu_setup_ucregion_memory_map(struct iris_core *core)
+ 
+ int iris_vpu_boot_firmware(struct iris_core *core)
+ {
++	bool vpu4x = core->iris_platform_data->vpu_ops == &iris_vpu4x_ops;
+ 	u32 ctrl_init = BIT(0), ctrl_status = 0, count = 0, max_tries = 1000;
+ 
+ 	iris_vpu_setup_ucregion_memory_map(core);
+@@ -82,7 +85,17 @@ int iris_vpu_boot_firmware(struct iris_core *core)
+ 
+ 	while (!ctrl_status && count < max_tries) {
+ 		ctrl_status = readl(core->reg_base + CTRL_STATUS);
+-		if ((ctrl_status & CTRL_ERROR_STATUS__M) == 0x4) {
++		if (vpu4x) {
++			if (ctrl_status & CTRL_VPU4X_INIT_ERROR) {
++				dev_err(core->dev, "firmware boot failed: %#x\n", ctrl_status);
++				return -EINVAL;
++			}
++
++			/* Idle and power-collapse status do not acknowledge INIT. */
++			ctrl_status &= CTRL_VPU4X_INIT_DONE;
++			if (ctrl_status)
++				break;
++		} else if ((ctrl_status & CTRL_ERROR_STATUS__M) == 0x4) {
+ 			dev_err(core->dev, "invalid setting for uc_region\n");
+ 			return -EINVAL;
+ 		}
+diff --git a/drivers/video/backlight/ylp-syr73758.c b/drivers/video/backlight/ylp-syr73758.c
+index c0b1e8a955ec5e0d5231d0a8f0d1611765c01669..65a2ba88691ce072e2d5ac2779fcc546fea2bb4d 100644
+--- a/drivers/video/backlight/ylp-syr73758.c
++++ b/drivers/video/backlight/ylp-syr73758.c
+@@ -78,8 +78,10 @@ static int ylp_reconcile(struct ylp_bl *pair)
+ 		return ret;
+ 	if (ret == max(pair->pending, YLP_MIN)) {
+ 		pair->committed = ret;
+-		if (!pair->pending_scale)
++		if (!pair->pending_scale) {
+ 			pair->requested = pair->pending;
++			ylp_cabl_changed();
++		}
+ 		pair->scale = pair->pending_scale ?: 1024;
+ 	} else if (ret != pair->committed) {
+ 		return -EIO;
+@@ -287,7 +289,11 @@ int ylp_bl_cabl(struct backlight_device *bd, struct ylp_level *level, u32 scale)
+ 	struct ylp_bl *pair;
+ 	int ret;
+ 
+-	if (!bd || bd->ops != &ylp_ops)
++	if (!bd)
++		return -ENODEV;
++	/* Serialize reconciliation with sysfs requests and panel blanking. */
++	guard(mutex)(&bd->ops_lock);
++	if (bd->ops != &ylp_ops)
+ 		return -ENODEV;
+ 	pair = bl_get_data(bd);
+ 	guard(mutex)(&pair->lock);
+@@ -295,6 +301,7 @@ int ylp_bl_cabl(struct backlight_device *bd, struct ylp_level *level, u32 scale)
+ 		ret = ylp_reconcile(pair);
+ 		if (ret)
+ 			return ret;
++		bd->props.brightness = pair->requested;
+ 	}
+ 	if (pair->off || backlight_is_blank(bd))
+ 		return -EAGAIN;
+diff --git a/sound/soc/qcom/qdsp6/q6apm-dai.c b/sound/soc/qcom/qdsp6/q6apm-dai.c
+index db6d4280b77d109773ef6a01372d043381ed1e97..b066cf8a072962356e1acf00101e957750fd51a0 100644
+--- a/sound/soc/qcom/qdsp6/q6apm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6apm-dai.c
+@@ -347,8 +347,18 @@ static void event_handler(uint32_t opcode, uint32_t token, void *payload, void *
+ 	case APM_CLIENT_EVENT_YLP_MM3_READ_ERROR:
+ 	case APM_CLIENT_EVENT_YLP_MM3_READ_DONE: {
+ 		const struct ylp_mm3_rd_done *done = payload;
++		bool full;
+ 
+-		q6apm_period_queue(prtd, token, done && done->size == prtd->pcm_count);
++		/* STOP disarms the PCM before the DSP returns outstanding READs. */
++		if (!prtd->pcm_triggered)
++			break;
++
++		full = done && done->size == prtd->pcm_count;
++		if (done && !full)
++			dev_err(prtd->graph->dev,
++				"MIC8 short READ while active: slot=%u size=%u expected=%u\n",
++				token, done->size, prtd->pcm_count);
++		q6apm_period_queue(prtd, token, full);
+ 		break;
+ 	}
+ 	case APM_CLIENT_EVENT_DATA_READ_DONE: {
+diff --git a/sound/soc/qcom/qdsp6/q6apm.c b/sound/soc/qcom/qdsp6/q6apm.c
+index 3339ffc4a11cef31ba3621f39100c68b863c65ab..29c95e6c64b44ab29c48833ace6fd3f217b927c7 100644
+--- a/sound/soc/qcom/qdsp6/q6apm.c
++++ b/sound/soc/qcom/qdsp6/q6apm.c
+@@ -1081,14 +1081,16 @@ static void ylp_mm3_read_done(struct q6apm_graph *graph, const struct gpr_resp_p
+ 	if (done->status || !handle || done->handle != handle ||
+ 	    done->addr_lsw != lower_32_bits(buf->phys) ||
+ 	    done->addr_msw != upper_32_bits(buf->phys) ||
+-	    !buf->size || done->size != buf->size) {
++	    !buf->size || done->size > buf->size) {
+ 		dev_err(graph->dev, "MIC8 RD reject token=%u status=%u map=%d address=%d size=%u expected=%u\n",
+ 			token, done->status, handle && done->handle == handle,
+ 			done->addr_lsw == lower_32_bits(buf->phys) &&
+ 			done->addr_msw == upper_32_bits(buf->phys), done->size, buf->size);
+ 		goto failed;
+ 	}
+-	/* The MM3 callback queues work without acquiring the PCM lock. */
++	/* Graph stop can return a partially filled or empty READ. The
++	 * PCM callback checks period length under this same graph lock.
++	 */
+ 	if (graph->cb)
+ 		graph->cb(APM_CLIENT_EVENT_YLP_MM3_READ_DONE, slot, data->payload, graph->priv);
+ 	return;

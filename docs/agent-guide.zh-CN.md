@@ -2,7 +2,7 @@
 
 [English](agent-guide.md) · [项目导览](zh-CN.md) · [完整构建依赖](full-build.zh-CN.md) · [硬件验收](hardware.md)
 
-本页供接手本项目的编程 Agent 和开发者使用。目标是从公开源码独立复现可构建部分、识别日用系统所需的本地输入，并准确交付配对产物，而非猜测安装方法。当前公开版本是 **v0.1.1 源码发布版**，面向 HONOR MagicPad 3 Pro **YLP-W00 VB / SM8850P / ARM64**，Linux 基线为 v7.4。
+本页供接手本项目的编程 Agent 和开发者使用。目标是从公开源码独立复现可构建部分、识别日用系统所需的本地输入，并准确交付配对产物，而非猜测安装方法。当前公开版本是 **v0.1.2 源码发布版**，面向 HONOR MagicPad 3 Pro **YLP-W00 VB / SM8850P / ARM64**，Linux 基线为 v7.4。
 
 > 首次安装工具不公开。公开仓不提供可直接刷入的镜像。首次迁移会清除原 userdata，可能无法启动；用户必须自行备份、准备恢复路径并承担风险。不要在没有设备所有者明确授权的情况下操作真实分区。离线构建成功、QEMU 启动或历史同型号实测均不构成当前设备的实机验收。
 
@@ -45,11 +45,11 @@ Linux A/B 只是内核卷选择，不等于 Android 固件活动槽。BM01 读�
 ```sh
 git clone https://github.com/ydog0654/honor-ylp-linux.git
 cd honor-ylp-linux
-git switch --detach v0.1.1
+git switch --detach v0.1.2
 git rev-parse HEAD
 ```
 
-本页属于当前 main 的导航文档，标签未必含本页；后续构建须以选定版本中的固定配置和实际入口为准。核对 [kernel/upstream](../kernel/upstream)、[kernel/series](../kernel/series)、[kernel/files.sha256](../kernel/files.sha256)，以及独立的 [U-Boot 上游和补丁](../u-boot/README.md)；不要自行替换为 upstream master。用同次构建生成的配置、模块和板树。
+记录发布标签和对应提交。后续构建须以选定版本中的固定配置和实际入口为准。核对 [kernel/upstream](../kernel/upstream)、[kernel/series](../kernel/series)、[kernel/files.sha256](../kernel/files.sha256)，以及独立的 [U-Boot 上游和补丁](../u-boot/README.md)；不要自行替换为 upstream master。用同次构建生成的配置、模块和板树。
 
 ## 4. 执行顺序与已有入口
 
@@ -85,7 +85,7 @@ git rev-parse HEAD
 - 四文件 SHA-256、完整 ext4 文件摘要、格式与容量检查、离线只读回读结果；可选菜单清单不得当成验证机制。
 - 对已安装系统，保留当前运行系统代、卷引用的旧系统代和至少一份已验回退件。不要自动清理仍被引用的 Nix Store 路径。
 
-以源码配对、普通文件回读和有针对性的测试作为离线验收。实机验收另行记录设备身份、启动方式、显示、触控、存储、音视频、无线、USB、睡眠恢复等实际测试条件。DP Alt Mode、USB 10 Gbps、Linux B 与 B2 救援启动仍缺实机确认；闪光灯保持禁用。以[硬件状态](hardware.md)和目标版本实际回执为准。
+以源码配对、普通文件回读和有针对性的测试作为离线验收。实机验收另行记录设备身份、启动方式、显示、触控、存储、音视频、无线、USB、睡眠恢复等实际测试条件。已实测手动选择 Linux B 和返回 A。DP Alt Mode、USB 10 Gbps 与 B2 救援启动仍缺实机确认。闪光灯保持禁用。以[硬件状态](hardware.md)和目标版本实际回执为准。
 
 ## 7. 给用户的最终回执
 

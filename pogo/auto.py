@@ -27,23 +27,31 @@ def sensor(kind):
                   if p.read_text().strip() == 'ylp-qsh-'+kind)
 
 
-def display():
+def panel_files():
     panel = SYS/'class/backlight/ylp-panel'
     dsi = unique((SYS/'class/drm').glob('card[0-9]*-DSI-1'))
-    return ((dsi/'enabled').read_text().strip() == 'enabled'
-            and (dsi/'dpms').read_text().strip() == 'On'
-            and int((panel/'bl_power').read_text()) == 0)
+    return dsi/'enabled', dsi/'dpms', panel/'bl_power'
 
 
-def snapshot(path, watch):
-    if watch is None:
-        return path.read_text()
-    watch.seek(0)
-    return watch.read()
+def snapshot(source, watch=None):
+    if watch is not None:
+        watch.seek(0)
+        return watch.read()
+    if isinstance(source, int):
+        # All six sysfs attributes fit in one page. Offset zero invokes
+        # show() again, including after an ENODATA during sensor resume.
+        return os.pread(source, 4096, 0).decode('ascii')
+    return source.read_text()
 
 
-def read_counts(watch=None):
-    text = snapshot(PORT/'counts', watch)
+def display(files=None):
+    enabled, dpms, power = files or panel_files()
+    return (snapshot(enabled).strip() == 'enabled'
+            and snapshot(dpms).strip() == 'On' and int(snapshot(power)) == 0)
+
+
+def read_counts(watch=None, *, fd=None):
+    text = snapshot(PORT/'counts' if fd is None else fd, watch)
     c = {k: int(v) for k, v in (pair.split('=') for pair in text.split())}
     if c['fault'] or c['level'] not in (0, 1):
         raise OSError('relay fault')
@@ -88,7 +96,7 @@ def mask(path, watch=None):
 
 def read_accel(path):
     try:
-        return path.read_text()
+        return snapshot(path)
     except OSError as exc:
         if exc.errno != errno.ENODATA:
             raise
@@ -96,8 +104,9 @@ def read_accel(path):
 
 
 class Inputs:
-    def __init__(self, hall, accel):
+    def __init__(self, hall, accel, panel=None):
         self.hall, self.accel = hall, accel
+        self.panel = panel
         self.cover = self.high = self.live_high = None
         self.next = 0
 
@@ -136,7 +145,7 @@ class Inputs:
             self.high = None
         if s.connected and stamp >= self.next:
             self.next = stamp + 20
-            on = display()
+            on = display(self.panel)
             hall = mask(self.hall)
             if s.interactive != on:
                 print('YLP_POGO DISPLAY', int(on), flush=True)
@@ -155,11 +164,11 @@ def confirm_event(name):
         raise OSError('short '+name)
 
 
-def attachment(inputs, relay, uhid):
+def attachment(inputs, relay, uhid, counts_fd):
     def metadata():
         return dict(epoch_ms=time.time_ns()//1000000,
                     zone_minutes=time.localtime().tm_gmtoff//60,
-                    interactive=display(), visible=False)
+                    interactive=display(inputs.panel), visible=False)
 
     results = []
     def notify(target, value):
@@ -187,7 +196,7 @@ def attachment(inputs, relay, uhid):
         s = controller.endpoint.session
         reported = set()
         while True:
-            counts = read_counts()
+            counts = read_counts(fd=counts_fd)
             if not inputs.update(s, counts, now()):
                 break
             controller.step(inputs.poll_timeout(s, counts))
@@ -253,15 +262,20 @@ def run(resume=False):
     print('YLP_POGO READY', flush=True)
     while True:
         c = wait_request(hall)
-        if display():
-            read_accel(accel)
         with ExitStack() as stack:
-            def acquire(path):
-                fd = os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+            def acquire(path, flags=os.O_RDONLY):
+                fd = os.open(path, flags | os.O_CLOEXEC)
                 stack.callback(os.close, fd)
                 return fd
-            uhid = acquire('/dev/uhid')
-            relay = acquire('/dev/ylp-pogo-uart')
+
+            # Pin the providers for this attachment only. Keep wait_request's
+            # POLLPRI descriptors and its debounce snapshot independent.
+            inputs = Inputs(acquire(hall), acquire(accel), tuple(map(acquire, panel_files())))
+            counts_fd = acquire(PORT/'counts')
+            if display(inputs.panel):
+                read_accel(inputs.accel)
+            uhid = acquire('/dev/uhid', os.O_RDWR | os.O_NONBLOCK)
+            relay = acquire('/dev/ylp-pogo-uart', os.O_RDWR | os.O_NONBLOCK)
             if (PORT/'confirm').write_text('connect\n') != 8:
                 raise OSError('short connect')
             if c.get('late'):
@@ -269,7 +283,7 @@ def run(resume=False):
             mode = 'RECHECK' if c['recheck'] else 'INITIAL'
             print('YLP_POGO', mode if c['startup'] else 'INSERT', flush=True)
             try:
-                reason = attachment(Inputs(hall, accel), relay, uhid)
+                reason = attachment(inputs, relay, uhid, counts_fd)
                 if reason:
                     confirm_event(reason)
                     print('YLP_POGO RELEASE', reason, flush=True)

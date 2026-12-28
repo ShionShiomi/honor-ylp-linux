@@ -65,8 +65,8 @@ also confirmed menu entry, navigation and Power selection. The Android A
 success flag remained set and GPT data stayed unchanged. BM01 does not set
 this flag. Earlier Fastboot writes to `boot_a` cleared it on this board.
 The tested return to Fastboot came from Linux. The menu's Fastboot and power
-actions, local shell, Linux B boot and B2 rescue boot have only offline
-coverage. The public ELF has no separate tablet boot test.
+actions, local shell and B2 rescue boot have only offline coverage.
+Later [B trials](hardware.md#v012) covered manual selection of Linux B and return to A. The public ELF has no separate tablet boot test.
 
 <a id="boot-success-after-switching-root"></a>
 

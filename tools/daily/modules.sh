@@ -26,7 +26,8 @@ while read -r hash name; do
     cp "$work/seed/pcm/$name" "$ext/board/"
 done < "$pcm/base.sha256"
 cp "$pcm/sleep.h" "$ext/board/"
-for part in recovery connect stop preflight counters owner temperature cancel-start sleep bulk-copy; do
+for part in recovery connect stop preflight counters owner temperature cancel-start sleep bulk-copy \
+            packets drain-rendered scan-copy monitor; do
     patch --batch --forward --fuzz=0 -d "$ext/board" -p1 < "$pcm/$part.patch"
 done
 (cd "$ext/board" && sha256sum --strict --quiet -c "$pcm/result.sha256")

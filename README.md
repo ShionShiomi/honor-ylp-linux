@@ -1,6 +1,6 @@
 # Mainline Linux on HONOR MagicPad 3 Pro
 
-**YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · [v0.1.1 source release](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.1)**
+**YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · [v0.1.2 source release](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.2)**
 
 [中文导览](docs/zh-CN.md) · [Getting started](docs/getting-started.md) · [Agent guide](docs/agent-guide.md) · [Hardware status](docs/hardware.md) · [Build](docs/build.md) · [Full-system input checklist](docs/full-build.md) · [Boot layout](docs/boot-layout.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
@@ -24,12 +24,30 @@ update guide](docs/tablet-build.md) or [中文平板构建说明](docs/tablet-bu
 The default preview uses the same pinned tools and Kbuild targets on
 AArch64 and x86-64 Linux.
 
+## Changes in v0.1.2
+
+On the integrated YLP-W00, WCN7861 now **disconnects Wi-Fi and keeps the
+firmware running across s2idle** when the device accepts PDEV suspend.
+The host waits for the firmware acknowledgement and MHI M3, keeps PCIe
+in D0 with native L1 substates available, and lets Wi-Fi reconnect on wake.
+This path does not request PCIe L2.
+
+The [tablet trial](docs/hardware.md#v012) confirmed PDEV, M3 and resume
+in the same firmware generation with no L2 timeout in that cycle. Long-term
+sleep power and actual PCIe L1.2 residency remain unmeasured. WoW is optional
+and residency diagnostics are off by default. With WoW triggers cleared,
+`ath12k.pdev_sleep=N` selects [full shutdown and reload](docs/integration.md#wcn7861-sleep).
+
+The [new patches](docs/sources.md#v012) also cover storage and power
+transitions, USB-C, display and video queues, audio and input devices.
+The release contains source only. The base preview leaves PCIe0 disabled.
+
 ## Changes in v0.1.1
 
 The [Droidloom Codec2 patch series](nixos/media/droidloom/) fixes a Surface
 buffer stall during hardware playback. The source release includes the
 finite-pool regression tests. The Android runtime and build inputs remain
-external. The kernel and boot components are unchanged.
+external. That release kept the v0.1.0 kernel and boot components.
 
 The [internal speaker volume curve](nixos/media/speaker/) gives finer
 control at low levels. Digital gain at 20% is 8.72 dB lower. The upper
@@ -70,7 +88,7 @@ The following results span several builds on the same YLP-W00 VB.
   Iris for H.264 in mpv and Firefox. See the [optional FFmpeg and player
   recipes](nixos/media/iris/). A separate Droidloom test confirmed HEVC
   Surface import after an episode change. Apps can still use software decoding.
-- PCIe link shutdown timed out during suspend. The owner reported no further
+- The earlier full shutdown path reported a PCIe L2 timeout. The owner reported no further
   early wakes after reverting the diagnostic build.
 
 **[DisplayPort Alt Mode](docs/hardware.md#displayport-alt-mode) is implemented

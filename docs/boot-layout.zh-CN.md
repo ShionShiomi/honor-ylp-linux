@@ -38,7 +38,7 @@ BM01 在 3200 × 2136 屏幕上显示黑底 YLP 标志，识别存储后倒计�
 
 Fastboot、Rescue、Reboot 和 Power off 都要再次按电源键确认，音量键可取消。卷缺失或文件加载失败时，菜单选中另一个 Linux 选项，可手选该卷、Rescue 或 Fastboot。BM01 不自动重试或计数回滚。GPT 数据异常、UFS 传输故障锁存或资源释放失败时，引导器可能停止。应保留硬件长按复位和手动进入 A 槽 bootloader Fastboot 的路径。
 
-**实机范围。** 默认 A 已进入 NixOS 桌面并通过 SSH 回读。机主另行确认菜单唤出、选项移动和电源键确认正常。Android A 槽成功位保持置位，GPT 数据不变。BM01 不写成功位。同板历史上通过 Fastboot 写入 `boot_a` 曾清除此位。本轮实测的 Fastboot 返回由 Linux 发起。菜单里的 Fastboot 和电源动作、本机 Shell、Linux B 启动与 B2 救援启动仅有离线验证。公开 ELF 未单独上机试启。
+**实机范围。** 默认 A 已进入 NixOS 桌面并通过 SSH 回读。机主另行确认菜单唤出、选项移动和电源键确认正常。Android A 槽成功位保持置位，GPT 数据不变。BM01 不写成功位。同板历史上通过 Fastboot 写入 `boot_a` 曾清除此位。本轮实测的 Fastboot 返回由 Linux 发起。菜单里的 Fastboot 和电源动作、本机 Shell 和 B2 救援启动仅有离线验证。后续[平板实测](hardware.md#v012)已覆盖手动选择 Linux B 及返回 A。公开 ELF 未单独上机试启。
 
 <a id="切根后的启动确认"></a>
 

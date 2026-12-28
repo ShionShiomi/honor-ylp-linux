@@ -43,6 +43,34 @@ protection checks. The public example does not arm speakers. On capture
 shutdown the kernel keeps DMA mappings while the DSP may still own them.
 After confirmed shutdown it can release the retained resources.
 
+## WCN7861 sleep
+
+With the integrated radio tree, YLP-W00 defaults to disconnected PDEV
+sleep in s2idle. Keep Wi-Fi enabled and leave WoW triggers empty.
+mac80211 stops the radio and removes virtual interfaces. Only after TX
+drains and the link and wake prerequisites pass does ath12k request target
+suspend. A positive HTC reply permits MHI M3. With the link healthy the
+root port stays up, without PME Turn Off or PERST. On wake, the host checks
+M0, restores the command path and waits for a matching PDEV resume event
+before re-enabling data interrupts. Userspace can reconnect normally.
+
+| Selection | Behavior |
+| --- | --- |
+| No WoW triggers, `ath12k.pdev_sleep=Y` (default) | Try disconnected PDEV sleep. A clean refusal or missing prerequisites select the existing full stop. An unconfirmed transition remains an error. |
+| No WoW triggers, `ath12k.pdev_sleep=N` | Full shutdown and firmware reload. The original L2 timeout can still occur. |
+| Explicit WoW disconnect trigger | Request connection retention and wake on loss of association. Optional and firmware-dependent. A rejected WoW request never switches to PDEV. |
+
+The live switch is `/sys/module/ath12k/parameters/pdev_sleep`. Use the
+module parameter or the live switch before suspend. An existing WoW
+configuration takes precedence. `ylp_sleep.residency` defaults to off.
+Keeping the PCI function in D0 permits native ASPM. Neither D0 nor M3
+establishes that PCIe reached L1.2 or the SoC reached SS3.
+
+本板默认在无 WoW 请求时断联保链，唤醒后重新关联。全停回退需先确认没有
+WoW 触发器，再将 `/sys/module/ath12k/parameters/pdev_sleep` 设为 `N`，
+读回确认。设为 `Y` 可恢复默认。已配置的掉线唤醒请求单独处理，可能被固件
+拒绝。驻留采样默认关闭。见[同板实测边界](hardware.md#v012)。
+
 ## Native USB, RTC and UFS
 
 [Board sources](../board/) use the prefix `kaanapali-honor-ylp-w00`.

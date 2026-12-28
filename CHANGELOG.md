@@ -5,6 +5,20 @@
 This log tracks source releases. Dates use UTC+8. See the
 [hardware notes](docs/hardware.md) for the integrated tablet results.
 
+## v0.1.2 · 2026-12-28
+
+- Default to [disconnected WCN7861 PDEV sleep](docs/integration.md#wcn7861-sleep)
+  on YLP-W00. Keep full shutdown selectable, WoW opt-in and residency diagnostics off.
+- Preserve the PCIe link and firmware context after a verified target ACK and
+  MHI M3. Pair M0 with a matching PDEV resume event before data IRQs resume.
+  Carry RC0's 80 µs power-on timing into the daily tree.
+- Integrate the [driver fixes](docs/sources.md#v012) for resource ownership,
+  DMA, UFS, USB-C, display, video, capture and input. Keep speaker protection
+  and wait for rendered audio before completing a full-period PCM40 drain.
+- [Tablet evidence](docs/hardware.md#v012) confirms same-generation resume
+  with no L2 timeout in the tested cycle. Actual L1.2 residency, sustained
+  power and repeatability remain open. No boot layout or firmware update.
+
 ## v0.1.1 · 2026-12-27
 
 - Fix a Droidloom HEVC playback stall by deferring optional CAPTURE refills

@@ -1,0 +1,84 @@
+Subject: [PATCH] ASoC: ylp-pcm40: reserve separate scan and data requests before PA setup
+
+--- a/data38.h
++++ b/data38.h
+@@ -19,0 +20,2 @@
++	struct gpr_pkt *monitor;
++	struct gpr_pkt *write;
+--- a/wire.h
++++ b/wire.h
+@@ -128,0 +129,30 @@
++/* GLINK copies each request into its FIFO before trysend returns.
++ * Reserve one packet per producer, never the shared PCM data itself.
++ * The scan worker can run concurrently with the next WR submission.
++ */
++#define MONITOR_PAYLOAD (APM_MODULE_PARAM_DATA_SIZE + ALIGN(300, 8))
++
++static int alloc_packets38(void)
++{
++	struct gpr_pkt *p;
++
++	p = audioreach_alloc_cmd_pkt(MONITOR_PAYLOAD, APM_CMD_GET_CFG, 0,
++				     state.port->id, 1);
++	if (IS_ERR(p))
++		return PTR_ERR(p);
++	wr37.monitor = p;
++	p = audioreach_alloc_pkt(sizeof(struct apm_data_cmd_wr_sh_mem_ep_data_buffer_v2),
++				 DATA_CMD_WR_SH_MEM_EP_DATA_BUFFER_V2, 0,
++				 state.port->id, FE16);
++	if (IS_ERR(p))
++		return PTR_ERR(p);
++	wr37.write = p;
++	return 0;
++}
++
++static void free_packets38(void)
++{
++	kfree(wr37.write);
++	kfree(wr37.monitor);
++}
++
+@@ -134,0 +165 @@
++	bool monitor = dst == 1 && cmd == APM_CMD_GET_CFG && n == MONITOR_PAYLOAD;
+@@ -149,4 +180,9 @@
+-	p = raw ? audioreach_alloc_pkt(n, cmd, s->token, s->port->id, dst) :
+-		  audioreach_alloc_cmd_pkt(n, cmd, s->token, s->port->id, dst);
+-	if (IS_ERR(p))
+-		return PTR_ERR(p);
++	if (monitor) {
++		p = wr37.monitor;
++		p->hdr.token = s->token;
++	} else {
++		p = raw ? audioreach_alloc_pkt(n, cmd, s->token, s->port->id, dst) :
++			  audioreach_alloc_cmd_pkt(n, cmd, s->token, s->port->id, dst);
++		if (IS_ERR(p))
++			return PTR_ERR(p);
++	}
+@@ -171 +207,2 @@
+-	kfree(p);
++	if (!monitor)
++		kfree(p);
+--- a/submit38.h
++++ b/submit38.h
+@@ -48 +48 @@
+-	struct gpr_pkt *p;
++	struct gpr_pkt *p = wr37.write;
+@@ -62,4 +62 @@
+-	p = audioreach_alloc_pkt(sizeof(wr), DATA_CMD_WR_SH_MEM_EP_DATA_BUFFER_V2,
+-				BIT(31) | next_token(&write_seq), s->port->id, FE16);
+-	if (IS_ERR(p))
+-		return PTR_ERR(p);
++	p->hdr.token = BIT(31) | next_token(&write_seq);
+@@ -73 +69,0 @@
+-		kfree(p);
+@@ -104 +99,0 @@
+-	kfree(p);
+--- a/sequence.h
++++ b/sequence.h
+@@ -642,0 +643 @@
++	START_PHASE(alloc_packets38());
+--- a/pcm.h
++++ b/pcm.h
+@@ -359,0 +360,2 @@
++	/* serve36 joined scan_work, and callbacks use slot metadata only. */
++	free_packets38();

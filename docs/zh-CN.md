@@ -2,7 +2,7 @@
 
 [English](../README.md) · [快速开始](getting-started.md#中文快速开始) · [Agent 指南](agent-guide.zh-CN.md) · [硬件状态](hardware.md) · [启动链与分区](boot-layout.zh-CN.md) · [完整构建依赖](full-build.zh-CN.md) · [贡献指南](../CONTRIBUTING.md#中文) · [更新记录](../CHANGELOG.md)
 
-**YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · [v0.1.1 源码发布版](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.1)**
+**YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · [v0.1.2 源码发布版](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.2)**
 
 本项目为独立社区适配，并非荣耀官方项目。公开仓提供内核补丁、设备树、独立 U-Boot 移植、Pogo 键盘与触控板支持及最小 NixOS 第二阶段示例。
 
@@ -10,9 +10,17 @@
 
 [日用离线构建](local-build.md)提供内核、组合板树、配套模块、[第一阶段](../stage1/README.md)及四文件封装入口。请先核对[固件来源](firmware.md)和额外板级依赖。
 
+## v0.1.2 更新
+
+在 YLP-W00 集成系统上，WCN7861 默认采用**断联保链待机**。无 WoW 请求时，Wi-Fi 允许断开。固件确认 PDEV 挂起且 MHI 完成 M3 后，保留 PCIe D0 和原生 L1SS，唤醒后重新关联。此路径不主动请求 L2。
+
+[平板实测](hardware.md#v012)确认 PDEV、M3 和同一固件世代恢复，该轮没有 L2 超时。长时整机功耗及实际 L1.2 驻留仍待验证。WoW 需显式选择，驻留诊断默认关闭。清空 WoW 触发器后，可用 `ath12k.pdev_sleep=N` [回退到全停重载](integration.md#wcn7861-sleep)。
+
+[本版补丁](sources.md#v012)同时整合供电与互联、UFS、USB-C、显示与视频队列、音频和输入修复。仅发布源码。[本机构建](tablet-build.zh-CN.md)需区分基础预览与[日用组合](local-build.md)，后者还需同板的私有输入。
+
 ## v0.1.1 更新
 
-新增 [Droidloom Codec2 补丁及回归测试](../nixos/media/droidloom/)，修复硬解时 Surface 缓冲不足导致的输出超时。实机播放跨越一次换集，未再观察到原有单核空转。完整 Android 环境需自行提供。本版沿用原内核和引导组件。
+新增 [Droidloom Codec2 补丁及回归测试](../nixos/media/droidloom/)，修复硬解时 Surface 缓冲不足导致的输出超时。实机播放跨越一次换集，未再观察到原有单核空转。完整 Android 环境需自行提供。v0.1.1 沿用首版内核和引导组件。
 
 [内置扬声器音量曲线](../nixos/media/speaker/)降低前 20% 的增幅。音量从 6% 调到 12% 时，增益变化由 12.04 dB 缩小至 8.41 dB。20% 处的数字增益比旧版低 8.72 dB，50% 及以上保持不变。未调整外接音频设备。
 
@@ -34,7 +42,7 @@ cd "$HOME/honor-ylp-linux" && tools/preview.sh "$HOME/ylp-preview" full
 
 [同板实测](hardware.md#v010)覆盖 mpv 的 DRM PRIME 导入和 Firefox 的 H.264 硬解。Droidloom 换集后观察到一次前台 HEVC Surface 导入，首条视频仍可能软解。[可选播放组件](../nixos/media/iris/)保留软件回退。公开 Firefox 配方保留内置解码器，未包含实测环境的额外过滤器。
 
-早期审计卷拔线挂起约 255 秒后短按唤醒正常，缺少电量端点，无法据此估算待机功耗。机主确认回退后未再提前唤醒，历史唤醒源未定。PCIe L2 超时单独跟踪。DP、USB 10 Gbps 和 B/B2 启动待实机确认，闪光灯保持禁用。
+早期审计卷拔线挂起约 255 秒后短按唤醒正常，缺少电量端点，无法据此估算待机功耗。机主确认回退后未再提前唤醒，历史唤醒源未定。PCIe L2 超时单独跟踪。后续实测已覆盖手动启动 Linux B 及返回 A。DP、USB 10 Gbps 和 B2 救援启动待实机确认，闪光灯保持禁用。
 
 [GNOME 亮度模块](../nixos/desktop/brightness.nix)默认启用 Medium 内容自适应背光（CABL），可用 `services.ylp-cabl.enable = false;` 关闭。集成系统在 165 Hz、亮度请求 1052/4095 的静态桌面实测整机节电 0.350 W（7.65%），机主未发现画面异常。收益随内容和亮度变化。最小预览系统不加载该桌面模块。
 
