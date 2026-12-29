@@ -105,6 +105,7 @@ ylp/firmware/regulatory.db
 ylp/firmware/regulatory.db.p7s
 ylp/gcm.ko
 ylp/hci_uart.ko
+ylp/hidp.ko
 ylp/kpp.ko
 ylp/libarc4.ko
 ylp/mac80211.ko
