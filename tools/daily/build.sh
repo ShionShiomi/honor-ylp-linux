@@ -42,8 +42,8 @@ if image.count(Path("notes.bin").read_bytes()) != 1:
     sys.exit("Kernel notes mismatch")
 PY
 mapfile -t modules < <(sed 's/\.o$/.ko/' modules.order)
-test "${#modules[@]}" = 66
+test "${#modules[@]}" = 67
 sha256sum .config Module.symvers modules.order notes.bin arch/arm64/boot/Image \
     "$dt"-camera-joint-front.dtb "$dt"-dp.dtb "${modules[@]}" > SHA256SUMS
 sha256sum --strict --quiet -c SHA256SUMS
-echo "PASS ARM64 daily Image and 66 in-tree modules. Complete stage 1 separately."
+echo "PASS ARM64 daily Image and 67 in-tree modules. Complete stage 1 separately."
