@@ -1,6 +1,6 @@
 # 荣耀 MagicPad 3 Pro 主线 Linux 适配
 
-[English](../README.md) · [快速开始](getting-started.md#中文快速开始) · [Agent 指南](agent-guide.zh-CN.md) · [硬件状态](hardware.md) · [启动链与分区](boot-layout.zh-CN.md) · [完整构建依赖](full-build.zh-CN.md) · [贡献指南](../CONTRIBUTING.md#中文) · [更新记录](../CHANGELOG.md)
+[English](../README.md) · [快速开始](getting-started.md#中文快速开始) · [Agent 指南](agent-guide.zh-CN.md) · [项目计划书](plan.zh-CN.md) · [硬件状态](hardware.md) · [启动链与分区](boot-layout.zh-CN.md) · [完整构建依赖](full-build.zh-CN.md) · [贡献指南](../CONTRIBUTING.md#中文) · [更新记录](../CHANGELOG.md)
 
 **YLP-W00 VB · SM8850P · Linux v7.4 · ARM64 · [v0.1.2 源码发布版](https://github.com/ydog0654/honor-ylp-linux/releases/tag/v0.1.2)**
 
