@@ -51,8 +51,10 @@ in
       {
         assertion = config.services.displayManager.gdm.enable
           && config.services.desktopManager.gnome.enable
-          && config.services.displayManager.defaultSession == "gnome";
-        message = "The YLP-W00 preview needs the existing GDM login and GNOME as the fallback default.";
+          && lib.elem config.services.displayManager.defaultSession [
+            "gnome" "denial" "denial-touch"
+          ];
+        message = "The YLP-W00 preview needs the existing GDM login and GNOME installed; the default session must be gnome, denial, or denial-touch.";
       }
     ];
     xdg.portal = lib.mkIf tablet {
