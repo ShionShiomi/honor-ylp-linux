@@ -1,9 +1,11 @@
 #!/bin/sh
 # A read-only accessory for networkless QEMU validation. Not an OS image.
 set -eu
-{ [ "$#" = 3 ] || [ "$#" = 4 ]; } || exit 2
+[ "$#" -ge 3 ] && [ "$#" -le 5 ] || exit 2
 route=${4:-software-default}
-case "$route" in software-default|software-offscreen|software-single|software-locked) ;; *) exit 2;; esac
+case "$route" in software-default|software-offscreen|software-single|software-locked|software-softpipe) ;; *) exit 2;; esac
+backend=${5:-seatd}
+case "$backend" in seatd|logind) ;; *) exit 2;; esac
 top=$1
 kmods=$2
 out=$3
@@ -18,14 +20,24 @@ install -m0555 "$B/guest-bootstrap.sh" "$B/guest-session.sh" "$t/files/"
 install -m0444 "$B/guest-probe.py" "$B/render_stats.py" "$t/files/"
 printf '%s\n' "$top" > "$t/files/expected-toplevel"
 printf '%s\n' "$route" > "$t/files/render-route"
-python3 -IB - "$kmods" "$t/files/kmods" <<'PY'
+printf '%s\n' "$backend" > "$t/files/seat-backend"
+# These non-secret fixture selectors are read by the unprivileged PAM user.
+# Do not let the host's private umask silently turn them into root-only files.
+chmod 0444 "$t/files/expected-toplevel" "$t/files/render-route" "$t/files/seat-backend"
+python3 -IB - "$kmods" "$t/files/kmods" "$B" <<'PY'
 import hashlib,json,re,shutil,sys
 from pathlib import Path,PurePosixPath
-source,dest=(Path(v).resolve(strict=True) for v in sys.argv[1:])
+sys.path.insert(0,sys.argv[3])
+from prepare_official_modules import ROOT, SHA, SELECTION_SHA, selection_sha
+source,dest=(Path(v).resolve(strict=True) for v in sys.argv[1:3])
 manifest=source/"manifest.json"
 m=json.loads(manifest.read_text())
 assert m["kernel"]=="6.18.68" and m["generic_virtual_device_only"] is True
-assert m["official_iso_sha256"]=="773b45aabce9f6a5186c688a46f36cce1f402cad057921c179cadcaa8886139a"
+assert selection_sha(m["files"])==SELECTION_SHA
+if "nix_module_output" in m:
+    assert m["nix_module_output"]==ROOT.split("/")[0] and "official_iso_sha256" not in m
+else:
+    assert m["official_iso_sha256"]==SHA
 assert m["requested_module"]=="virtio_gpu" and len(m["files"])<32
 for name,sha in m["files"].items():
     p=PurePosixPath(name)

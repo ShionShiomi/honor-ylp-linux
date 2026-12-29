@@ -2,17 +2,29 @@
 import copy
 import json
 import unittest
+from unittest import mock
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 
-from prepare_official_modules import GPU, selected
-from verify_guest import BlankScanout, StdioMonitor, extract, ppm_metrics
-from render_stats import summarize
+from prepare_official_modules import GPU, INDEX, ROOT, run as prepare_modules, selected
+from verify_guest import BlankScanout, StdioMonitor, capture_frames, extract, ppm_metrics
+from render_stats import summarize, task_sample
 
 
 class RenderAudit(unittest.TestCase):
+    def test_private_task_counters_and_cpu_conversion(self):
+        def task(name,state):
+            return f"101 ({name}) {state} 0 0 0 0 0 0 0 0 0 0 25 5 0 0 0"
+        sample=task_sample([task('io.flutter.rast','R'), task('llvmpipe-0','S'),
+                            task('llvmpipe-1','R'),task('private )name','R'),'short'],100)
+        self.assertEqual(sample['raster'],{'threads':1,'running':1,'cpu_ms':300})
+        self.assertEqual(sample['llvmpipe'],{'threads':2,'running':1,'cpu_ms':600})
+        self.assertEqual(sample['other'],{'threads':1,'running':1,'cpu_ms':300})
+        self.assertNotIn('private',str(sample))
+
     def test_callback_tail(self):
         stats = summarize('SHIO_GL idle\n'*30 + 'SHIO_GL acquired tx=2\nSHIO_GL bound\n'
                           'SHIO_GL store\nSHIO_GL secret\nSHIO_GL present unknown\n')
@@ -83,6 +95,14 @@ class Proof(unittest.TestCase):
     def test_complete_proof(self):
         self.assertEqual(extract(protocol()),BASE)
 
+    def test_logind_proof_requires_no_supplementary_seat_access(self):
+        obj=dict(BASE,seat_backend="logind",extra_seat_group_only=False,no_supplementary_access=True)
+        self.assertEqual(extract(protocol(obj)),obj)
+        for bad in (dict(extra_seat_group_only=True),dict(no_supplementary_access=False),
+                    dict(seat_backend="seatd"),dict(seat_backend="unknown")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                extract(protocol(dict(obj,**bad)))
+
     def test_socket_or_exit_alone_never_passes(self):
         for txt in ("SHIO_M6_RETURN=0", "wayland-1 socket exists",
                     protocol().replace("SHIO_M6_CAPTURE=window\n","")):
@@ -124,6 +144,36 @@ class Screen(unittest.TestCase):
         self.assertGreaterEqual(m["quantized_colors"],5)
         self.assertEqual(m["lit_sample_percent"],100.0)
 
+    def capture(self, *, extended, first_lit, end=600):
+        black = ppm(self.w, self.h, bytes(self.w * self.h * 3))
+        now = 0
+        def advance(n):
+            nonlocal now
+            now += n
+        def dump(path):
+            path.write_bytes(self.frame if now >= first_lit else black)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("verify_guest.time") as clock:
+            clock.monotonic.side_effect = lambda: now
+            clock.sleep.side_effect = advance
+            return capture_frames(SimpleNamespace(poll=lambda: None), SimpleNamespace(dump=dump),
+                                  Path(tmp), (self.w, self.h), extended=extended, end=end)
+
+    def test_slow_first_raster_preserves_the_two_sample_threshold(self):
+        frames, observations = self.capture(extended=False, first_lit=29)
+        self.assertEqual(frames, [])
+        self.assertEqual([x["at"] for x in observations], list(range(0, 29, 4)))
+        frames, observations = self.capture(extended=True, first_lit=29)
+        self.assertEqual(len(frames), 2)
+        self.assertEqual([x["at"] for x in observations if x["nontrivial"]], [35, 42])
+        frames, observations = self.capture(extended=True, first_lit=210)
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(len(observations), 31)
+
+    def test_extended_capture_stops_at_the_overall_deadline(self):
+        frames, observations = self.capture(extended=True, first_lit=30, end=10)
+        self.assertEqual(frames, [])
+        self.assertEqual([x["at"] for x in observations], [0, 7])
+
     def test_black_uniform_or_truncated_are_not_graphics_proof(self):
         for f in (ppm(self.w,self.h,b"\0"*(self.w*self.h*3)),
                   ppm(self.w,self.h,b"\xff"*(self.w*self.h*3)),self.frame[:-5]):
@@ -150,6 +200,32 @@ class Screen(unittest.TestCase):
 
 
 class Modules(unittest.TestCase):
+    def test_reject_unpinned_local_modules_before_creating_output(self):
+        with tempfile.TemporaryDirectory() as temp:
+            args=SimpleNamespace(iso=None,store=Path(temp),out=Path(temp)/"out")
+            root=args.store/ROOT
+            (root/GPU).parent.mkdir(parents=True)
+            for path in [GPU,*INDEX]:
+                (root/path).write_bytes(b"not the pinned contents")
+            (root/"modules.dep").write_text(f"{GPU}:\n")
+            with self.assertRaisesRegex(ValueError, "digest"):
+                prepare_modules(args)
+            self.assertFalse(args.out.exists())
+            (root/GPU).unlink()
+            (root/GPU).symlink_to(root/"modules.dep")
+            with self.assertRaisesRegex(ValueError, "unexpected file"):
+                prepare_modules(args)
+            self.assertFalse(args.out.exists())
+
+    def test_module_output_does_not_follow_dangling_links(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out=Path(temp)/"output"
+            out.symlink_to("absent")
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                prepare_modules(SimpleNamespace(iso=None,store=Path(temp),out=out))
+            self.assertTrue(out.is_symlink())
+            self.assertFalse((out.parent/"absent").exists())
+
     def test_only_exact_gpu_dependencies(self):
         dep="kernel/drivers/gpu/drm/drm_shmem_helper.ko.xz"
         self.assertEqual(selected(f"{GPU}: {dep}\n{dep}:\nkernel/other.ko.xz:\n"),sorted([GPU,dep]))
@@ -164,6 +240,16 @@ class Modules(unittest.TestCase):
 
 
 class Fixture(unittest.TestCase):
+    def test_reject_unknown_renderer_or_seat(self):
+        script=Path(__file__).with_name('prepare-guest-fixture.sh')
+        top='/nix/store/'+'a'*32+'-nixos-system-ylp-w00-test'
+        with tempfile.TemporaryDirectory() as tmp:
+            out=Path(tmp)/'out'
+            for route,backend in [('unknown','logind'),('software-softpipe','other')]:
+                proc=subprocess.run(['sh',str(script),top,tmp,str(out),route,backend],capture_output=True)
+                self.assertEqual(proc.returncode,2)
+            self.assertFalse(out.exists())
+
     def test_existing_sidecar_is_never_replaced(self):
         script = Path(__file__).with_name('prepare-guest-fixture.sh')
         top = '/nix/store/' + 'a' * 32 + '-nixos-system-ylp-w00-test'

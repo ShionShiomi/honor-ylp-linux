@@ -137,8 +137,14 @@ def mcp(entry):
 def main():
     uid=os.getuid()
     gid=int((RUN/"seat-gid").read_text().strip())
+    backend=Path("/mnt/shio-m6/seat-backend").read_text().strip()
+    need(backend in {"seatd","logind"},"unknown seat backend")
+    groups=({gid},{UID,gid}) if backend=="seatd" else (set(),{UID})
     need(uid==os.geteuid()==UID and os.getgid()==os.getegid()==UID and
-         gid!=UID and set(os.getgroups()) in ({gid},{UID,gid}),"unexpected identity or supplemental access")
+         gid!=UID and set(os.getgroups()) in groups,"unexpected identity or supplemental access")
+    if backend=="logind":
+        need(os.environ.get("LIBSEAT_BACKEND")=="logind" and not Path("/run/seatd.sock").exists(),
+             "logind test used a seatd fallback")
     status=Path("/proc/self/status").read_text()
     fields=dict(line.split(":\t",1) for line in status.splitlines() if ":\t" in line)
     need(all(int(fields[c],16)==0 for c in ("CapEff","CapPrm","CapBnd","CapAmb","CapInh"))
@@ -161,6 +167,9 @@ def main():
     until=time.monotonic()+82
     last="no Wayland socket"
     while time.monotonic()<until and path is None:
+        if "SHIO_M6_LAUNCHER_PID" in os.environ:
+            need(Path("/proc",os.environ["SHIO_M6_LAUNCHER_PID"]).is_dir(),
+                 "Denial launcher exited before a Wayland handshake")
         for p in sorted(runtime.glob("wayland-*"))[:16]:
             if not re.fullmatch(r"wayland-[0-9]{1,4}",p.name):
                 continue
@@ -175,7 +184,8 @@ def main():
     need(path is not None,"Denial did not become live: "+last)
 
     route=Path("/mnt/shio-m6/render-route").read_text().strip()
-    need(route in {"software-default","software-offscreen","software-single","software-locked"},"unknown fixture renderer route")
+    need(route in {"software-default","software-offscreen","software-single","software-locked",
+                   "software-softpipe"},"unknown fixture renderer route")
     start=time.monotonic()
     summary,desktop,system=mcp(json.loads(Path("/etc/shio/mcp.json").read_text())["mcpServers"]["shio"])
     need(summary["os"]["id"]=="nixos" and summary["architecture"]=="aarch64" and
@@ -192,7 +202,9 @@ def main():
     need(second==first,"Wayland peer, UI generation or mode did not remain stable")
     elapsed=round(time.monotonic()-start,3)
     proof={"stage":"actual-patched-ext4-stage2","pid1":"systemd","uid":uid,
-           "cap_eff":"0","cap_prm":"0","cap_bnd":"0","no_new_privs":True,"extra_seat_group_only":True,
+           "cap_eff":"0","cap_prm":"0","cap_bnd":"0","no_new_privs":True,
+           "extra_seat_group_only":backend=="seatd","seat_backend":backend,
+           "no_supplementary_access":backend=="logind",
            "login_type":attrs["Type"],"active_seat":True,"same_compositor_peer":True,
            "wayland_globals":sorted(second[1]),"denial_active_outputs":1,
            "denial_ui_mode":"official_optimized","denial_ui_generation":second[2],

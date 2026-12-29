@@ -20,6 +20,12 @@ case ",$(findmnt -nr -o OPTIONS --target "$B")," in *,ro,*) ;; *) die "test disk
 [ "$(readlink -f /run/booted-system)" = "$(cat "$B/expected-toplevel")" ] || die "different Nix generation booted"
 [ "$(readlink -f /run/current-system)" = "$(readlink -f /run/booted-system)" ] || die "system not activated"
 [ "$(ls /sys/class/net)" = lo ] || die "guest networking is not isolated"
+runtime=165
+samples=4
+if grep -Fqw 'shio_m6.extended=1' /proc/cmdline; then
+    runtime=600
+    samples=18
+fi
 [ "$(cat /etc/shio/desktop)" = denial ] || die "module desktop config missing"
 [ -s /etc/shio/mcp.json ] || die "module MCP config missing"
 [ "$(systemctl show --property=LoadState --value sshd.service)" = not-found ] || die "SSH loaded"
@@ -45,6 +51,8 @@ printf 'SHIO_M6_STAGE=stage2-profile\n'
 # Load the normal, unmodified virtio driver shipped with this verified generic
 # test kernel, from the fixture only. The production stage 2 contains no kernel.
 (cd "$B" && sha256sum -c --quiet SHA256SUMS) || die "test sidecar not intact"
+backend=$(cat "$B/seat-backend")
+case "$backend" in seatd|logind) ;; *) die "unknown seat backend";; esac
 modprobe -d "$B/kmods" virtio_gpu || die "generic virtio GPU driver not available"
 # Do not wait on unrelated global udev work. Require the actual virtual
 # connector and devtmpfs nodes before the desktop is allowed to start.
@@ -64,13 +72,21 @@ done
 test -d /sys/module/virtio_gpu || die "virtio GPU module did not bind"
 [ -e /dev/tty1 ] || die "emulated console VT missing"
 systemctl start --no-block multi-user.target
-timeout 20s systemctl start seatd.service || die "installed seatd did not start"
+if [ "$backend" = seatd ]; then
+    timeout 20s systemctl start seatd.service || die "installed seatd did not start"
+else
+    [ "$(systemctl show --property=LoadState --value seatd.service)" = masked ] &&
+        [ ! -S /run/seatd.sock ] || die "must mask seatd for logind verification"
+fi
 for _ in $(seq 1 22); do
-    [ -S /run/seatd.sock ] && [ -r /run/opengl-driver/lib/gbm/dri_gbm.so ] && break
+    { [ "$backend" = logind ] || [ -S /run/seatd.sock ]; } &&
+        [ -r /run/opengl-driver/lib/gbm/dri_gbm.so ] && break
     sleep 1
 done
-[ -S /run/seatd.sock ] && [ "$(stat -c '%u:%g' /run/seatd.sock)" = "0:$gid" ] || die "seat socket is not owned by its dedicated group"
-case "$(stat -c '%a' /run/seatd.sock)" in 660|770) ;; *) die "seat socket gives broad access";; esac
+if [ "$backend" = seatd ]; then
+    [ -S /run/seatd.sock ] && [ "$(stat -c '%u:%g' /run/seatd.sock)" = "0:$gid" ] || die "seat socket is not owned by its dedicated group"
+    case "$(stat -c '%a' /run/seatd.sock)" in 660|770) ;; *) die "seat socket gives broad access";; esac
+fi
 [ -L /run/opengl-driver ] && [ -r /run/opengl-driver/lib/gbm/dri_gbm.so ] &&
     [ -r /run/opengl-driver/lib/dri/kms_swrast_dri.so ] || die "normal Nix graphics provider unavailable"
 printf 'SHIO_M6_GRAPHICS=virtio-and-declarative-mesa\n'
@@ -81,12 +97,17 @@ install -d -m0755 "$R"
 cat >"$R/users.conf" <<'CONF'
 g shio-m6 15008 -
 u shio-m6 15008:15008 "Disposable graphical acceptance" /run/shio-m6/home /bin/sh
-m shio-m6 shio-denial-seat
 CONF
+if [ "$backend" = seatd ]; then
+    printf '%s\n' 'm shio-m6 shio-denial-seat' >> "$R/users.conf"
+fi
 systemd-sysusers "$R/users.conf" || die "fixture user setup failed"
 [ "$(id -u "$U")" = "$uid" ] && [ "$(id -g "$U")" = "$uid" ] || die "wrong fixture identity"
 groups=$(id -Gn "$U")
-case "$groups" in "shio-m6 shio-denial-seat"|"shio-denial-seat shio-m6") ;; *) die "unexpected group membership";; esac
+case "$backend:$groups" in
+    "seatd:shio-m6 shio-denial-seat"|"seatd:shio-denial-seat shio-m6"|"logind:shio-m6") ;;
+    *) die "unexpected group membership";;
+esac
 awk -F: '$1=="shio-m6" && $2 ~ /^[!*]/ { found=1 } END {exit(!found)}' /etc/shadow || die "fixture account is not locked"
 install -d -m0700 -o "$uid" -g "$uid" "$R/home"
 printf '%s\n' "$launcher" > "$R/launcher"
@@ -97,12 +118,32 @@ printf '%s\n' "$gid" > "$R/seat-gid"
 [ -x "$(command -v chvt)" ] || die "no standard virtual console switch"
 chvt 1 || die "could not switch the emulator to its VT"
 timeout 20s systemctl start systemd-user-sessions.service systemd-logind.service || die "normal PAM session services unavailable"
+if [ "$backend" = logind ]; then
+    # A devtmpfs node alone is insufficient for logind TakeDevice. Wait for
+    # processing of this card only, then verify that udev assigned it to a seat.
+    if ! udevadm wait --timeout=12 /dev/dri/card0; then
+        printf 'M8_VIRTUAL_CARD_RETRY=1\n'
+        udevadm info --query=property --name=/dev/dri/card0 || :
+        udevadm trigger --action=add --subsystem-match=drm --sysname-match=card0 ||
+            die "could not replay the virtual card event"
+        udevadm wait --timeout=105 /dev/dri/card0 || {
+            udevadm info --query=property --name=/dev/dri/card0 || :
+            systemctl status --no-pager systemd-udevd.service || :
+            journalctl -b -u systemd-udevd.service --no-pager -n 12 --output cat || :
+            die "virtual card udev event timed out"
+        }
+    fi
+    udevadm info --query=property --name=/dev/dri/card0 | grep '^TAGS=.*:seat:' ||
+        die "virtual card has no seat tag"
+    loginctl show-seat seat0 --property=CanGraphical --property=ActiveSession
+    systemctl service-log-level systemd-logind.service debug || :
+fi
 systemd-run --quiet --no-block --collect --unit=shio-m6-session \
   --uid="$U" --gid="$U" --property=PAMName=login \
   --property=TTYPath=/dev/tty1 --property=StandardInput=null \
   --property=StandardOutput=journal --property=StandardError=journal \
   --property=NoNewPrivileges=yes --property=CapabilityBoundingSet= --property=AmbientCapabilities= \
-  --property="WorkingDirectory=$R/home" --property=RuntimeMaxSec=165s \
+  --property="WorkingDirectory=$R/home" --property="RuntimeMaxSec=${runtime}s" \
   --setenv=XDG_SESSION_TYPE=wayland --setenv=XDG_SEAT=seat0 --setenv=XDG_VTNR=1 \
   --setenv=XDG_CURRENT_DESKTOP=Denial --setenv=DESKTOP_SESSION=denial \
   "$B/guest-session.sh" || die "could not start the disposable PAM session"
@@ -116,14 +157,14 @@ while [ "$i" -lt 130 ]; do
         printf 'SHIO_M6_CAPTURE=window\n'
         # Allow a slow first raster frame under nonaccelerated TCG. The
         # host independently requires real scanout content, not a timer.
-        for settle_sample in 1 2 3 4; do
+        for settle_sample in $(seq 1 "$samples"); do
             sleep 12
             systemctl is-active --quiet shio-m6-session.service || die "desktop stopped during scanout capture"
             log="/run/user/$uid/shio-m6-denial.log"
             if [ -f "$log" ]; then
                 printf 'M6_RENDER_TRACE sample=%s\n' "$settle_sample"
                 systemd-run --quiet --wait --pipe --uid="$U" --gid="$U" \
-                    --property=NoNewPrivileges=yes --property=RuntimeMaxSec=5s \
+                    --property=NoNewPrivileges=yes --property=RuntimeMaxSec=15s \
                     "$interp" -IB "$B/render_stats.py" "$log" || printf 'M7_STATS_UNAVAILABLE\n'
             fi
         done
@@ -140,6 +181,10 @@ if [ -f "/run/user/$uid/shio-m6-denial.log" ]; then
         "$interp" -IB "$B/render_stats.py" "/run/user/$uid/shio-m6-denial.log" || :
 fi
 journalctl --no-pager -b -u shio-m6-session.service -n 18 --output cat || :
+if [ "$backend" = logind ]; then
+    journalctl --no-pager -b -u systemd-logind.service -n 80 --output cat |
+        grep -Ei 'device|controller|TakeControl|seat0|dri' | tail -16 || :
+fi
 journalctl --no-pager -b -u seatd.service -n 14 --output cat || :
 for f in "/run/user/$uid"/shio-m6-*.log; do
     if [ -f "$f" ]; then printf 'M6 TEST LOG %s\n' "${f##*/}"; tail -20 "$f"; fi

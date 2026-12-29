@@ -3,10 +3,14 @@
 , system ? "aarch64-linux"
 , buildSystem ? builtins.currentSystem
 , localAssets ? null
+, profile ? "appliance"
 }:
+assert builtins.elem profile [ "appliance" "ylp-w00" ];
+assert profile != "ylp-w00" || system == "aarch64-linux";
 let
   builder = import nixpkgs { system = buildSystem; };
   target = import nixpkgs { inherit system; };
+  tablet = profile == "ylp-w00";
   rev = "15b033b19335647808d19df7a75ace4fd48e8fa0";
   sources = {
     aarch64-linux = {
@@ -35,7 +39,7 @@ let
     libdrm wayland dbus freetype libx11 libxcb
   ]);
   paths = target.lib.makeBinPath (with target; [
-    bash coreutils findutils gnused gawk gnugrep util-linux dbus systemd xwayland
+    bash coreutils diffutils findutils gnused gawk gnugrep util-linux dbus systemd xwayland
   ]);
 in
 builder.stdenvNoCC.mkDerivation {
@@ -93,6 +97,13 @@ builder.stdenvNoCC.mkDerivation {
           -e "s|/usr/lib/denial-apps/|$out/lib/denial-apps/|g" {} +
       fi
     done
+    # The portal defaults to /usr/lib/denial-apps/polkit independently of
+    # the agent service. Supply the actual dialog for both activation paths.
+    for f in "$out/lib/systemd/user/denial-portal.service" \
+             "$out/share/dbus-1/services/org.freedesktop.impl.portal.desktop.denial.service"; do
+      substituteInPlace "$f" --replace-fail "$out/bin/denial-portal" \
+        "$out/bin/denial-portal --dialog $out/lib/denial-apps/polkit"
+    done
     # The launcher resolves its runtime bundle relative to its own path.
     # Wrapping in-place preserves that directory.
     wrapProgram "$out/bin/denial-session" \
@@ -100,23 +111,47 @@ builder.stdenvNoCC.mkDerivation {
       --set-default LIBGL_DRIVERS_PATH '${target.mesa}/lib/dri' \
       --set-default __EGL_VENDOR_LIBRARY_DIRS '${target.mesa}/share/glvnd/egl_vendor.d' \
       --set-default XKB_CONFIG_ROOT '${target.xkeyboard_config}/share/X11/xkb' \
-      --set-default LIBSEAT_BACKEND seatd \
-      --set-default SEATD_SOCK /run/seatd.sock
+      ${if tablet then "--set LIBSEAT_BACKEND logind --unset SEATD_SOCK"
+                  else "--set-default LIBSEAT_BACKEND seatd --set-default SEATD_SOCK /run/seatd.sock"}
     sed -i '1c#!${target.bash}/bin/bash' "$out/bin/denial-session"
+    ${builder.lib.optionalString tablet ''
+      install -m755 ${./ylp_session.py} "$out/bin/shio-denial"
+      sed -i '1c#!${target.python3}/bin/python3 -IB' "$out/bin/shio-denial"
+      substituteInPlace "$out/bin/shio-denial" --replace-fail '@loginctl@' '${target.systemd}/bin/loginctl'
+      entry="$out/share/wayland-sessions/denial.desktop"
+      substituteInPlace "$entry" \
+        --replace-fail "Name=Denial" "Name=Denial (ShioOS)" \
+        --replace-fail "TryExec=$out/bin/denial-session" "TryExec=$out/bin/shio-denial" \
+        --replace-fail "Exec=$out/bin/denial-session" "Exec=$out/bin/shio-denial session"
+      touchEntry="$out/share/wayland-sessions/denial-touch.desktop"
+      cp "$entry" "$touchEntry"
+      substituteInPlace "$touchEntry" \
+        --replace-fail "Name=Denial (ShioOS)" "Name=Denial (Touch)" \
+        --replace-fail "Exec=$out/bin/shio-denial session" "Exec=$out/bin/shio-denial touch"
+      printf '%s\n' 'Name[zh_CN]=Denial（触控）' >> "$touchEntry"
+      for file in "$out"/share/applications/org.denialwm.*.desktop; do
+        echo 'OnlyShowIn=Denial;' >> "$file"
+      done
+      # No generic portal routing outside the dedicated NixOS configuration.
+      rm "$out/share/xdg-desktop-portal/denial-portals.conf"
+      test -f "$out/share/xdg-desktop-portal/portals/denial.portal"
+      test -x "$out/bin/shio-denial"
+    ''}
     test ! -e "$out/lib/systemd/system/denial-protect@.service"
     test ! -d "$out/share/polkit-1/rules.d"
     runHook postInstall
   '';
   passthru = {
-    providedSessions = [ "denial" ];
+    providedSessions = [ "denial" ] ++ builder.lib.optional tablet "denial-touch";
     upstreamRevision = rev;
     targetSystem = system;
+    shioProfile = profile;
     packageKind = "relinked-upstream-release";
   };
   meta = {
-    description = "Denial's verified Debian release repackaged for an isolated ShioOS guest";
+    description = "Denial Wayland session for ShioOS (${profile})";
     homepage = "https://github.com/denialwm/denial";
-    mainProgram = "denial-session";
+    mainProgram = if tablet then "shio-denial" else "denial-session";
     license = with builder.lib.licenses; [ gpl3Plus cc-by-sa-40 ];
   };
 }

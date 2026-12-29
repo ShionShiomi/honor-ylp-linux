@@ -1,6 +1,7 @@
 """Aggregate Denial's interval counters from one bounded guest log snapshot."""
 import json
 import os
+from pathlib import Path
 import re
 import stat
 import sys
@@ -19,6 +20,45 @@ SIGNALS = ('Unhandled Exception', 'Dart Error', 'Failed to load', 'EGL_BAD_',
            'ERROR', 'Exception caught', 'Unable to load asset', 'Failed to initialize',
            'TimeoutException', 'PlatformException', 'FileSystemException', 'SocketException',
            'PathNotFoundException', 'LateInitializationError', 'Bad state:', 'Null check operator')
+
+
+def task_sample(rows, ticks_per_second):
+    """Aggregate guest CPU counters without publishing task names or IDs."""
+    result = {}
+    for row in rows:
+        prefix, close, fields = row.rpartition(')')
+        values = fields.split()
+        if not close or len(values) < 13:
+            continue
+        name = prefix.partition('(')[2].lower()
+        role = ('raster' if 'rast' in name else 'llvmpipe' if 'llvmpipe' in name
+                else 'other')
+        ticks = int(values[11]) + int(values[12])  # /proc/[pid]/stat fields 14 and 15
+        group = result.setdefault(role, dict(threads=0, running=0, cpu_ms=0))
+        group['threads'] += 1
+        group['running'] += int(values[0] == 'R')
+        group['cpu_ms'] += ticks * 1000 // ticks_per_second
+    return result
+
+
+def guest_tasks():
+    # Optional diagnostic, confined to the known disposable user and binary.
+    if os.getuid() != 15008 or not Path('/mnt/shio-m6/expected-toplevel').is_file():
+        return {}
+    try:
+        launcher = Path(Path('/run/shio-m6/launcher').read_text().strip())
+        binary = launcher.with_name('deniald').resolve(strict=True)
+        for proc in Path('/proc').glob('[0-9]*'):
+            try:
+                if proc.stat().st_uid != os.getuid() or (proc / 'exe').readlink() != binary:
+                    continue
+                rows = [f.read_text(errors='replace') for f in (proc / 'task').glob('[0-9]*/stat')]
+                return task_sample(rows, os.sysconf('SC_CLK_TCK'))
+            except (ProcessLookupError, FileNotFoundError, PermissionError):
+                continue
+    except (OSError, ValueError):
+        pass
+    return {}
 
 
 def summarize(data):
@@ -83,4 +123,7 @@ if __name__ == '__main__':
         buf = f.read(LIMIT + 1)
     result = summarize(buf[:LIMIT].rpartition(b'\n')[0].decode(errors='replace'))
     result['truncated'] = len(buf) > LIMIT
+    tasks = guest_tasks()
+    if tasks:
+        result['guest_tasks'] = tasks
     print('M7_STATS=' + json.dumps(result, separators=(',', ':')))

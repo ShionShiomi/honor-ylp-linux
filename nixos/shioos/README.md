@@ -1,7 +1,9 @@
 # ShioOS：ARM64 NixOS stage 2
 这份分支保留板级工程与 CI，只增加 ShioOS 的用户空间组件。它不提供可刷镜像、板级引导或固件。
 
-**当前进度：[M7 六轮 ARM64 QEMU 图形诊断](M7.md)**。已定位到绘图缓冲区绑定之后、画面提交之前；桌面双帧验收仍未通过。
+**当前进度见 [M8 平板预览和验收方法](M8.md)**。YLP-W00 的原生 NixOS 候选保留 GNOME 和 GDM，增加 Denial 0.7.6 桌面、触控两个入口，使用 logind。可以在 GNOME 下先做[离线预检](QUICK.md)或只构建候选，不会切换系统代。真机出图、加速和触控仍待现场验证。
+
+通用 ARM64 QEMU 在同一根盘、同一 logind 后端上延长采样后通过双帧检查。前 18 次采样全黑，约 128 秒后出现时钟，约 170 秒后出现完整桌面。[M8 证据](m8-evidence.json)区分了通用虚拟机、平板候选和实机。[M7 六轮记录](M7.md)保留当时的构建与观察条件。
 
 ## 只读系统接口（M1–M4）
 - `shioctl mcp` 是本地 stdio 服务，不监听端口、不新增权限。
@@ -23,7 +25,7 @@ sh nixos/shioos/tests/run.sh
 
 `shioDenial` 默认关闭，可独立启用。使用固定摘要的 Denial v0.7.6 发行包，重设 ARM64 动态链接器和库路径，不执行 Debian 安装脚本。仅注册会话；不开放登录，不把出厂用户加入 seatd 专组。MCP 仍为只读，客户端入口 `/etc/shio/mcp.json`。不包含真机启动链。
 
-**已知问题：虚拟屏幕仍是黑屏。** dot 提供的 QEMU 记录显示，普通用户 Wayland 会话、Flutter 初始化和 3 次 MCP 调用成功，但默认软件渲染与离屏拷贝分别 **0/8** 帧可见。见[采样摘要](tests/m6/renderer-comparison.json)。没有判定故障组件，也未验证平板图形、触控或 GPU 加速。
+早期 QEMU 记录中，普通用户 Wayland 会话、Flutter 初始化和 3 次 MCP 调用成功，默认软件渲染与离屏拷贝各有 **0/8** 帧达到要求。见[历史采样摘要](tests/m6/renderer-comparison.json)。M8 增加了可选的长时间采样，保留原有的尺寸、亮度与颜色门槛。
 
 在仓库根目录执行（使用可构建 ARM64 的 Nix 环境）：
 

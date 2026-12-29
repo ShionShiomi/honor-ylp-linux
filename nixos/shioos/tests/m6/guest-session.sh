@@ -25,8 +25,14 @@ test "$(id -u)" = 15008
 test "$(id -g)" = 15008
 test "${XDG_RUNTIME_DIR:-}" = /run/user/15008
 test -n "${XDG_SESSION_ID:-}"
-# Verify the production launcher chooses the seat; no inherited test defaults.
+# Use the appliance default unless explicitly testing logind without seatd.
 unset LIBSEAT_BACKEND SEATD_SOCK WAYLAND_DISPLAY DISPLAY
+case "$(cat "$B/seat-backend")" in
+    logind) export LIBSEAT_BACKEND=logind
+        export DENIAL_RUST_LOG=warn,deniald=info,smithay::backend::session=debug,libseat=debug ;;
+    seatd) ;;
+    *) exit 32 ;;
+esac
 phase=user-manager
 for _ in $(seq 1 12); do
     [ ! -S "$XDG_RUNTIME_DIR/bus" ] || break
@@ -45,6 +51,7 @@ case "$route" in
     software-default) set -- --software-rendering ;;
     software-locked) set -- --software-rendering --start-locked ;;
     software-single) export LP_NUM_THREADS=1; set -- --software-rendering ;;
+    software-softpipe) export GALLIUM_DRIVER=softpipe; set -- --software-rendering ;;
     software-offscreen) set -- --software-rendering --flutter-offscreen-blit ;;
     *) exit 32 ;;
 esac
@@ -53,7 +60,7 @@ printf 'M6_SESSION_RENDER_ROUTE=%s\n' "$route"
 v=$!
 phase=denial-mcp
 printf 'M6_SESSION_STAGE=denial-mcp\n'
-"$py" -IB "$B/guest-probe.py" >"$XDG_RUNTIME_DIR/shio-m6-probe.log" 2>&1 || {
+SHIO_M6_LAUNCHER_PID="$v" "$py" -IB "$B/guest-probe.py" >"$XDG_RUNTIME_DIR/shio-m6-probe.log" 2>&1 || {
     touch "$XDG_RUNTIME_DIR/shio-m6-failed"
     tail -14 "$XDG_RUNTIME_DIR/shio-m6-probe.log"
     exit 35

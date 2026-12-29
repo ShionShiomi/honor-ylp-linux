@@ -1,4 +1,4 @@
-"""Prepare literal virtual-DRM modules from a fixed official ARM64 NixOS ISO.
+"""Prepare virtual DRM modules from a pinned ARM64 ISO or its Nix store output.
 
 These modules are only for the QEMU test fixture. No real-device inputs.
 No extraction of bootloader, firmware, user data or arbitrary target files.
@@ -19,6 +19,8 @@ INDEX = ("modules.dep", "modules.dep.bin", "modules.builtin", "modules.builtin.b
          "modules.builtin.modinfo", "modules.alias.bin", "modules.softdep")
 KERNEL = "6.18.68"
 MAX_MODULES = 24
+# SHA-256 of the canonical file digest map from the signed ARM64 modules output.
+SELECTION_SHA = "bb7aec21ee3755016c39c2f8b2c52cac516af21f872a488c72d14592f7b4fe65"
 
 
 def hash_of(p):
@@ -57,13 +59,32 @@ def selected(data):
     return sorted(paths)
 
 
+def selection_sha(files):
+    data = json.dumps(files, sort_keys=True, separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(data).hexdigest()
+
+
 def run(a):
-    iso = a.iso.resolve(strict=True)
-    if not iso.is_file() or iso.stat().st_size!=ISO_SIZE or hash_of(iso)!=SHA:
-        raise ValueError("ISO is not the fixed official 6.18.68 source")
-    dest=a.out.resolve()
-    dest.mkdir(exist_ok=False,parents=False)
+    if a.out.is_symlink() or a.out.exists():
+        raise ValueError("module output already exists")
+    if a.iso:
+        if not a.unsquashfs:
+            raise ValueError("the ISO source needs --unsquashfs")
+        iso = a.iso.resolve(strict=True)
+        if not iso.is_file() or iso.stat().st_size!=ISO_SIZE or hash_of(iso)!=SHA:
+            raise ValueError("ISO is not the fixed official 6.18.68 source")
+    else:
+        store = a.store.resolve(strict=True)
+        base = (store / ROOT).resolve(strict=True)
+        if not base.is_relative_to(store):
+            raise ValueError("module path leaves the supplied store")
     def cat(path, max_bytes):
+        if not a.iso:
+            file = base / path
+            if (file.is_symlink() or not file.resolve(strict=True).is_relative_to(base)
+                    or not file.is_file() or not 0 < file.stat().st_size <= max_bytes):
+                raise ValueError("unexpected file in virtual module output")
+            return file.read_bytes()
         p=subprocess.run([str(a.unsquashfs),"-no-progress","-processors","2","-offset",str(SQUASH_OFFSET),
                           "-cat",str(iso),ROOT+"/"+path],
                          check=True,capture_output=True,timeout=45)
@@ -72,26 +93,36 @@ def run(a):
         return p.stdout
     index = cat("modules.dep", 2**21)
     chosen = selected(index.decode("ascii"))
+    contents = {k:index if k == "modules.dep" else cat(k, 8*2**20) for k in [*INDEX,*chosen]}
+    hashes = {k:hashlib.sha256(b).hexdigest() for k,b in contents.items()}
+    if selection_sha(hashes) != SELECTION_SHA:
+        raise ValueError("unexpected digest for the pinned virtual GPU files")
+    dest = a.out.resolve()
+    dest.mkdir(exist_ok=False, parents=False)
     target=dest/"lib"/"modules"/KERNEL
     target.mkdir(parents=True)
-    hashes={}
-    for item in [*INDEX,*chosen]:
-        b=cat(item,8*2**20)
+    for item,b in contents.items():
         p=target/item
         p.parent.mkdir(parents=True,exist_ok=True)
         p.write_bytes(b)
         p.chmod(0o444)
-        hashes[item]=hashlib.sha256(b).hexdigest()
-    manifest={"kernel":KERNEL,"official_iso_sha256":SHA,
+    manifest={"kernel":KERNEL,
               "generic_virtual_device_only":True,"files":hashes,"requested_module":"virtio_gpu"}
+    if a.iso:
+        manifest["official_iso_sha256"] = SHA
+    else:
+        manifest["nix_module_output"] = ROOT.split("/")[0]
     (dest/"manifest.json").write_text(json.dumps(manifest,indent=2,sort_keys=True)+"\n")
-    print("Verified official ISO; selected "+str(len(chosen))+" virtual GPU kernel modules.")
+    print("Verified", "official ISO" if a.iso else "pinned Nix output", "with", len(chosen), "virtual GPU modules.")
 
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    for k in ("iso","out","unsquashfs"):
-        p.add_argument("--"+k,required=True,type=Path)
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--iso",type=Path)
+    source.add_argument("--store",type=Path,help="Nix store directory containing the pinned modules path")
+    p.add_argument("--out",required=True,type=Path)
+    p.add_argument("--unsquashfs",type=Path)
     run(p.parse_args())
 
 

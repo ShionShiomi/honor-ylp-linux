@@ -36,13 +36,18 @@ def decode(s):
     expect={
         "stage":"actual-patched-ext4-stage2","pid1":"systemd","uid":15008,
         "cap_eff":"0","cap_prm":"0","cap_bnd":"0","no_new_privs":True,
-        "extra_seat_group_only":True,"active_seat":True,"same_compositor_peer":True,
+        "active_seat":True,"same_compositor_peer":True,
         "wayland_globals":GLOBAL_NAMES,"denial_active_outputs":1,
         "denial_ui_mode":"official_optimized","arch":"aarch64","kernel":"6.18.68",
         "mcp_protocol":"2025-11-25","mcp_tool_calls":3,"tablet_verified":False,
     }
     need(isinstance(obj,dict) and all(type(obj.get(k)) is type(v) and obj[k]==v
          for k,v in expect.items()),"unqualified graphics/MCP guest proof")
+    backend = obj.get("seat_backend", "seatd")  # M6 fixtures predate the alternative backend.
+    need(backend in ("seatd", "logind")
+         and obj.get("extra_seat_group_only") is (backend == "seatd")
+         and obj.get("no_supplementary_access", False) is (backend == "logind"),
+         "unqualified seat access proof")
     need(isinstance(obj.get("os"),dict) and obj["os"].get("id")=="nixos","not the NixOS guest")
     need(obj.get("login_type") in {"tty","wayland"},"not a local PAM session")
     need(type(obj.get("denial_ui_generation")) is int and obj["denial_ui_generation"]>0,
@@ -175,8 +180,39 @@ def capture_status(path):
     return extract(serial[:cut] if cut>=0 else "",final=False)
 
 
+def capture_frames(proc, monitor, private, mode, *, extended, end, keep=None):
+    """Allow slow ARM emulation extra time without changing the graphics test."""
+    if keep is not None:
+        keep.mkdir(mode=0o700,exist_ok=False)
+    frames, observations = [], []
+    start = time.monotonic()
+    samples, delay = (31, 7) if extended else (8, 4)
+    for i in range(1, samples + 1):
+        if proc.poll() is not None or time.monotonic() >= end:
+            break
+        frame = private / f"frame{i}.ppm"
+        monitor.dump(frame)
+        data = frame.read_bytes()
+        if keep is not None:
+            shutil.copyfile(frame, keep / frame.name)
+        at = round(time.monotonic() - start, 3)
+        try:
+            metrics = ppm_metrics(data, mode)
+        except BlankScanout as blank:
+            observations.append(dict(blank.details, sample=i, at=at, nontrivial=False))
+        else:
+            observations.append(dict(metrics, sample=i, at=at, nontrivial=True))
+            frames.append(metrics)
+            if len(frames) == 2:
+                break
+        if i < samples:
+            time.sleep(max(0, min(delay, end - time.monotonic())))
+    return frames, observations
+
+
 def run(a):
-    need(30<=a.timeout<=420,"timeout must be 30–420 seconds")
+    limit=960 if a.extended else 420
+    need(30<=a.timeout<=limit,f"timeout must be 30–{limit} seconds")
     need(len({p.resolve() for p in (a.kernel,a.rootfs,a.payload,a.serial,a.evidence)})==5,
          "fixture input and output paths overlap")
     for p in (a.kernel,a.rootfs,a.payload):
@@ -199,11 +235,15 @@ def run(a):
           "systemd.run=/mnt/shio-m6/guest-bootstrap.sh",
         ))
         gpu = 'virtio-gpu-pci'
+        if a.seat_backend == "logind":
+            append += ' systemd.mask=seatd.service'
+        if a.extended:
+            append += ' shio_m6.extended=1'
         if a.compact:
             gpu += ',xres=800,yres=600'
             append += ' video=Virtual-1:800x600@60'
         cmd=[str(a.qemu.resolve(strict=True)), "-no-user-config","-nodefaults","-machine","virt","-accel","tcg",
-             "-cpu","max","-smp","2","-m","3584","-display","none","-monitor","none",
+             "-cpu","max","-smp","2","-m",str(a.memory_mib),"-display","none","-monitor","none",
              "-chardev","file,id=serialout,path="+str(a.serial.resolve()).replace(",",",,"),
              "-serial","chardev:serialout","-nic","none","-no-reboot","-qmp","stdio",
              "-kernel",str(a.kernel.resolve()),"-append",append,
@@ -214,8 +254,6 @@ def run(a):
              "-device","qemu-xhci","-device","usb-tablet"]
         for p in a.qemu_data_dir:
             cmd.extend(("-L",str(p.resolve(strict=True))))
-        frames=[]
-        observations=[]
         errfile=a.serial.with_name(a.serial.name+".qemu-stderr.log")
         need(errfile.resolve() not in {p.resolve() for p in (a.rootfs,a.payload,a.kernel,a.serial,a.evidence)},
              "QEMU stderr path overlaps a fixture input or output")
@@ -234,29 +272,10 @@ def run(a):
                         raise ValueError("QEMU exited before the scanout invitation")
                     time.sleep(.35)
                 need(proof is not None and proc.poll() is None,"guest desktop observation timed out")
-                if a.keep_scanout is not None:
-                    a.keep_scanout.mkdir(mode=0o700,exist_ok=False)
-                capture_started=time.monotonic()
-                for i in range(1,9):
-                    if proc.poll() is not None:
-                        break
-                    frame=private/f"frame{i}.ppm"
-                    monitor.dump(frame)
-                    data=frame.read_bytes()
-                    if a.keep_scanout is not None:
-                        shutil.copyfile(frame,a.keep_scanout/frame.name)
-                    at=round(time.monotonic()-capture_started,3)
-                    try:
-                        metrics=ppm_metrics(data,(proof["mode_width"],proof["mode_height"]))
-                    except BlankScanout as blank:
-                        observations.append(dict(blank.details,sample=i,at=at,nontrivial=False))
-                    else:
-                        observations.append(dict(metrics,sample=i,at=at,nontrivial=True))
-                        frames.append(metrics)
-                        if len(frames)==2:
-                            break
-                    if i<8:
-                        time.sleep(4)
+                need(proof.get("seat_backend","seatd")==a.seat_backend, "wrong guest seat backend")
+                frames,observations=capture_frames(
+                    proc,monitor,private,(proof["mode_width"],proof["mode_height"]),
+                    extended=a.extended,end=end,keep=a.keep_scanout)
                 need(proc.wait(timeout=max(.1,end-time.monotonic()))==0,"QEMU did not power off cleanly")
             finally:
                 if proc.poll() is None:
@@ -270,13 +289,14 @@ def run(a):
         verified['compact_observed']=(verified['mode_width'],verified['mode_height'])==(800,600)
         # Cumulative snapshots, never sum repeated observations.
         verified['render_snapshots'] = [json.loads(row) for row in
-            re.findall(r'M7_STATS=(\{[^\r\n]{1,2048}\})', serial)[:4]]
+            re.findall(r'M7_STATS=(\{[^\r\n]{1,2048}\})', serial)[:18 if a.extended else 4]]
     need(hash_of(a.rootfs)==root_digest,"the original rootfs changed")
     verified.update({"readonly_scanout_samples":frames,"scanout_observations":observations,
                      "virtual_scanout_verified":len(frames)==2,
                      "rootfs_sha256":root_digest,"rootfs_unchanged":True,
                      "shipped_accounts_locked":True,"isolated_guest":True,
-                     "renderer_mode":"Mesa software via generic virtio GPU",
+                     "renderer_mode":"Mesa software via generic virtio GPU","guest_memory_mib":a.memory_mib,
+                     "extended_capture":a.extended,
                      "hardware_acceleration_verified":False,"elapsed_seconds":round(time.monotonic()-now,2)})
     if len(frames)!=2:
         partial=a.evidence.with_name(a.evidence.name+".partial.json")
@@ -297,6 +317,9 @@ def main():
     p.add_argument("--qemu-data-dir",nargs="*",default=[],type=Path)
     p.add_argument("--keep-scanout",type=Path,help="Optional local synthetic fixture outputs; do not upload.")
     p.add_argument("--timeout",default=255,type=int)
+    p.add_argument("--memory-mib",type=int,choices=[1536,2048,3584],default=3584)
+    p.add_argument("--seat-backend",choices=["seatd","logind"],default="seatd")
+    p.add_argument("--extended",action="store_true",help="Allow a longer first raster on TCG")
     p.add_argument('--compact',action='store_true',help='Request 800x600; actual mode is read back from Denial')
     try:
         run(p.parse_args())
