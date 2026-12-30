@@ -30,10 +30,7 @@ in {
     gdm.databases = lib.mkBefore [ (locked policy) ];
     user.databases = [ (userPolicy (policy // {
       "org/gnome/settings-daemon/plugins/power" =
-        policy."org/gnome/settings-daemon/plugins/power" // {
-          sleep-inactive-battery-type = "suspend";
-          sleep-inactive-battery-timeout = lib.gvariant.mkInt32 900;
-        };
+        policy."org/gnome/settings-daemon/plugins/power";
       "org/gnome/desktop/lockdown".disable-lock-screen = false;
       "org/gnome/desktop/session".idle-delay = lib.gvariant.mkUint32 600;
       "org/gnome/desktop/screensaver" = {
